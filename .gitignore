@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+emergency-age-key.txt
+
+# Local runtime & test artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.fkb-dev-data/
+coverage/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

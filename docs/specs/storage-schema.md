@@ -1,0 +1,222 @@
+# 存储层 Schema 与物理文件格式规范
+
+> **所属模块**：`@fkb/storage` | **当前状态**：`fts-segmenter` 已落地；双 SQLite / Git / JSONL / CAS 待 Step 1 实现
+
+本规范定义 `/var/lib/fkb` 下双 SQLite 数据库的精确 DDL，以及 Git Markdown、`age` 密文文件、月分片 JSONL 与 CAS 附件的落盘格式契约。
+
+---
+
+## 1. 控制面数据库（`state/control.sqlite`）
+
+承载账号、Bearer 凭证、审批队列、访问票据、幂等缓存、自动合入批次与系统状态。**不可删除**，每日备份前通过 `VACUUM INTO` 生成一致快照。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE users (
+  user_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+  allowed_workspaces_json TEXT NOT NULL DEFAULT '[]',
+  l2_arbiter_user_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISABLED')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE client_credentials (
+  client_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  label TEXT NOT NULL,
+  auth_type TEXT NOT NULL DEFAULT 'bearer' CHECK (auth_type IN ('bearer')),
+  secret_hash TEXT NOT NULL,             -- SHA-256 hex，比对必须使用 timingSafeEqual
+  allowed_audiences_json TEXT NOT NULL,  -- JSON Array: ['private','family','workspace'] 子集
+  workspace_whitelist_json TEXT,         -- NULL 表示继承用户 allowed_workspaces；[] 表示拒绝全部工作区
+  can_curate INTEGER NOT NULL DEFAULT 0 CHECK (can_curate IN (0, 1)),
+  rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+  daily_write_quota INTEGER NOT NULL DEFAULT 300,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE proposals_queue (
+  proposal_id TEXT PRIMARY KEY,
+  proposer_user_id TEXT NOT NULL,
+  proposer_client_id TEXT NOT NULL,
+  exception_type TEXT NOT NULL CHECK (
+    exception_type IN (
+      'CONFLICT',
+      'HIGH_IMPORTANCE',
+      'SENSITIVITY_FUSE',
+      'DESTRUCTIVE',
+      'QUOTA_CIRCUIT_BREAK',
+      'DRY_RUN_AUTO'
+    )
+  ),
+  target_entry_id TEXT,
+  base_version INTEGER,
+  old_summary_line TEXT,                 -- 审批卡第 1 行：旧内容摘要
+  new_summary_line TEXT NOT NULL,        -- 审批卡第 2 行：change_summary（<=80 字）
+  source_line TEXT NOT NULL,             -- 审批卡第 3 行：来源用户/客户端/流水引用
+  payload_ref TEXT NOT NULL,             -- L2 指向 vault_l2/quarantine/{id}.sealed；L1 指向暂存提案载荷
+  arbiter_user_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE access_tickets (
+  ticket_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('curate', 'consume')),
+  target_ids_json TEXT NOT NULL,         -- 授权访问的 ULID 白名单数组
+  intent TEXT NOT NULL,
+  arbiter_user_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+    status IN ('PENDING', 'APPROVED', 'DENIED', 'EXPIRED', 'CONSUMED')
+  ),
+  max_reads INTEGER NOT NULL DEFAULT 3,
+  used_reads INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  expires_at TEXT                        -- 批准后默认签发 15 分钟有效期
+);
+
+-- 红线（INV-03）：严禁缓存任何含 L2 明文的读响应；仅用于写工具幂等回放，req_hash 采用服务端密钥 HMAC-SHA256
+CREATE TABLE idempotency_store (
+  idem_key TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  req_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (idem_key, client_id)
+);
+
+-- 关键键：last_steward_sync_at | auto_archive_dry_run | last_reconciled_git_head
+CREATE TABLE system_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- v1.1 P5：管家自动合入批次追踪与逆序回滚索引
+CREATE TABLE auto_commit_batches (
+  commit_sha TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  previous_entry_id TEXT,
+  client_id TEXT NOT NULL,
+  committed_at TEXT NOT NULL,
+  reverted_at TEXT
+);
+
+CREATE INDEX idx_batches_lookup ON auto_commit_batches(batch_id, committed_at);
+CREATE INDEX idx_batches_quota ON auto_commit_batches(client_id, committed_at);
+CREATE INDEX idx_proposals_pending ON proposals_queue(status, created_at);
+CREATE INDEX idx_tickets_lookup ON access_tickets(client_id, status);
+```
+
+---
+
+## 2. 派生索引数据库（`state/index.sqlite`）
+
+**纯派生状态（INV-10）**：可随时物理删除并通过 `pnpm fkb:reconcile --rebuild-index`（生产机 `node /opt/fkb/apps/server/dist/cli/reconcile.js --rebuild-index`）从 `repo/`、`vault_l2/` 存根与未压实 `streams/captures/` 无损重建。
+**零泄露红线（INV-03）**：当 `sensitivity = 'L2'` 时，`entries_meta.body_plain` 与 `entries_meta.ext_json` 必须恒为 `NULL`，`entries_fts.body_plain` 必须恒为空串 `''`。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE entries_meta (
+  id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  supersedes_id TEXT,
+  stage TEXT NOT NULL,
+  sensitivity TEXT NOT NULL,
+  importance TEXT NOT NULL,
+  audience TEXT NOT NULL,
+  owner_id TEXT,
+  created_by TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  type TEXT NOT NULL,
+  is_calibration INTEGER NOT NULL DEFAULT 0,
+  is_redline INTEGER NOT NULL DEFAULT 0,
+  redline_l1_summary TEXT,
+  domain TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_until TEXT,
+  confidence TEXT NOT NULL,
+  stub_title TEXT NOT NULL,
+  aliases_json TEXT NOT NULL,
+  relations_json TEXT NOT NULL,
+  ext_json TEXT,                         -- L2 恒为 NULL
+  body_plain TEXT,                       -- L2 恒为 NULL
+  git_commit_sha TEXT NOT NULL
+);
+
+-- 所有入索引文本先经 tokenizeForFtsIndex (Intl.Segmenter('zh-CN')) 预分词为空格分隔词元
+CREATE VIRTUAL TABLE entries_fts USING fts5(
+  id UNINDEXED,
+  stub_title,
+  aliases_text,
+  domain,
+  body_plain,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE captures_recent (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  audience TEXT NOT NULL,
+  owner_id TEXT,
+  domain TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('note', 'event')),
+  content_l1 TEXT NOT NULL,              -- 仅存 L1 流水，L2 熔断严禁写入本表
+  recorded_at TEXT NOT NULL,
+  consolidated INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1))
+);
+
+CREATE INDEX idx_entries_lookup ON entries_meta(audience, domain, stage, type);
+CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, consolidated, recorded_at);
+```
+
+---
+
+## 3. 物理文件落盘格式契约
+
+### 3.1 Git 归档 Markdown（`repo/entries/.../{ulid}.md`）
+- **路径规则**：
+  - `audience = 'private'` → `repo/entries/private/{owner_id}/{id}.md`
+  - `audience = 'family'` → `repo/entries/family/{id}.md`
+  - `audience = 'workspace'` → `repo/entries/workspace/{domain}/{id}.md`
+- **内容规则**：
+  - **L1 / L3_POINTER**：YAML Frontmatter（完整通过 `EntryFrontmatterSchema` 校验）+ Markdown 正文。
+  - **L2 存根**：YAML Frontmatter（仅保留脱敏元数据与 `stub_title`，**省略 `ext`**）+ 固定占位符正文 `<!-- SEALED_IN_VAULT_L2 -->`。真实正文与 `ext` 封存在 `vault_l2/archived/{id}.sealed`。
+- **Git Commit Trailer**：自动合入提交必须附带 `FKB-Batch-Id: {batch_id}`、`FKB-Actor: {user_id}/{client_id}` 以支持整批追溯与逆序 `git revert`。
+
+### 3.2 `age` 加密文件（`vault_l2/{archived,quarantine}/*.sealed`）
+- 标准 `age` ASCII Armor 格式（`-----BEGIN AGE ENCRYPTED FILE-----`），离线可直接用 `age --decrypt -i key.txt` 解密。
+- 解密后载荷结构：
+  - `vault_l2/archived/{entry_id}.sealed`：UTF-8 JSON `{ "id": "<ulid>", "version": 1, "body": "<markdown>", "ext": { ... } }`（或带 YAML frontmatter 的完整 Markdown，离线逃生可读）。
+  - `vault_l2/quarantine/{id}.sealed`：UTF-8 JSON，保存待裁决的完整捕获原文或提案载荷。
+
+### 3.3 月分片流水与压实墓碑（`streams/captures/`）
+- **活跃流水**（`captures-YYYY-MM.jsonl`）：每行一条单行 JSON（仅 L1）：
+  ```json
+  {"id":"01J...","recorded_at":"2026-12-13T10:00:00+08:00","user_id":"u_member_01","client_id":"c_member_wb","audience":"family","domain":"home","kind":"event","content":"...","sha256":"..."}
+  ```
+- **满 12 个月压实墓碑**（`captures-YYYY-MM.tombstone.jsonl`）：每月 1 日守护任务将已满 12 个月且已处理的分片抹除 `content`，替换为墓碑行并删除原分片：
+  ```json
+  {"capture_id":"01J...","recorded_at":"2026-12-13T10:00:00+08:00","user_id":"u_member_01","client_id":"c_member_wb","sha256":"..."}
+  ```
+
+### 3.4 哈希链审计日志（`streams/audit/audit-YYYY-MM.jsonl`）
+- 每次鉴权失败、票据申领/审批/消费/越权拒止、队列裁决、批次合入/回滚均追加一行，包含前一行的 `prev_hash` 与当前行 `hash`（SHA-256 链式防篡改）；若审计详情涉及 L2 上下文，详情字段必须先调用 `VaultKeyring.sealToArmored()` 同级加密（禁止明文入审计，L3 命中只记规则代号绝不记原文）。
+
+### 3.5 内容寻址附件（`cas/sha256/{前2位}/{完整64位sha256}.{ext}`）
+- 附件经 `POST /api/attachments` 通过 MIME 白名单与 L3 强特征扫描后，计算全文 SHA-256 落盘；相同内容天然幂等去重，Frontmatter `attachments` 字段仅保存 64 位小写 hex 哈希。

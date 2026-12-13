@@ -1,0 +1,24 @@
+[Unit]
+Description=Family Knowledge Base MCP & Admin Server
+After=network.target
+
+[Service]
+Type=simple
+User=fkb
+Group=fkb
+WorkingDirectory=/opt/fkb
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=768
+Environment=FKB_DATA_DIR=/var/lib/fkb
+ExecStart=/usr/bin/node /opt/fkb/apps/server/dist/index.js
+Restart=on-failure
+RestartSec=3
+MemoryMax=768M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/fkb
+
+[Install]
+WantedBy=multi-user.target

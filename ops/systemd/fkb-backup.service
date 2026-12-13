@@ -1,0 +1,11 @@
+[Unit]
+Description=FKB Daily Encrypted Backup to Aliyun OSS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/opt/fkb/ops/systemd/fkb-backup.sh
+MemoryMax=512M

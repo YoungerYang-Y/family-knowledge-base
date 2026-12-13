@@ -1,0 +1,45 @@
+# 安全不变量与纵深防线
+
+> **所属模块**：`@fkb/crypto`、`@fkb/core`、`@fkb/eval` | **当前状态**：`VaultKeyring`、`detectL3Violation`（含 P2）与 `canAccessSpace` 已落地；10 条全链路不变量测试待 Step 2 实现
+
+## 1. 十条硬不变量（INV-01 ~ INV-10）
+
+所有不变量均需在 `packages/eval` 中建立自动化测试，在接公网之前必须 100% 全绿：
+
+| 编号 | 名称 | 验证标准 |
+|---|---|---|
+| **INV-01** | L3 零落盘 | `capture`/`propose`/附件上传含身份证、Luhn 银行卡或私钥时，服务端硬拒且全盘（Git/SQLite/JSONL/日志）零字节残留 |
+| **INV-02** | 锁态熔断不阻塞 | `VaultKeyring` 处于 `LOCKED` 时，L2 熔断与提案 100% 公钥加密落盘至 `vault_l2/quarantine/` |
+| **INV-03** | 索引零泄露 | 对 `control.sqlite` 与 `index.sqlite` 做二进制扫描，零 L2 正文明文；`idempotency_store` 不存 L2 明文 |
+| **INV-04** | 双重空间隔离 | `member` 探不到 `admin private`；`admin` 日常探不到 `member private`；`coding` 凭证读不到 `family`/`private` |
+| **INV-05** | 实体切片不消失 | 某实体关联 1 条 L2 + 1 条私有 + 5 条家庭 L1，`member` 调用 `get` 恰得 5 条 L1 |
+| **INV-06** | 票据防越权复用 | 票据夹带未授权 ID、超 `max_reads`、过期或跨 `client_id` 使用，整单拒绝并写入审计 |
+| **INV-07** | 管家无自批 | `can_curate` 凭证发起的 L2 变更与四类例外 100% 进入确认队列，无任何自动落库路径 |
+| **INV-08** | 删除传播 | 作废或整批回滚后，实体切片、热地图与 FTS5 索引同步清除 |
+| **INV-09** | 幂等与读己之写 | 同 `idempotency_key` 并发 10 次仅落 1 条；写入后同毫秒 `search` 可命中 |
+| **INV-10** | 索引无损重建 | 删除 `index.sqlite` 执行 `reconcile` 重建后，检索/目标/切片结果完全一致且 `control.sqlite` 完好 |
+
+## 2. L2 非对称密钥环（`VaultKeyring`）
+
+实现位于 [packages/crypto/src/keyring.ts](../../packages/crypto/src/keyring.ts)：
+- `config/vault.json` 仅存 `age` 公钥与主口令（`scrypt` work factor 18）装甲加密的私钥，**绝无明文密钥落盘**。
+- 服务启动默认 `LOCKED`：L1 读写、L2 熔断加密写入（公钥）均正常工作。
+- 管理员在管理面输入主口令后，私钥与随机一次性掩码（`sessionPad`）异或驻留内存；锁定或 `SIGTERM` 时双 Buffer 填零。
+- 兼容标准 `age` 格式，应急时可用 `age -d` 离线救灾（见 [ops/break-glass/restore-offline.sh](../../ops/break-glass/restore-offline.sh)）。
+
+## 3. L3 强特征拒止与 P2 防误杀
+
+实现位于 [packages/crypto/src/l3-detector.ts](../../packages/crypto/src/l3-detector.ts)：
+- 覆盖中国 18 位身份证（含 GB 11643 校验位）、PEM 私钥块、age 私钥、阿里云 `LTAI` AK、`sk-`/`ghp_`/`fkb_live_` 等 API 凭证。
+- 银行卡 PAN 须同时满足 **主流卡组织 BIN（银联 62 / Visa 4 / MC 51–55 & 2221–2720 / Amex 34 & 37 十五位 / JCB 3528–3589）+ Luhn 校验**。
+- **P2 语境豁免**：前后 24 字命中 `订单|运单|快递|物流|单号|序列号|条码|型号|SN|NO.` 时豁免误杀；若同窗口同时出现金融关键词（`银行卡|信用卡|借记卡|卡号|银联|Visa|Mastercard|Amex|CVV|账单`），触发反豁免继续拦截。
+
+## 4. L2 熔断温和回执与 P3 会话回显
+
+- 成员写入触发 L2 熔断时，严禁返回报错或“待审查”字样，统一返回 `SEALED_PENDING_ARCHIVE` 温和提示。
+- 服务端维护进程内 `SessionEchoCache`（≤ 100 条、临时密钥加密、绑定 `user_id + client_id`、TTL 30 分钟到期清零、绝不落盘），确保本人同客户端在 30 分钟内通过 `search(include_recent_captures:true)` 仍可读回，消除“刚记的话消失了”的错觉；裁决入库后自动去重。
+
+## 5. 管理面与附件防线
+
+- **管理面**：默认仅监听 `127.0.0.1:8788`（SSH 隧道访问）；如确需公网暴露，强制高熵主口令 + RFC 6238 TOTP + 5 次失败封禁 IP。
+- **附件上传（`POST /api/attachments`）**：不走 MCP 参数；MIME 白名单拒绝可执行文件；文本/PDF/文件名同步过 L3 强特征检测；通过后按 SHA-256 写入 `cas/` 去重。

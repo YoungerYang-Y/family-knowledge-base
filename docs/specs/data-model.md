@@ -1,0 +1,51 @@
+# 内容模型、生命周期与治理规则
+
+> **所属模块**：`@fkb/schema`、`@fkb/core` | **当前状态**：`EntryFrontmatterSchema` 已落地；确定性规则引擎待 Step 2 实现
+
+## 1. 核心维度与 Frontmatter 契约
+
+契约真源位于 [packages/schema/src/entry.ts](../../packages/schema/src/entry.ts)：
+
+- **受众（`audience`）**：`private`（必填 `owner_id`）、`family`、`workspace`（对应 `domain`）。`capture` 默认 `private`，`family` 必须显式指定。
+- **敏感度（`sensitivity`）**：`L1`（普通明文）、`L2`（存根明文 + 正文/ext age 密文分离）、`L3_POINTER`（高危资产脱敏指针卡，原文永不入库）。
+- **重要度（`importance`）**：`routine`、`high`、`critical`。
+- **阶段（`stage`）**：`archived`、`frozen`（v1.1 P4 冷冻退热地图，红线禁冻）、`superseded`、`deprecated`、`deleted`。
+- **类型（`type`）**：`fact`、`preference`、`decision`、`ledger`、`goal`、`project`、`entity`、`procedure`。
+- **双时间轴**：`recorded_at`（记录时刻）与 `valid_from` / `valid_until`（生效区间），统一采用带时区的 ISO 8601 字符串。
+- **结构化扩展（`ext`）**：按 `sensitivity × type` 判别校验：
+  - `sensitivity === 'L3_POINTER'` → 必须满足 `L3PointerExtSchema`（`asset_name`、`holder_label`、`masked_hint`、`vault_pointer`、`expires_at?`、`alert_days_before`）。
+  - `type === 'goal'` → 必须满足 `GoalExtSchema`（`horizon: short|mid|long`、`status: draft|active|blocked|completed|dropped`、`parent_goal_id?`、`review_at?`、`progress_summary?`）。
+- **红线与校准**：`is_redline=true` 必须提供脱敏 `redline_l1_summary`（≤ 120 字）供热地图常驻展示；`is_calibration=true` 用于行为校准规则。
+
+## 2. L2 / L3 领域切分标准
+
+| 领域 | L3（原文永不入库，仅 `L3_POINTER` 指针卡） | L2（加密存储，单次定向批准可读/整理） |
+|---|---|---|
+| 身份证件 | 身份证/护照/驾照号、户口本页、证件扫描件 | 真实姓名与出生年月、证件到期日、签发地、尾号后四位 |
+| 财务资产 | 银行卡号、支付/网银密码、私钥、完整账单、精确净资产 | 月/年预算区间、大额支出/装修资金计划、房贷量级、消费约束 |
+| 健康医疗 | 完整病历、化验单影像原图、医保卡号、敏感诊断原件 | 过敏原清单、长期忌口、常用药剂量习惯、关键既往史摘要 |
+| 居住出行 | 精确门牌、门锁/门禁密码、访客码、实时精确行踪 | 城市/片区、户型家电状况、出行计划偏好 |
+| 账号凭证 | 所有密码、API Key、私钥、助记词 | 订阅清单（名称、续费日、密码库分组路径） |
+| 法律人际 | 合同原文、纠纷证据、极私密情绪原文 | 保单保障与理赔电话、人际忌讳、重大决策权衡 |
+
+## 3. 生命周期与确定性规则引擎
+
+服务端不调用大模型，由确定性规则引擎决定 `propose` 的流转去向：
+
+1. **捕获（`capture`）**：极简默认追加。L3 强特征内存硬拒绝；L2 疑似公钥加密入 `vault_l2/quarantine/` 并入 `SENSITIVITY_FUSE` 队列；L1 同步写月分片 JSONL + `captures_recent`（读己之写）。
+2. **整理（管家 `can_curate`）**：外部管家定期拉取未整理流水，对齐实体 `aliases` 防裂变，通过 `propose` 提交结构化变更。
+3. **规则引擎分流（优先级自上而下）**：
+   ```text
+   1. 触及 L2（新或旧为 L2）                     → SENSITIVITY_FUSE（强制入队，密文落 quarantine）
+   2. 破坏性操作（deprecate / merge_entity）      → DESTRUCTIVE（入队）
+   3. 跨成员修改 decision 或高优 fact             → CONFLICT（入队，不覆盖）
+   4. importance !== 'routine' 或 is_calibration  → HIGH_IMPORTANCE（入队）
+   5. 管家自动合入配额超限（单批>8 或 24h>12）    → QUOTA_CIRCUIT_BREAK（入队 + 告警）
+   6. 其余常规流转：
+        - dry_run = true                         → DRY_RUN_AUTO（入队观察）
+        - dry_run = false                        → 自动写 Markdown → Git Commit → 更新 index.sqlite → 标记源流水已整理
+   ```
+4. **确认队列与超时催办**：审批卡固定三行（旧内容 → `change_summary` 建议修改 → 来源对话），附服务端 Diff 折叠兜底，同意/拒绝两键。队列超 15 条或最老项超 7 天触发催办告警，**只催办、永不自动批驳**。
+5. **归档压实与冷冻**：
+   - 流水 JSONL 按月分片，满 12 个月整片压实为 `.tombstone.jsonl`（仅保留 ID、时间戳、主体与审计哈希）。
+   - 完结超过 90 天无新流水的 `project`/`goal` 可流转为 `frozen`，退出热地图、检索降权至 `0.6`。

@@ -1,0 +1,120 @@
+# 系统架构与存储拓扑
+
+> **所属模块**：全仓（`@fkb/*`） | **当前状态**：Monorepo 骨架、`canAccessSpace` 与 `/health` 已落地；存储/内核/管理面按 Step 1–3 推进
+
+## 1. 运行拓扑
+
+单一 Node 22 LTS 进程（`fkb-server`）独占读写数据目录，消除多进程文件锁与 Git 并发冲突。远程 MCP 统一使用 Streamable HTTP（`/mcp`），Admin UI 默认仅监听 `127.0.0.1:8788` 通过 SSH 隧道访问。
+
+```text
+[公网接入客户端（与品牌解耦）]
+  ├─ 全能管家凭证 (admin + can_curate=true，如云端 Muse)
+  ├─ 成员日常凭证 (member，如 WorkBuddy)
+  └─ 专项工作区凭证 (指定用户 + workspace:coding，如 IDE Agent)
+          │ HTTPS (TLS 1.3, 443)
+┌─────────────────────────────────────────────────────────────┐
+│ Caddy / Nginx 反向代理 (TLS 卸载、IP 限流、Header 清洗)       │
+└─────────┬─────────────────────────────────────────┬─────────┘
+          │ /mcp, /api/attachments                  │ 127.0.0.1:8788 (SSH 隧道)
+          ▼                                         ▼
+┌─────────────────────────────────────────────────────────────┐
+│ fkb-server (Node 22 LTS, systemd, 单进程独占写锁)             │
+│  ├─ Auth Gateway (纯 Bearer SHA-256 映射 → User + Client)    │
+│  ├─ Core Engine (RBAC + 空间收窄、熔断、自动流转、三层召回)     │
+│  ├─ Vault Keyring (仅驻内存 age 私钥，重启默认 LOCKED)        │
+│  └─ Admin SSR UI (Hono 直出 HTML，零前端构建)                 │
+└────┬──────────────┬──────────────┬──────────────┬───────────┘
+     ▼              ▼              ▼              ▼
+[Git 归档真源] [L2 密文载荷区] [JSONL 分片流水] [双 SQLite]
+                          │ 每日 03:30 树外独立进程
+                          ▼ [Restic 异地加密备份 → 阿里云 OSS]
+```
+
+## 2. Monorepo 分层与依赖方向
+
+```text
+packages/schema   (零 IO：Zod 契约、6 工具入参出参、错误码)
+packages/crypto   (零业务：age 信封加密、L3 强特征检测器)
+        │
+        ▼
+packages/storage  (Git 原子事务、JSONL 月分片压实、双 SQLite、CAS 附件、中文分词)
+        │
+        ▼
+packages/core     (RBAC+凭证求值、熔断、80% 自动流转、实体切片、三层召回)
+        │
+   ┌────┴────┐
+   ▼         ▼
+apps/server  packages/eval (含 src/fixtures/ 种子集)
+  └─ src/cli/ (reconcile / bootstrap / init-vault / compile-skill，编译至 dist/cli/*.js)
+
+ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
+```
+
+## 3. 磁盘布局（`/var/lib/fkb`，权限 `0700`）
+
+数据目录位于代码树外，禁止进入任何远端 Git 仓库：
+
+```text
+/var/lib/fkb/
+├── config/
+│   └── vault.json                 # age 公钥 + 主口令 scrypt 加密的私钥信封（无明文密钥）
+├── repo/                          # 本地 Git 归档真源（服务端独占 commit）
+│   ├── entries/
+│   │   ├── private/{user_id}/{ulid}.md
+│   │   ├── family/{ulid}.md
+│   │   └── workspace/{domain}/{ulid}.md
+│   └── tombstones/
+├── vault_l2/
+│   ├── archived/{ulid}.sealed     # 已归档 L2 正文与 ext（age 密文）
+│   └── quarantine/{id}.sealed     # 熔断/待裁决 L2 密文隔离区
+├── cas/
+│   └── sha256/{前2位}/{完整sha256}.{ext}
+├── streams/
+│   ├── captures/captures-YYYY-MM.jsonl   # 满 12 个月整片压实为 .tombstone.jsonl
+│   └── audit/audit-YYYY-MM.jsonl         # 哈希链审计流水，敏感载荷同级加密
+└── state/
+    ├── control.sqlite             # 控制面：用户、凭证、队列、票据、幂等、批次、系统状态
+    └── index.sqlite               # 派生索引：entries_meta、entries_fts、captures_recent（可删重建）
+```
+
+## 4. 身份与双重空间权限模型
+
+### 第一层：用户角色与归属/裁决解耦
+
+| 角色 | 日常 MCP 空间上限 | L2 / L3 | 管理面 |
+|---|---|---|---|
+| `member` | 自身 `private`、`family`、已授权 `workspace` | L3 仅指针卡；L2 只见存根，熔断路由至 `l2_arbiter_user_id` | 无 |
+| `admin` | 自身 `private`、`family`、已授权 `workspace`（日常同样禁跨读他人 `private`） | 同上；消费/整理 L2 须走 `request_access` 票据 | 独占：解锁私钥、裁决队列、批票据、管凭证、整批回滚 |
+
+`users.l2_arbiter_user_id` 将归属者与裁决者解耦，未来将另一半敏感数据裁决权下放时仅修改字段与管理视图，无需迁移文件或 Git 历史。
+
+### 第二层：客户端凭证收窄
+
+每个 Agent 客户端拥有独立静态 Bearer 凭证（`fkb_live_{32位Base62}`，数据库仅存 SHA-256），解析为 `AuthContext { user, client }`：
+- `allowed_audiences` 与 `workspace_whitelist` 恒为用户权限子集（例如 IDE 编码凭证仅放行 `workspace:coding`，即使发生提示词注入也无法触碰 `family`/`private`）。
+- `can_curate` 仅授予管理员指定的管家凭证（如 Muse）：可拉取待整理流水、刷新巡检心跳、发起 `request_access(mode:"curate")`，仍无常驻 L2 读、无自批、无删除、无跨读他人 `private` 流水。
+
+## 5. 三层召回体系
+
+1. **热地图（`context` 开场加载，≤ 1500 字）**：字典序稳定前缀输出可见实体目录（`id + stub_title + aliases`）、`is_calibration` 行为校准规则、`is_redline` 脱敏红线摘要，以及近 14 天活跃短中期目标与挂起决策；`frozen` 条目硬过滤不入热地图。
+2. **域场景包（`context(domain)` 按任务装配）**：按指定域拼接该域 `high`/`critical` 级 L1 约束与关键规范。
+3. **温检索（`search` + `get` 按需深查）**：`canAccessSpace` 强制 SQL 过滤；FTS5 BM25（`Intl.Segmenter` 预分词）+ `aliases` 精确加权 + 阶段衰减（`archived: 1.0`、`captures_recent: 0.7`、`frozen: 0.6`、`superseded: 0.25`）；实体页按调用方权限实时切片组装 L1 条目。
+
+## 6. HTTP 端点、管理面与后台守护契约（`apps/server`）
+
+### 6.1 公网接入端口（默认 `127.0.0.1:8787`，经 Caddy 反代暴露 HTTPS）
+- `POST /mcp`：MCP Streamable HTTP 单一入口；强制 Bearer 常量时间鉴权（SHA-256 比对）与按 `client_id` 的 RPM / 日写配额滑动窗口限流。
+- `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；强制大小上限（≤ 20MB）、MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
+- `GET /health`：最小存活探针（不含敏感状态）。
+
+### 6.2 管理面端口（默认 `127.0.0.1:8788`，仅本地 SSH 隧道；若公网暴露强制主口令 + RFC 6238 TOTP + 5 次失败封 IP）
+采用 Hono SSR 直出 HTML（零前端打包构建），固定四大模块：
+1. **L2 密钥环控制台**：查看 `LOCKED / UNLOCKED` 状态、输入主口令内存挂载私钥、一键锁定清零内存掩码。
+2. **三行例外审批台**：展示 `old_summary_line → new_summary_line (change_summary) → source_line`，附服务端 Diff 折叠兜底，提供“同意 / 拒绝”两键裁决。
+3. **L2 访问票据放行台**：展示申领用户、客户端、模式（`curate / consume`）、意图与目标存根清单；验证 TOTP 后签发默认 **15 分钟有效期、限次（默认 `max_reads=3`）** 票据。
+4. **成员凭证与批次治理台**：签发/吊销静态 Bearer 凭证、切换 `auto_archive_dry_run` 开关、按 `batch_id` 一键逆序回滚管家自动合入批次。
+
+### 6.3 进程内/定时守护巡检
+- **告警巡检**：`last_steward_sync_at` > 48h 失联、`proposals_queue` `PENDING` > 15 条或最老 > 7 天、`L3_POINTER` 进入 `expires_at - alert_days_before` 窗口 → 触发境内 Webhook（飞书/企微/Bark 模板），只催办不自动批驳。
+- **月度流水压实**：每月 1 日将满 12 个月且已处理的 `captures-YYYY-MM.jsonl` 压实为 `.tombstone.jsonl`。
+- **启动对账**：启动时校验 Git `HEAD` 与 `system_state.last_reconciled_git_head` / `index.sqlite` 一致性，不一致时自动或提示触发 `reconcile`。

@@ -1,0 +1,23 @@
+# Example Caddy reverse proxy config for FKB (MCP + attachments only; Admin UI stays on 127.0.0.1:8788 via SSH tunnel)
+fkb.example.com {
+  handle /mcp {
+    reverse_proxy 127.0.0.1:8787 {
+      flush_interval -1
+    }
+  }
+
+  handle /api/attachments {
+    request_body {
+      max_size 20MB
+    }
+    reverse_proxy 127.0.0.1:8787
+  }
+
+  handle /health {
+    reverse_proxy 127.0.0.1:8787
+  }
+
+  handle {
+    respond "Not Found" 404
+  }
+}
