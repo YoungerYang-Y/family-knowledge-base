@@ -8,3 +8,4 @@ export * from './jsonl-streams.js';
 export * from './paths.js';
 export * from './reconcile.js';
 export * from './vault-store.js';
+export * from './archive-publication.js';

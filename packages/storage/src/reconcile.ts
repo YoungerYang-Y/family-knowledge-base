@@ -1,4 +1,5 @@
 import { existsSync, renameSync, unlinkSync } from 'node:fs';
+import { recoverPublication } from './archive-publication.js';
 import { ControlDatabase } from './control-db.js';
 import { GitArchiveRepo } from './git-repo.js';
 import { IndexDatabase } from './index-db.js';
@@ -26,6 +27,7 @@ function removeSqliteSidecars(dbPath: string): void {
  */
 export function rebuildIndex(dataDir: string): RebuildIndexResult {
   const paths = ensureDataLayout(dataDir);
+  recoverPublication(paths);
   const gitRepo = new GitArchiveRepo(paths.repoDir);
   const captureStore = new CaptureStreamStore(paths.capturesDir);
 
@@ -40,11 +42,17 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
 
   const tmpIndexDb = new IndexDatabase(tmpIndexPath);
   const consolidatedCaptureIds = new Set<string>();
+  const entryPathsById = new Map<string, string>();
   let failed = false;
   try {
     const entryFiles = gitRepo.listEntryFiles();
     for (const relPath of entryFiles) {
       const parsed = gitRepo.readEntryFile(relPath);
+      const previousPath = entryPathsById.get(parsed.frontmatter.id);
+      if (previousPath !== undefined) {
+        throw new Error(`ERR_DUPLICATE_ENTRY_ID: ${parsed.frontmatter.id} in ${previousPath} and ${relPath}`);
+      }
+      entryPathsById.set(parsed.frontmatter.id, relPath);
       const bodyPlain = parsed.frontmatter.sensitivity === 'L2' ? null : parsed.body;
       tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha);
       for (const cid of parsed.frontmatter.source.capture_ids) {
@@ -53,6 +61,7 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
       entriesIndexed++;
     }
 
+    gitRepo.assertClean();
     const activeCaptures = captureStore.readAllActiveCaptures();
     for (const cap of activeCaptures) {
       tmpIndexDb.upsertCaptureRecent({

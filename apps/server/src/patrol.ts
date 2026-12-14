@@ -5,7 +5,7 @@ import type { EntryMetaRow } from '@fkb/storage';
 export type WebhookProvider = 'feishu' | 'wecom' | 'bark';
 
 export interface AlertEvent {
-  code: 'STEWARD_OFFLINE' | 'QUEUE_BACKLOG' | 'L3_POINTER_EXPIRING' | 'QUOTA_CIRCUIT_BREAK';
+  code: 'STEWARD_OFFLINE' | 'QUEUE_BACKLOG' | 'L3_POINTER_EXPIRING' | 'QUOTA_CIRCUIT_BREAK' | 'CAPTURE_COMPACTION_BLOCKED';
   title: string;
   body: string;
 }
@@ -56,11 +56,12 @@ const HOURS_48_MS = 48 * 60 * 60 * 1000;
 const DAYS_7_MS = 7 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Compacts monthly capture JSONL shards that are >= 12 months old AND have zero
- * remaining unconsolidated captures in index.sqlite (never drops unprocessed captures).
- */
-export function compactEligibleCaptureMonths(engine: FkbCoreEngine, now: Date = new Date()): string[] {
+/** 仅在分片中每个 ID 均能确认已整理后，压实满 12 个月的流水。 */
+export function compactEligibleCaptureMonths(
+  engine: FkbCoreEngine,
+  now: Date = new Date(),
+  alerts: AlertEvent[] = [],
+): string[] {
   const capturesDir = engine.paths.capturesDir;
   if (!existsSync(capturesDir)) return [];
 
@@ -77,20 +78,35 @@ export function compactEligibleCaptureMonths(engine: FkbCoreEngine, now: Date = 
     const ageMonths = (nowYear - Number(yStr)) * 12 + (nowMonth - Number(mStr));
     if (ageMonths < 12) continue;
 
-    // Guard: never compact a month that still has unconsolidated captures
-    const pendingRow = engine.indexDb.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM captures_recent
-         WHERE consolidated = 0 AND substr(recorded_at, 1, 7) = ?`,
-      )
-      .get(ym) as { cnt: number };
-    if (pendingRow.cnt > 0) continue;
+    const records = engine.captureStore.readMonth(ym);
+    const getState = engine.indexDb.db.prepare('SELECT consolidated FROM captures_recent WHERE id = ?');
+    let missingCount = 0;
+    let hasPending = false;
+    for (const record of records) {
+      const row = getState.get(record.id) as { consolidated: number } | undefined;
+      if (!row) missingCount++;
+      else if (row.consolidated !== 1) hasPending = true;
+    }
+    if (missingCount > 0) {
+      alerts.push({
+        code: 'CAPTURE_COMPACTION_BLOCKED',
+        title: '流水索引不完整，已阻止压实',
+        body: `${ym} 分片有 ${missingCount} 条流水缺少索引，原文件已保留；请停服后重建索引。`,
+      });
+      engine.auditStore.append({
+        timestamp: now.toISOString(), actor_user_id: 'system', actor_client_id: 'patrol-daemon',
+        action: 'CAPTURE_COMPACTION_BLOCKED', target_ids: [ym], result: `INDEX_MISSING:${missingCount}`,
+      });
+      continue;
+    }
+    if (hasPending) continue;
 
     const res = engine.captureStore.compactMonthToTombstone(ym);
     if (res.compactedCount > 0) {
-      engine.indexDb.db
-        .prepare(`DELETE FROM captures_recent WHERE consolidated = 1 AND substr(recorded_at, 1, 7) = ?`)
-        .run(ym);
+      const deleteCapture = engine.indexDb.db.prepare('DELETE FROM captures_recent WHERE id = ? AND consolidated = 1');
+      engine.indexDb.db.transaction(() => {
+        for (const record of records) deleteCapture.run(record.id);
+      })();
       engine.auditStore.append({
         timestamp: now.toISOString(),
         actor_user_id: 'system',
@@ -168,7 +184,7 @@ export async function runMaintenancePatrol(
   }
 
   // 4. Monthly capture tombstone compaction (>= 12 months, all consolidated)
-  const compactedMonths = compactEligibleCaptureMonths(engine, now);
+  const compactedMonths = compactEligibleCaptureMonths(engine, now, alerts);
 
   if (notifier) {
     for (const alert of alerts) {

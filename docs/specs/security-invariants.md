@@ -19,6 +19,11 @@
 | **INV-09** | 幂等与读己之写 | 同 `idempotency_key` 并发 10 次仅落 1 条；写入后同毫秒 `search` 可命中 |
 | **INV-10** | 索引无损重建 | 删除 `index.sqlite` 执行 `reconcile` 重建后，检索/目标/切片结果完全一致且 `control.sqlite` 完好 |
 
+### 关键回归条件
+
+- INV-09 原客户端、幂等键和请求在重启或配对恢复后回放原结果。已有记录时，缺少密钥或与已存校验值不匹配均拒绝启动。
+- INV-10 启动对账包含未压实流水。压实逐条确认索引中存在对应 ID 且均已整理，缺少记录时保留原分片并发出告警。
+
 ## 2. L2 非对称密钥环（`VaultKeyring`）
 
 实现位于 [packages/crypto/src/keyring.ts](../../packages/crypto/src/keyring.ts)：

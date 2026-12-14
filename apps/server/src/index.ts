@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { FkbCoreEngine } from '@fkb/core';
 import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import { FkbError } from '@fkb/schema';
-import { CasAttachmentStore, IndexDatabase, rebuildIndex, resolveDataPaths } from '@fkb/storage';
+import { CasAttachmentStore, rebuildIndex, resolveDataPaths } from '@fkb/storage';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { createAdminApp } from './admin-app.js';
@@ -103,26 +103,29 @@ export function createApp(): Hono {
   return app;
 }
 
-export function bootProductionServer(): void {
-  const dataDir = process.env['FKB_DATA_DIR'] ?? '/var/lib/fkb';
+export function createProductionEngine(
+  dataDir: string,
+  idempotencyHmacKey?: string,
+): FkbCoreEngine {
   const paths = resolveDataPaths(dataDir);
   const vaultConfig = JSON.parse(readFileSync(paths.vaultConfigFile, 'utf8')) as VaultConfigFile;
-  const keyring = new VaultKeyring(vaultConfig); // Starts in LOCKED state by design (INV-02)
-  const engine = new FkbCoreEngine({
+  const keyring = new VaultKeyring(vaultConfig); // 启动保持 LOCKED（INV-02）。
+
+  // 打开索引、启动监听和巡检前，从归档与活跃流水完整恢复派生状态。
+  // 流水追加不会改变 Git HEAD，不能仅以 HEAD 相同判定索引完整。
+  rebuildIndex(paths.root);
+  return new FkbCoreEngine({
     dataDir: paths.root,
     keyring,
-    idempotencyHmacKey: process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
+    idempotencyHmacKey,
   });
+}
 
-  // Startup reconciliation check (architecture.md Section 6.3)
-  const headSha = engine.gitRepo.getHeadSha();
-  const lastReconciled = engine.controlDb.getState('last_reconciled_git_head');
-  if (headSha && headSha !== lastReconciled) {
-    engine.indexDb.close();
-    rebuildIndex(paths.root);
-    engine.indexDb = new IndexDatabase(paths.indexDbFile);
-  }
-
+export function bootProductionServer(): void {
+  const engine = createProductionEngine(
+    process.env['FKB_DATA_DIR'] ?? '/var/lib/fkb',
+    process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
+  );
   const publicApp = createPublicApp({ engine });
   const adminApp = createAdminApp({
     engine,
@@ -157,7 +160,7 @@ export function bootProductionServer(): void {
 
   const shutdown = (): void => {
     clearInterval(patrolTimer);
-    keyring.lock();
+    engine.keyring.lock();
     publicServer.close();
     adminServer.close();
     engine.close();

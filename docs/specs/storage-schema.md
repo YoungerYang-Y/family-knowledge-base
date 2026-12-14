@@ -120,6 +120,8 @@ CREATE INDEX idx_tickets_lookup ON access_tickets(client_id, status);
 
 ---
 
+幂等 HMAC 默认使用 `config/idempotency.key`（随机 32 字节的 64 位小写十六进制表示，文件权限 0600），显式 `FKB_IDEMPOTENCY_HMAC_KEY` 优先。控制库 `system_state.idempotency_key_check` 保存固定输入的 HMAC 用于校验密钥，恢复时遵循[密钥配对说明](../runbooks/backup-and-restore.md)。
+
 ## 2. 派生索引数据库（`state/index.sqlite`）
 
 **纯派生状态（INV-10）**：可随时物理删除并通过 `pnpm fkb:reconcile --rebuild-index`（生产机 `node /opt/fkb/apps/server/dist/cli/reconcile.js --rebuild-index`）从 `repo/`、`vault_l2/` 存根与未压实 `streams/captures/` 无损重建。
@@ -153,6 +155,8 @@ CREATE TABLE entries_meta (
   stub_title TEXT NOT NULL,
   aliases_json TEXT NOT NULL,
   relations_json TEXT NOT NULL,
+  source_json TEXT NOT NULL,
+  attachments_json TEXT NOT NULL,
   ext_json TEXT,                         -- L2 恒为 NULL
   body_plain TEXT,                       -- L2 恒为 NULL
   git_commit_sha TEXT NOT NULL
@@ -187,6 +191,8 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
 
 ---
 
+生产启动从 Git 和活跃 JSONL 重建以上表。旧索引缺少来源和附件字段，离线工具需先执行重建。遇同一 ID 出现在多份 Markdown 时，重建抛出 `ERR_DUPLICATE_ENTRY_ID` 并保留原索引。
+
 ## 3. 物理文件落盘格式契约
 
 ### 3.1 Git 归档 Markdown（`repo/entries/.../{ulid}.md`）
@@ -199,6 +205,16 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
   - **L2 存根**：YAML Frontmatter（仅保留脱敏元数据与 `stub_title`，**省略 `ext`**）+ 固定占位符正文 `<!-- SEALED_IN_VAULT_L2 -->`。真实正文与 `ext` 封存在 `vault_l2/archived/{id}.sealed`。
 - **Git Commit Trailer**：自动合入提交必须附带 `FKB-Batch-Id: {batch_id}`、`FKB-Actor: {user_id}/{client_id}` 以支持整批追溯与逆序 `git revert`。
 
+正文首尾空白、缩进、空行和换行符按原字符串往返。历史文件以磁盘中存储的内容为准，无法区分早期序列化器自动补上的末尾换行与用户输入的换行。
+
+#### 归档失败恢复
+
+[发布逻辑](../../packages/storage/src/archive-publication.ts)在独占数据仓库内执行，适用于自动合入、批准、管理员删除和离线创世导入。
+
+1. 检查归档工作目录干净，在 `state/archive-pending.json` 原子写入事务 ID、父提交、涉及的归档路径及待替换的旧密文。恢复记录权限 0600，不含 L2 明文。
+2. 本地数据提交携带 `FKB-Transaction` 标识。对账位置、`last_archive_transaction` 和对应审批、自动合入批次及幂等回执按适用路径在同一控制库事务内提交。派生索引先完成，控制库成功后清理恢复记录。
+3. 提交失败或中途退出时，恢复程序对照控制库完成标记。已确认的版本保留，未确认的版本只在父提交及事务身份匹配时撤销本次提交并恢复原文件和密文。索引已提交但控制库提交失败时停用索引并保留恢复记录，停服重建后继续。发现无关 HEAD 变动或未提交文件时拒绝发布新索引。
+
 ### 3.2 `age` 加密文件（`vault_l2/{archived,quarantine}/*.sealed`）
 - 标准 `age` ASCII Armor 格式（`-----BEGIN AGE ENCRYPTED FILE-----`），离线可直接用 `age --decrypt -i key.txt` 解密。
 - 解密后载荷结构：
@@ -210,7 +226,7 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
   ```json
   {"id":"01J...","recorded_at":"2026-12-13T10:00:00+08:00","user_id":"u_member_01","client_id":"c_member_wb","audience":"family","domain":"home","kind":"event","content":"...","sha256":"..."}
   ```
-- **满 12 个月压实墓碑**（`captures-YYYY-MM.tombstone.jsonl`）：每月 1 日守护任务将已满 12 个月且已处理的分片抹除 `content`，替换为墓碑行并删除原分片：
+- **满 12 个月压实墓碑**（`captures-YYYY-MM.tombstone.jsonl`）：每小时巡检将已满 12 个月且逐条确认已处理的分片抹除 `content`，替换为墓碑行并删除原分片：
   ```json
   {"capture_id":"01J...","recorded_at":"2026-12-13T10:00:00+08:00","user_id":"u_member_01","client_id":"c_member_wb","sha256":"..."}
   ```

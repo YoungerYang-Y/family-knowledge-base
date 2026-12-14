@@ -1,6 +1,6 @@
 # 系统架构与存储拓扑
 
-> **所属模块**：全仓（`@fkb/*`） | **当前状态**：Step 1–4 工程代码与全量测试（49/49）已全部落地，待阿里云 2C2G 上机部署与 14 天 dry-run 观察
+> **所属模块**：全仓（`@fkb/*`） | **当前状态**：Step 1–4 工程代码已落地，待阿里云 2C2G 上机部署与 14 天 dry-run 观察
 
 ## 1. 运行拓扑
 
@@ -57,6 +57,7 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 ```text
 /var/lib/fkb/
 ├── config/
+│   ├── idempotency.key            # 未配置外部密钥时生成，与控制库配对恢复
 │   └── vault.json                 # age 公钥 + 主口令 scrypt 加密的私钥信封（无明文密钥）
 ├── repo/                          # 本地 Git 归档真源（服务端独占 commit）
 │   ├── entries/
@@ -100,6 +101,8 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 2. **域场景包（`context(domain)` 按任务装配）**：按指定域拼接该域 `high`/`critical` 级 L1 约束与关键规范。
 3. **温检索（`search` + `get` 按需深查）**：`canAccessSpace` 强制 SQL 过滤；FTS5 BM25（`Intl.Segmenter` 预分词）+ `aliases` 精确加权 + 阶段衰减（`archived: 1.0`、`captures_recent: 0.7`、`frozen: 0.6`、`superseded: 0.25`）；实体页按调用方权限实时切片组装 L1 条目。
 
+自动合入和审批共用归档逻辑，审批冲突保留待处理状态。
+
 ## 6. HTTP 端点、管理面与后台守护契约（`apps/server`）
 
 ### 6.1 公网接入端口（默认 `127.0.0.1:8787`，经 Caddy 反代暴露 HTTPS）
@@ -115,6 +118,9 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 4. **成员凭证与批次治理台**：签发/吊销静态 Bearer 凭证、切换 `auto_archive_dry_run` 开关、按 `batch_id` 一键逆序回滚管家自动合入批次。
 
 ### 6.3 进程内/定时守护巡检
+
+- 启动时先按[归档恢复协议](./storage-schema.md)处理未完成的发布，再重建索引。遇到无法归属的提交或脏归档时停止启动，保留现场。
 - **告警巡检**：`last_steward_sync_at` > 48h 失联、`proposals_queue` `PENDING` > 15 条或最老 > 7 天、`L3_POINTER` 进入 `expires_at - alert_days_before` 窗口 → 触发境内 Webhook（飞书/企微/Bark 模板），只催办不自动批驳。
-- **月度流水压实**：每月 1 日将满 12 个月且已处理的 `captures-YYYY-MM.jsonl` 压实为 `.tombstone.jsonl`。
-- **启动对账**：启动时校验 Git `HEAD` 与 `system_state.last_reconciled_git_head` / `index.sqlite` 一致性，不一致时自动或提示触发 `reconcile`。
+- **月度流水压实**：每小时巡检满 12 个月的 `captures-YYYY-MM.jsonl`，逐条按分片 ID 查询索引，只有全部 `consolidated=1` 才压实为 `.tombstone.jsonl`；仍有待整理记录则保留。任一 ID 缺行时保留原文件，记录 `CAPTURE_COMPACTION_BLOCKED` 审计并触发同名 Webhook 告警，停服重建后再处理。
+- **启动对账**：在打开引擎索引、监听 HTTP 或启动巡检前，始终从 Git 归档和活跃 L1 流水构建临时索引，成功后原子替换 `index.sqlite` 并更新 `last_reconciled_git_head`。HEAD 未变、无 Git 提交、索引缺失或部分缺行均走同一路径。发现归档重复 ID 时以 `ERR_DUPLICATE_ENTRY_ID` 拒绝启动、清理临时库，保留原索引与对账标记，禁止按路径顺序覆盖。
+- **幂等密钥**：生产入口将可选 `FKB_IDEMPOTENCY_HMAC_KEY` 原值交给引擎；未配置时读取 `config/idempotency.key`。仅在无历史幂等记录时允许独占创建随机 32 字节十六进制密钥文件（`0600`），后续启动复用。控制库已有记录但密钥缺失时拒绝启动（`ERR_IDEMPOTENCY_KEY_MISSING`）；非法文件或空环境值为 `ERR_IDEMPOTENCY_KEY_INVALID`，与已有校验值不匹配为 `ERR_IDEMPOTENCY_KEY_MISMATCH`。恢复必须配对还原控制库和原密钥，不能用新密钥替换。

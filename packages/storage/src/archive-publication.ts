@@ -1,0 +1,123 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { EntryFrontmatter } from '@fkb/schema';
+import { ControlDatabase } from './control-db.js';
+import { GitArchiveRepo, resolveEntryRelPath, type CommitEntryOptions } from './git-repo.js';
+import type { IndexDatabase } from './index-db.js';
+import type { FkbDataPaths } from './paths.js';
+
+export interface ArchiveStores {
+  paths: FkbDataPaths;
+  gitRepo: GitArchiveRepo;
+  indexDb: IndexDatabase;
+  controlDb: ControlDatabase;
+}
+
+interface PendingPublication {
+  id: string;
+  parent: string | null;
+  files: string[];
+  previous: { id: string; ciphertext: string | null }[];
+}
+
+const CHECKPOINT = 'last_archive_transaction';
+const journalPath = (paths: FkbDataPaths) => join(paths.stateDir, 'archive-pending.json');
+const sealedPath = (paths: FkbDataPaths, id: string) => join(paths.vaultL2ArchivedDir, id + '.sealed');
+
+function restore(paths: FkbDataPaths, repo: GitArchiveRepo, pending: PendingPublication): void {
+  repo.undoPublication(pending.id, pending.parent, pending.files);
+  for (const { id, ciphertext } of pending.previous) {
+    const target = sealedPath(paths, id);
+    if (ciphertext === null) {
+      rmSync(target, { force: true });
+    } else if (!existsSync(target) || readFileSync(target, 'utf8') !== ciphertext) {
+      const tmp = target + '.restoring';
+      writeFileSync(tmp, ciphertext, { mode: 0o600, flush: true });
+      renameSync(tmp, target);
+    }
+  }
+}
+
+/** 进程中断后，依据与审批/幂等同一控制库事务的完成标记决定保留或撤销。 */
+export function recoverPublication(paths: FkbDataPaths): void {
+  const journal = journalPath(paths);
+  if (!existsSync(journal)) return;
+  const pending = JSON.parse(readFileSync(journal, 'utf8')) as PendingPublication;
+  if (!existsSync(paths.controlDbFile) || !/^[a-f0-9-]{36}$/.test(pending.id) ||
+      (pending.parent !== null && !/^[a-f0-9]{40,64}$/.test(pending.parent)) ||
+      !pending.files.length || !pending.files.every(f =>
+        /^entries\/(family|(?:private|workspace)\/[a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9]{26}\.md$/.test(f)) ||
+      !pending.previous.every(p => /^[a-zA-Z0-9]{26}$/.test(p.id) &&
+        pending.files.some(f => f.endsWith('/' + p.id + '.md')) &&
+        (p.ciphertext === null || p.ciphertext.startsWith('-----BEGIN AGE ENCRYPTED FILE-----')))) {
+    throw new Error('ERR_ARCHIVE_RECOVERY_INVALID');
+  }
+  const control = new ControlDatabase(paths.controlDbFile);
+  try {
+    if (control.getState(CHECKPOINT) !== pending.id) {
+      restore(paths, new GitArchiveRepo(paths.repoDir), pending);
+    }
+    rmSync(journal);
+  } finally {
+    control.close();
+  }
+}
+
+/** 单写进程内同步发布。持久化回滚记录中只有路径、提交标识和旧密文。 */
+export function publishArchive(
+  stores: ArchiveStores,
+  entries: { frontmatter: EntryFrontmatter; body: string }[],
+  actor: CommitEntryOptions,
+  finalize: (sha: string) => void,
+  writeSealed?: () => void,
+): string {
+  const { paths, gitRepo, controlDb, indexDb } = stores;
+  const journal = journalPath(paths);
+  if (existsSync(journal)) throw new Error('ERR_ARCHIVE_RECOVERY_REQUIRED');
+  gitRepo.assertClean();
+  const pending: PendingPublication = {
+    id: randomUUID(),
+    parent: gitRepo.getHeadSha(),
+    files: entries.map(e => resolveEntryRelPath(e.frontmatter)),
+    previous: entries.filter(e => e.frontmatter.sensitivity === 'L2' && writeSealed).map(({ frontmatter }) => {
+      const path = sealedPath(paths, frontmatter.id);
+      return { id: frontmatter.id, ciphertext: existsSync(path) ? readFileSync(path, 'utf8') : null };
+    }),
+  };
+  writeFileSync(journal + '.tmp', JSON.stringify(pending), { mode: 0o600, flush: true });
+  renameSync(journal + '.tmp', journal);
+  let indexCommitted = false;
+  let sha: string;
+  try {
+    sha = controlDb.db.transaction(() => {
+      const committed = indexDb.db.transaction(() => {
+        const head = gitRepo.commitEntries(entries, { ...actor, transactionId: pending.id });
+        for (const { frontmatter, body } of entries) {
+          indexDb.upsertEntry(frontmatter, body, head);
+          indexDb.markCapturesConsolidated(frontmatter.source.capture_ids);
+        }
+        finalize(head);
+        controlDb.setState('last_reconciled_git_head', head);
+        controlDb.setState(CHECKPOINT, pending.id);
+        writeSealed?.();
+        return head;
+      })();
+      indexCommitted = true;
+      return committed;
+    })();
+  } catch (err) {
+    try {
+      restore(paths, gitRepo, pending);
+      // 若控制库提交失败而派生库已提交，保留恢复记录，停用索引直至重建。
+      if (indexCommitted) throw new Error('ERR_ARCHIVE_RECOVERY_REQUIRED');
+      rmSync(journal);
+    } catch (rollbackError) {
+      indexDb.close();
+      throw new AggregateError([err, rollbackError], 'ERR_ARCHIVE_RECOVERY_REQUIRED');
+    }
+    throw err;
+  }
+  rmSync(journal);
+  return sha;
+}

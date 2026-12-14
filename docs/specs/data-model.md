@@ -17,6 +17,11 @@
   - `type === 'goal'` → 必须满足 `GoalExtSchema`（`horizon: short|mid|long`、`status: draft|active|blocked|completed|dropped`、`parent_goal_id?`、`review_at?`、`progress_summary?`）。
 - **红线与校准**：`is_redline=true` 必须提供脱敏 `redline_l1_summary`（≤ 120 字）供热地图常驻展示；`is_calibration=true` 用于行为校准规则。
 
+### 来源、附件与版本
+
+- 归档先校验两处引用的活跃流水是否对凭证可见，再将 `frontmatter.source.capture_ids` 和 `source_capture_ids` 取并集去重，原位更新保留旧版来源流水。在线整理标记与索引重建都以持久化的 `source.capture_ids` 为准。来源及附件哈希属于公开存根元数据，不得夹带敏感正文。
+- 同一 ID 的受众、私有空间归属和工作区 `domain` 固定，原位更新需要版本递增。跨 ID 取代在一个 Git 提交内保存旧版 `superseded` 与新版，保留旧版来源及附件。已取代或删除的目标不接受过期提案。
+
 ## 2. L2 / L3 领域切分标准
 
 | 领域 | L3（原文永不入库，仅 `L3_POINTER` 指针卡） | L2（加密存储，单次定向批准可读/整理） |

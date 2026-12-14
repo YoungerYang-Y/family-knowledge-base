@@ -1,13 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { detectL3Violation, VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import { EntryFrontmatterSchema } from '@fkb/schema';
@@ -17,8 +9,8 @@ import {
   GitArchiveRepo,
   parseEntryMarkdown,
   rebuildIndex,
-  resolveEntryRelPath,
-  serializeEntryMarkdown,
+  IndexDatabase,
+  publishArchive,
   VaultL2Store,
 } from '@fkb/storage';
 
@@ -79,6 +71,9 @@ export async function runGenesisBootstrap(opts: BootstrapOptions): Promise<Boots
       return { filePath, frontmatter: validated, body };
     });
 
+    if (new Set(parsedEntries.map(e => e.frontmatter.id)).size !== parsedEntries.length) {
+      throw new Error('ERR_DUPLICATE_ENTRY_ID: repeated bootstrap entry');
+    }
     const l2Count = parsedEntries.filter((e) => e.frontmatter.sensitivity === 'L2').length;
     const l1Count = parsedEntries.length - l2Count;
 
@@ -102,40 +97,33 @@ export async function runGenesisBootstrap(opts: BootstrapOptions): Promise<Boots
     const repo = new GitArchiveRepo(paths.repoDir);
     repo.init();
 
-    for (const item of parsedEntries) {
-      if (item.frontmatter.sensitivity === 'L2') {
-        await vaultStore.sealArchived({
-          id: item.frontmatter.id,
-          version: item.frontmatter.version,
-          body: item.body,
-          ...(item.frontmatter.ext ? { ext: item.frontmatter.ext } : {}),
-        });
+    const writes: Array<() => string> = [];
+    for (const { frontmatter, body } of parsedEntries) {
+      if (frontmatter.sensitivity === 'L2') {
+        writes.push(await vaultStore.prepareArchived({
+          id: frontmatter.id, version: frontmatter.version, body, ext: frontmatter.ext,
+        }));
       }
-
-      const relPath = resolveEntryRelPath(item.frontmatter);
-      const fullPath = join(paths.repoDir, relPath);
-      mkdirSync(dirname(fullPath), { recursive: true, mode: 0o700 });
-      const serialized = serializeEntryMarkdown(item.frontmatter, item.body);
-      const tmpPath = `${fullPath}.tmp.${process.pid}`;
-      writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-      renameSync(tmpPath, fullPath);
     }
 
     let gitCommitSha: string | null = null;
     if (parsedEntries.length > 0) {
-      execFileSync('git', ['add', '--', 'entries'], { cwd: paths.repoDir, stdio: 'pipe' });
-      execFileSync(
-        'git',
-        ['commit', '-m', 'chore(bootstrap): genesis import', '-m', 'FKB-Actor: bootstrap/cli'],
-        { cwd: paths.repoDir, stdio: 'pipe' },
-      );
-      gitCommitSha = repo.getHeadSha();
+      rebuildIndex(paths.root);
+      const indexDb = new IndexDatabase(paths.indexDbFile);
+      try {
+        if (parsedEntries.some(e => indexDb.getEntryMeta(e.frontmatter.id))) {
+          throw new Error('ERR_DUPLICATE_ENTRY_ID: bootstrap would overwrite an existing entry');
+        }
+        gitCommitSha = publishArchive(
+          { paths, gitRepo: repo, controlDb, indexDb }, parsedEntries,
+          { message: 'chore(bootstrap): genesis import', actorUserId: 'bootstrap', actorClientId: 'cli' },
+          () => controlDb.setState('genesis_bootstrapped_at', new Date().toISOString()),
+          () => { for (const write of writes) write(); },
+        );
+      } finally {
+        indexDb.close();
+      }
     }
-
-    controlDb.setState('genesis_bootstrapped_at', new Date().toISOString());
-    controlDb.close();
-
-    rebuildIndex(paths.root);
 
     return {
       dryRun: false,

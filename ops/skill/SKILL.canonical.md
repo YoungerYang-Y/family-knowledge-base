@@ -14,7 +14,7 @@
 
 ## 2. 写入分流：日常 capture，定稿 propose
 - **默认极简捕获**：新日常事实、偏好微调 `kind:"note"`，客观动作流水 `kind:"event"`，顺手 `capture`，1–3 句客观陈述。默认受众 `private`，家庭共享须显式传 `audience:"family"`。
-- **审慎提案**：仅用户明确要求"正式归档/定稿/更新制度目标/创建证件指针卡"才直接 `propose`；改既有先 `get` 取 `version` 作 `base_version`，`change_summary`≤80 字。
+- **审慎提案**：仅用户明确要求"正式归档/定稿/更新制度目标/创建证件指针卡"才直接 `propose`；改既有先 `get` 取 `version` 作 `base_version`，原位修改递增版本并保留原空间，`change_summary`≤80 字。
 - **乐观锁冲突**：`ERR_OPTIMISTIC_LOCK_CONFLICT` 须重新 `get` 比对再合并或放弃，严禁 `create` 新建绕过。
 
 ## 3. 敏感 L2 与高危 L3 硬红线

@@ -40,6 +40,8 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 - 入参：`{ action: ProposeAction, target_id?: string, base_version?: number, frontmatter: EntryFrontmatter, body: string, change_summary: string /* <=80 */, source_capture_ids: string[], ticket_id?: string, batch_id?: string, idempotency_key: string }`
 - 冲突与锁：版本号不匹配返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`，客户端必须重新 `get` 后合并，禁止 `create` 绕过。
 
+创建不得指定旧目标或占用已存在的 ID。原位修改必须使用目标 ID，版本严格递增，同一 ID 禁止跨受众、私有归属或工作区域迁移。只有 `supersede` 可指定尚未占用的新 ID。审批与自动合入同样复查版本，审批冲突返回 HTTP 409，提案仍待处理。来源流水按[数据模型](./data-model.md)合并。
+
 ### `request_access`
 - 入参：`{ mode: 'curate' | 'consume', target_ids: string[], intent: string, idempotency_key: string }`
 - 行为：校验 `target_ids` 均在调用方可见存根空间内（`curate` 额外要求 `can_curate=true`），写入 `access_tickets(status='PENDING')` 并异步通知裁决人，立即返回 `{ status: 'PENDING', ticket_id }`。

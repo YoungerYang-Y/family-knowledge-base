@@ -1,6 +1,6 @@
-import { createHmac } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHmac, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 
 export interface UserRow {
@@ -218,6 +218,29 @@ export class ControlDatabase {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       )
       .run(key, value, updatedAt);
+  }
+
+  resolveIdempotencyKey(configDir: string, configured?: string): string {
+    const path = join(configDir, 'idempotency.key');
+    const hasHistory = Boolean(this.db.prepare('SELECT 1 FROM idempotency_store LIMIT 1').get());
+    let key = configured;
+    if (key === undefined) {
+      if (!existsSync(path)) {
+        if (hasHistory) {
+          throw new Error('ERR_IDEMPOTENCY_KEY_MISSING: restore config/idempotency.key or FKB_IDEMPOTENCY_HMAC_KEY');
+        }
+        writeFileSync(path, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+      }
+      key = readFileSync(path, 'utf8').trim();
+      if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('ERR_IDEMPOTENCY_KEY_INVALID');
+    }
+    if (!key.trim()) throw new Error('ERR_IDEMPOTENCY_KEY_INVALID');
+
+    const check = computeIdempotencyHmac(key, 'fkb-idempotency-v1');
+    const saved = this.getState('idempotency_key_check');
+    if (hasHistory && saved && saved !== check) throw new Error('ERR_IDEMPOTENCY_KEY_MISMATCH');
+    if (saved !== check) this.setState('idempotency_key_check', check);
+    return key;
   }
 
   getIdempotency(idemKey: string, clientId: string): IdempotencyRecord | null {

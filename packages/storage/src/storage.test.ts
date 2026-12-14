@@ -6,7 +6,7 @@ import type { EntryFrontmatter } from '@fkb/schema';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CasAttachmentStore } from './cas-store.js';
 import { computeIdempotencyHmac, ControlDatabase } from './control-db.js';
-import { GitArchiveRepo, L2_STUB_BODY_PLACEHOLDER } from './git-repo.js';
+import { GitArchiveRepo, L2_STUB_BODY_PLACEHOLDER, parseEntryMarkdown, serializeEntryMarkdown } from './git-repo.js';
 import { IndexDatabase } from './index-db.js';
 import { AuditStreamStore, CaptureStreamStore } from './jsonl-streams.js';
 import { ensureDataLayout } from './paths.js';
@@ -144,6 +144,34 @@ describe('@fkb/storage foundation', () => {
     expect(indexDb2.getEntryMeta(l1Entry.id)).toBeNull();
     expect(indexDb2.searchFts('电视墙')).toHaveLength(0);
     indexDb2.close();
+  });
+
+  it('Markdown 正文逐字往返，保留缩进、边界空行、CRLF 和正文内的分隔符', () => {
+    for (const body of ['', '无尾换行', '    line1\n    line2  ', '\n\n正文\n\n', '\r\n正文\r\n', '---\nid: original\n---\n内容']) {
+      expect(parseEntryMarkdown(serializeEntryMarkdown(l1Entry, body)).body).toBe(body);
+    }
+  });
+
+  it('离线导入的 L2 明文仅在归档序列化时替换为存根', () => {
+    const raw = serializeEntryMarkdown(l1Entry, '    原始正文\n').replace('sensitivity: L1', 'sensitivity: L2');
+    expect(parseEntryMarkdown(raw).frontmatter.sensitivity).toBe('L2');
+    expect(parseEntryMarkdown(raw).body).toBe('    原始正文\n');
+  });
+
+  it('重建拒绝未提交的工作区内容，原索引保持可用', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+    repo.commitEntry(l1Entry, '    正文\n\n', { message: 'seed', actorUserId: 'u', actorClientId: 'c' });
+    rebuildIndex(sandboxDir);
+    writeFileSync(join(paths.repoDir, repo.listEntryFiles()[0]!), serializeEntryMarkdown(l1Entry, '未提交'));
+    expect(() => rebuildIndex(sandboxDir)).toThrow('ERR_ARCHIVE_DIRTY');
+    const index = new IndexDatabase(paths.indexDbFile);
+    try {
+      expect(index.getEntryMeta(l1Entry.id)?.body_plain).toBe('    正文\n\n');
+    } finally {
+      index.close();
+    }
   });
 
   it('GitArchiveRepo strips L2 plaintext from Git and supports reverse-order batch revert', () => {

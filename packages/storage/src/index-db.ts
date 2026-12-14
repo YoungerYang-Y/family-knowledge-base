@@ -28,6 +28,8 @@ export interface EntryMetaRow {
   stub_title: string;
   aliases_json: string;
   relations_json: string;
+  source_json: string;
+  attachments_json: string;
   ext_json: string | null;
   body_plain: string | null;
   git_commit_sha: string;
@@ -76,6 +78,8 @@ CREATE TABLE IF NOT EXISTS entries_meta (
   stub_title TEXT NOT NULL,
   aliases_json TEXT NOT NULL,
   relations_json TEXT NOT NULL,
+  source_json TEXT NOT NULL,
+  attachments_json TEXT NOT NULL,
   ext_json TEXT,
   body_plain TEXT,
   git_commit_sha TEXT NOT NULL
@@ -135,12 +139,12 @@ export class IndexDatabase {
             id, version, supersedes_id, stage, sensitivity, importance, audience, owner_id,
             created_by, updated_by, type, is_calibration, is_redline, redline_l1_summary,
             domain, scope, recorded_at, valid_from, valid_until, confidence, stub_title,
-            aliases_json, relations_json, ext_json, body_plain, git_commit_sha
+            aliases_json, relations_json, source_json, attachments_json, ext_json, body_plain, git_commit_sha
           ) VALUES (
             @id, @version, @supersedes_id, @stage, @sensitivity, @importance, @audience, @owner_id,
             @created_by, @updated_by, @type, @is_calibration, @is_redline, @redline_l1_summary,
             @domain, @scope, @recorded_at, @valid_from, @valid_until, @confidence, @stub_title,
-            @aliases_json, @relations_json, @ext_json, @body_plain, @git_commit_sha
+            @aliases_json, @relations_json, @source_json, @attachments_json, @ext_json, @body_plain, @git_commit_sha
           )
           ON CONFLICT(id) DO UPDATE SET
             version = excluded.version,
@@ -164,6 +168,8 @@ export class IndexDatabase {
             stub_title = excluded.stub_title,
             aliases_json = excluded.aliases_json,
             relations_json = excluded.relations_json,
+            source_json = excluded.source_json,
+            attachments_json = excluded.attachments_json,
             ext_json = excluded.ext_json,
             body_plain = excluded.body_plain,
             git_commit_sha = excluded.git_commit_sha`,
@@ -192,6 +198,8 @@ export class IndexDatabase {
           stub_title: frontmatter.stub_title,
           aliases_json: JSON.stringify(frontmatter.aliases),
           relations_json: JSON.stringify(frontmatter.relations),
+          source_json: JSON.stringify(frontmatter.source),
+          attachments_json: JSON.stringify(frontmatter.attachments),
           ext_json: safeExtJson,
           body_plain: safeBody,
           git_commit_sha: gitCommitSha,

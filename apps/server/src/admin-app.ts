@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FkbCoreEngine } from '@fkb/core';
-import { EntryFrontmatterSchema, type Audience, type EntryFrontmatter } from '@fkb/schema';
+import { FkbError, type Audience } from '@fkb/schema';
 import type {
   AccessTicketRow,
   AuditLogRecord,
@@ -40,19 +40,8 @@ function parseCookie(cookieHeader: string | undefined, name: string): string | n
 }
 
 interface QueuedProposalPayload {
-  action?: string;
-  frontmatter?: EntryFrontmatter;
   body?: string;
-  source_capture_ids?: string[];
-  capture_id?: string;
-  user_id?: string;
-  client_id?: string;
-  audience?: Audience;
-  owner_id?: string;
-  domain?: string;
-  kind?: 'note' | 'event';
   content?: string;
-  recorded_at?: string;
 }
 
 export function createAdminApp(opts: AdminAppOptions): Hono {
@@ -301,116 +290,15 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
   /* -------------------- Module 2: Proposal Approval ------------------ */
   app.post('/proposals/:id/approve', async (c) => {
     const proposalId = c.req.param('id');
-    const prop = engine.controlDb.getProposal(proposalId);
-    if (!prop || prop.status !== 'PENDING') {
-      return c.json({ error: 'Proposal not found or already resolved' }, 404);
+    let archivedEntryId: string;
+    try {
+      archivedEntryId = await engine.approveProposal(proposalId);
+    } catch (err) {
+      if (!(err instanceof FkbError)) throw err;
+      const status = err.code === 'ERR_VAULT_LOCKED' ? 423 : err.code === 'ERR_NOT_FOUND' ? 404 :
+        err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT' ? 409 : 400;
+      return c.json(err.toPayload(), status);
     }
-
-    const isSealedRef = prop.payload_ref.endsWith('.sealed') && existsSync(prop.payload_ref);
-    let payload: QueuedProposalPayload;
-    if (isSealedRef) {
-      if (!engine.keyring.isUnlocked) {
-        return c.json({ error: 'ERR_VAULT_LOCKED: unlock vault before approving L2 proposal' }, 423);
-      }
-      payload = await engine.vaultStore.unsealQuarantine<QueuedProposalPayload>(proposalId);
-    } else {
-      payload = JSON.parse(prop.payload_ref) as QueuedProposalPayload;
-    }
-
-    let archivedEntryId: string | null = null;
-    if (payload.frontmatter) {
-      const parsedFm = EntryFrontmatterSchema.parse(payload.frontmatter);
-      const fm: EntryFrontmatter =
-        payload.action === 'deprecate'
-          ? { ...parsedFm, stage: 'deprecated' }
-          : payload.action === 'freeze'
-            ? { ...parsedFm, stage: 'frozen' }
-            : payload.action === 'unfreeze'
-              ? { ...parsedFm, stage: 'archived' }
-              : parsedFm;
-      const bodyText = payload.body ?? '';
-      if (fm.sensitivity === 'L2') {
-        await engine.vaultStore.sealArchived({
-          id: fm.id,
-          version: fm.version,
-          body: bodyText,
-          ...(fm.ext ? { ext: fm.ext } : {}),
-        });
-      }
-      const commitSha = engine.gitRepo.commitEntry(fm, bodyText, {
-        message: `approve(${fm.domain}): ${prop.new_summary_line}`,
-        actorUserId: prop.arbiter_user_id,
-        actorClientId: 'admin-ui',
-      });
-      engine.indexDb.upsertEntry(fm, fm.sensitivity === 'L2' ? null : bodyText, commitSha);
-      engine.controlDb.setState('last_reconciled_git_head', commitSha);
-      if (payload.source_capture_ids?.length) {
-        engine.indexDb.markCapturesConsolidated(payload.source_capture_ids);
-      }
-      archivedEntryId = fm.id;
-    } else if (payload.capture_id && payload.content) {
-      const audience: Audience = payload.audience ?? 'private';
-      const nowIso = payload.recorded_at ?? new Date().toISOString();
-      const fm = EntryFrontmatterSchema.parse({
-        id: payload.capture_id,
-        version: 1,
-        stage: 'archived',
-        sensitivity: 'L2',
-        importance: 'high',
-        audience,
-        ...(audience === 'private' ? { owner_id: payload.owner_id ?? prop.proposer_user_id } : {}),
-        created_by: payload.user_id ?? prop.proposer_user_id,
-        updated_by: payload.user_id ?? prop.proposer_user_id,
-        type: 'fact',
-        is_calibration: false,
-        is_redline: false,
-        domain: payload.domain ?? 'general',
-        scope: 'global',
-        recorded_at: nowIso,
-        valid_from: nowIso,
-        source: {
-          user_id: payload.user_id ?? prop.proposer_user_id,
-          client_id: payload.client_id ?? prop.proposer_client_id,
-          capture_ids: [payload.capture_id],
-        },
-        confidence: 'verified',
-        aliases: [],
-        relations: [],
-        attachments: [],
-        stub_title: prop.new_summary_line.slice(0, 100),
-      });
-      await engine.vaultStore.sealArchived({
-        id: fm.id,
-        version: fm.version,
-        body: payload.content,
-      });
-      const commitSha = engine.gitRepo.commitEntry(fm, payload.content, {
-        message: `approve-l2(${fm.domain}): ${fm.stub_title}`,
-        actorUserId: prop.arbiter_user_id,
-        actorClientId: 'admin-ui',
-      });
-      engine.indexDb.upsertEntry(fm, null, commitSha);
-      engine.controlDb.setState('last_reconciled_git_head', commitSha);
-      archivedEntryId = fm.id;
-    }
-
-    const echoId = payload.capture_id ?? prop.target_entry_id;
-    if (echoId) {
-      engine.sessionEcho.remove(echoId);
-    }
-    if (isSealedRef) {
-      engine.vaultStore.deleteQuarantine(proposalId);
-    }
-
-    engine.controlDb.resolveProposalStatus(proposalId, 'APPROVED');
-    engine.auditStore.append({
-      timestamp: new Date().toISOString(),
-      actor_user_id: prop.arbiter_user_id,
-      actor_client_id: 'admin-ui',
-      action: 'PROPOSAL_APPROVED',
-      target_ids: archivedEntryId ? [archivedEntryId] : [proposalId],
-      result: `OK:${proposalId}`,
-    });
     return respondOrRedirect(
       c,
       { status: 'APPROVED', proposal_id: proposalId, entry_id: archivedEntryId },

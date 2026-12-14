@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  chmodSync,
+  rmSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -18,6 +20,7 @@ export interface CommitEntryOptions {
   actorUserId: string;
   actorClientId: string;
   batchId?: string;
+  transactionId?: string;
 }
 
 export interface ParsedEntryFile {
@@ -86,8 +89,10 @@ export function serializeEntryMarkdown(frontmatter: EntryFrontmatter, body: stri
   const serializableFm = stripUndefinedDeep(
     isL2 ? { ...validated, ext: undefined } : validated,
   ) as Record<string, unknown>;
-  const safeBody = isL2 ? `${L2_STUB_BODY_PLACEHOLDER}\n` : body;
-  return matter.stringify(safeBody, serializableFm);
+  const safeBody = isL2 ? L2_STUB_BODY_PLACEHOLDER : body;
+  // 只让 gray-matter 生成头部，避免自动补尾换行或把正文中的 --- 解析为另一个头部。
+  const header = matter.stringify('', serializableFm).slice(0, -1);
+  return header + safeBody;
 }
 
 export function parseEntryMarkdown(raw: string): { frontmatter: EntryFrontmatter; body: string } {
@@ -95,7 +100,7 @@ export function parseEntryMarkdown(raw: string): { frontmatter: EntryFrontmatter
   const frontmatter = EntryFrontmatterSchema.parse(parsed.data);
   return {
     frontmatter,
-    body: parsed.content.trim(),
+    body: parsed.content,
   };
 }
 
@@ -128,31 +133,45 @@ export class GitArchiveRepo {
     this.git(['config', 'commit.gpgsign', 'false']);
   }
 
-  commitEntry(frontmatter: EntryFrontmatter, body: string, opts: CommitEntryOptions): string {
-    const relPath = resolveEntryRelPath(frontmatter);
-    const fullPath = join(this.repoDir, relPath);
-    mkdirSync(dirname(fullPath), { recursive: true, mode: 0o700 });
-
-    const serialized = serializeEntryMarkdown(frontmatter, body);
-    const tmpPath = `${fullPath}.tmp.${process.pid}`;
-    writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmpPath, fullPath);
-
-    this.git(['add', '--', relPath]);
-
-    // If file content is byte-identical to HEAD, avoid empty commit failure
-    const stagedStatus = this.git(['status', '--porcelain', '--', relPath]);
-    if (!stagedStatus) {
-      return this.getHeadSha()!;
+  assertClean(): void {
+    // 无仓库时仅允许首次启动的空目录，不能误用上级工程的 Git 仓库。
+    if (!existsSync(join(this.repoDir, '.git'))) {
+      if (!this.listEntryFiles().length) return;
+      throw new Error('ERR_ARCHIVE_DIRTY: missing data repository');
     }
+    if (this.git(['status', '--porcelain', '--untracked-files=all', '--ignored', '--', 'entries'])) {
+      throw new Error('ERR_ARCHIVE_DIRTY: reconcile uncommitted entries before continuing');
+    }
+  }
 
+  commitEntry(frontmatter: EntryFrontmatter, body: string, opts: CommitEntryOptions): string {
+    return this.commitEntries([{ frontmatter, body }], opts);
+  }
+
+  /** 同一次取代的前后两条记录共用一个提交，回滚时一起还原。 */
+  commitEntries(entries: { frontmatter: EntryFrontmatter; body: string }[], opts: CommitEntryOptions): string {
+    const files = entries.map(({ frontmatter, body }) => ({
+      path: resolveEntryRelPath(frontmatter),
+      content: serializeEntryMarkdown(frontmatter, body),
+    }));
     const actor = `${assertSafeTrailerValue('actorUserId', opts.actorUserId)}/${assertSafeTrailerValue('actorClientId', opts.actorClientId)}`;
     const trailers = [`FKB-Actor: ${actor}`];
+    if (opts.transactionId) trailers.push(`FKB-Transaction: ${opts.transactionId}`);
     if (opts.batchId) {
       trailers.push(`FKB-Batch-Id: ${assertSafeTrailerValue('batchId', opts.batchId)}`);
     }
 
-    this.git(['commit', '-m', opts.message, '-m', trailers.join('\n')]);
+    for (const file of files) {
+      const fullPath = join(this.repoDir, file.path);
+      mkdirSync(dirname(fullPath), { recursive: true, mode: 0o700 });
+      const tmpPath = `${fullPath}.tmp.${opts.transactionId ?? process.pid}`;
+      writeFileSync(tmpPath, file.content, { encoding: 'utf8', mode: 0o600, flush: true });
+      renameSync(tmpPath, fullPath);
+    }
+    const paths = files.map((f) => f.path);
+    this.git(['add', '--', ...paths]);
+    if (!this.git(['status', '--porcelain', '--', ...paths])) return this.getHeadSha()!;
+    this.git(['commit', '-m', opts.message, '-m', trailers.join('\n'), '--', ...paths]);
     return this.getHeadSha()!;
   }
 
@@ -176,6 +195,32 @@ export class GitArchiveRepo {
       }
     }
     return { revertedShas };
+  }
+
+  /** 仅撤销本地数据仓库中可证明属于本次发布的文件与提交。 */
+  undoPublication(id: string, parent: string | null, paths: string[]): void {
+    if (!existsSync(join(this.repoDir, '.git'))) throw new Error('ERR_ARCHIVE_REPOSITORY_MISSING');
+    const head = this.getHeadSha();
+    if (head !== parent) {
+      if (!head || this.git(['show', '-s', '--format=%P', head]) !== (parent ?? '') ||
+          !this.git(['show', '-s', '--format=%B', head]).split('\n').includes(`FKB-Transaction: ${id}`)) {
+        throw new Error('ERR_ARCHIVE_HEAD_CHANGED');
+      }
+      if (parent) this.git(['update-ref', 'HEAD', parent, head]);
+      else this.git(['update-ref', '-d', 'HEAD', head]);
+    }
+    for (const path of paths) {
+      const fullPath = join(this.repoDir, path);
+      rmSync(`${fullPath}.tmp.${id}`, { force: true });
+      if (parent && this.git(['ls-tree', '--name-only', parent, '--', path])) {
+        this.git(['restore', '--source', parent, '--staged', '--worktree', '--', path]);
+        chmodSync(fullPath, 0o600);
+      } else {
+        this.git(['rm', '--cached', '--force', '--ignore-unmatch', '--', path]);
+        rmSync(fullPath, { force: true });
+      }
+    }
+    this.assertClean();
   }
 
   getHeadSha(): string | null {

@@ -1,9 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { applyArchive, checkArchiveTarget, parseQueuedChange, rowToFrontmatter } from './archive.js';
 import { detectL3Violation, VaultKeyring } from '@fkb/crypto';
 import {
   CaptureInputSchema,
   ContextInputSchema,
-  EntryFrontmatterSchema,
   FkbError,
   GetInputSchema,
   ProposeInputSchema,
@@ -34,6 +33,7 @@ import {
   GitArchiveRepo,
   IndexDatabase,
   rebuildIndex,
+  publishArchive,
   VaultL2Store,
   type EntryMetaRow,
   type FkbDataPaths,
@@ -65,42 +65,6 @@ function formatIsoWithOffset(date: Date): string {
   return date.toISOString();
 }
 
-function rowToFrontmatter(row: EntryMetaRow): EntryFrontmatter {
-  const raw = {
-    id: row.id,
-    version: row.version,
-    supersedes_id: row.supersedes_id ?? undefined,
-    stage: row.stage,
-    sensitivity: row.sensitivity,
-    importance: row.importance,
-    audience: row.audience,
-    owner_id: row.owner_id ?? undefined,
-    created_by: row.created_by,
-    updated_by: row.updated_by,
-    type: row.type,
-    is_calibration: row.is_calibration === 1,
-    is_redline: row.is_redline === 1,
-    redline_l1_summary: row.redline_l1_summary ?? undefined,
-    domain: row.domain,
-    scope: row.scope,
-    recorded_at: row.recorded_at,
-    valid_from: row.valid_from,
-    valid_until: row.valid_until ?? undefined,
-    source: {
-      user_id: row.created_by,
-      client_id: 'indexed',
-      capture_ids: [],
-    },
-    confidence: row.confidence,
-    aliases: JSON.parse(row.aliases_json) as string[],
-    relations: JSON.parse(row.relations_json) as EntryFrontmatter['relations'],
-    attachments: [],
-    stub_title: row.stub_title,
-    ext: row.ext_json ? (JSON.parse(row.ext_json) as Record<string, unknown>) : undefined,
-  };
-  return EntryFrontmatterSchema.parse(raw);
-}
-
 function buildAutoBatchId(clientId: string, now: Date): string {
   const iso = now.toISOString().slice(0, 13).replace(/[-:T]/g, '');
   return `batch-${iso}-${clientId}`;
@@ -127,14 +91,19 @@ export class FkbCoreEngine {
     this.paths = ensureDataLayout(opts.dataDir);
     this.keyring = opts.keyring;
     this.controlDb = new ControlDatabase(this.paths.controlDbFile);
-    this.indexDb = new IndexDatabase(this.paths.indexDbFile);
+    try {
+      this.idempotencyHmacKey = this.controlDb.resolveIdempotencyKey(this.paths.configDir, opts.idempotencyHmacKey);
+      this.indexDb = new IndexDatabase(this.paths.indexDbFile);
+    } catch (err) {
+      this.controlDb.close();
+      throw err;
+    }
     this.gitRepo = new GitArchiveRepo(this.paths.repoDir);
     this.gitRepo.init();
     this.vaultStore = new VaultL2Store(this.paths.vaultL2Dir, this.keyring);
     this.captureStore = new CaptureStreamStore(this.paths.capturesDir);
     this.auditStore = new AuditStreamStore(this.paths.auditDir);
     this.sessionEcho = new SessionEchoCache();
-    this.idempotencyHmacKey = opts.idempotencyHmacKey ?? randomBytes(32).toString('hex');
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -204,7 +173,7 @@ export class FkbCoreEngine {
     toolName: string,
     idemKey: string,
     payload: unknown,
-    fn: () => Promise<T>,
+    fn: (save: (result: T) => void) => Promise<T>,
   ): Promise<T> {
     const check = this.checkIdempotency<T>(clientId, toolName, idemKey, payload);
     if (check.hit) {
@@ -224,8 +193,13 @@ export class FkbCoreEngine {
     }
 
     const promise = (async () => {
-      const response = await fn();
-      this.saveIdempotency(clientId, toolName, idemKey, check.reqHash, response);
+      let saved = false;
+      const save = (result: T) => {
+        this.saveIdempotency(clientId, toolName, idemKey, check.reqHash, result);
+        saved = true;
+      };
+      const response = await fn(save);
+      if (!saved) save(response);
       return response;
     })().finally(() => {
       this.inFlightIdempotency.delete(flightKey);
@@ -861,6 +835,7 @@ export class FkbCoreEngine {
       input.body,
       input.change_summary,
       input.frontmatter.stub_title,
+      input.frontmatter.source.session_ref ?? '',
       input.frontmatter.redline_l1_summary ?? '',
       input.frontmatter.aliases.join(' '),
       input.frontmatter.ext ? JSON.stringify(input.frontmatter.ext) : '',
@@ -880,32 +855,31 @@ export class FkbCoreEngine {
       'propose',
       input.idempotency_key,
       input,
-      async () => {
+      async (save) => {
         this.assertSpaceAccess(ctx, {
           audience: input.frontmatter.audience,
           owner_id: input.frontmatter.owner_id,
           domain: input.frontmatter.domain,
         });
 
-        let existingRow: EntryMetaRow | null = null;
-        let existingSnapshot: ExistingEntrySnapshot | null = null;
-        if (input.target_id) {
-          existingRow = this.indexDb.getEntryMeta(input.target_id);
-          if (!existingRow) {
-            throw new FkbError('ERR_NOT_FOUND', `Target entry "${input.target_id}" not found`);
+        // 两处来源都会影响流水的整理状态。已压实的历史来源没有活跃行。
+        const sourceIds = [...new Set([...input.frontmatter.source.capture_ids, ...input.source_capture_ids])];
+        if (sourceIds.length) {
+          const sources = this.indexDb.db.prepare(
+            'SELECT audience, owner_id, domain FROM captures_recent WHERE id IN (SELECT value FROM json_each(?))',
+          ).all(JSON.stringify(sourceIds)) as Array<{ audience: Audience; owner_id: string | null; domain: string }>;
+          for (const source of sources) {
+            this.assertSpaceAccess(ctx, { ...source, owner_id: source.owner_id ?? undefined });
           }
+        }
+        const existingRow = checkArchiveTarget(this.indexDb, input);
+        let existingSnapshot: ExistingEntrySnapshot | null = null;
+        if (existingRow) {
           this.assertSpaceAccess(ctx, {
             audience: existingRow.audience as Audience,
             owner_id: existingRow.owner_id ?? undefined,
             domain: existingRow.domain,
           });
-          if (input.base_version !== existingRow.version) {
-            throw new FkbError(
-              'ERR_OPTIMISTIC_LOCK_CONFLICT',
-              `Version mismatch: expected base_version=${existingRow.version}, got ${input.base_version}`,
-              { current_version: existingRow.version },
-            );
-          }
           existingSnapshot = {
             id: existingRow.id,
             version: existingRow.version,
@@ -917,9 +891,9 @@ export class FkbCoreEngine {
             is_redline: existingRow.is_redline === 1,
           };
 
-          // Modifying existing L2 entry via steward requires approved curate ticket
-          if (existingRow.sensitivity === 'L2' && ctx.client.can_curate) {
-            if (!input.ticket_id) {
+          // 管家修改已归档 L2 时必须持有对应整理票据。
+          if (existingRow.sensitivity === 'L2') {
+            if (!ctx.client.can_curate || !input.ticket_id) {
               throw new FkbError(
                 'ERR_L2_TICKET_REQUIRED',
                 'Curating existing L2 entry requires a curate ticket',
@@ -1004,74 +978,27 @@ export class FkbCoreEngine {
           };
         }
 
-        // AUTO_COMMIT (L1 routine only; L2 never reaches here)
-        const effectiveFrontmatter: EntryFrontmatter =
-          input.action === 'freeze'
-            ? { ...input.frontmatter, stage: 'frozen' }
-            : input.action === 'unfreeze'
-              ? { ...input.frontmatter, stage: 'archived' }
-              : input.frontmatter;
-
-        // If superseding a different ULID, mark the old entry as stage='superseded'
-        let oldSupersededSha: string | null = null;
-        if (
-          input.action === 'supersede' &&
-          existingRow &&
-          existingRow.id !== effectiveFrontmatter.id
-        ) {
-          const oldFm = { ...rowToFrontmatter(existingRow), stage: 'superseded' as const };
-          const oldBody = existingRow.body_plain ?? '';
-          oldSupersededSha = this.gitRepo.commitEntry(oldFm, oldBody, {
-            message: `supersede(${oldFm.domain}): mark ${oldFm.id} superseded by ${effectiveFrontmatter.id}`,
-            actorUserId: ctx.user.user_id,
-            actorClientId: ctx.client.client_id,
-            batchId,
-          });
-          this.indexDb.upsertEntry(oldFm, oldBody, oldSupersededSha);
-        }
-
-        const commitSha = this.gitRepo.commitEntry(effectiveFrontmatter, input.body, {
-          message: `${input.action}(${effectiveFrontmatter.domain}): ${input.change_summary}`,
+        const fm = input.frontmatter;
+        const response = (sha: string): ProposeOutput => ({
+          status: 'COMMITTED', entry_id: fm.id, version: fm.version,
+          git_commit_sha: sha, batch_id: batchId,
+        });
+        const commitSha = applyArchive(this, input, {
+          message: `${input.action}(${fm.domain}): ${input.change_summary}`,
           actorUserId: ctx.user.user_id,
           actorClientId: ctx.client.client_id,
           batchId,
-        });
-
-        this.indexDb.upsertEntry(effectiveFrontmatter, input.body, commitSha);
-        if (input.source_capture_ids.length > 0) {
-          this.indexDb.markCapturesConsolidated(input.source_capture_ids);
-        }
-
-        if (ctx.client.can_curate) {
-          if (oldSupersededSha && existingRow) {
+        }, (sha) => {
+          if (ctx.client.can_curate) {
             this.controlDb.recordBatchCommit({
-              commit_sha: oldSupersededSha,
-              batch_id: batchId,
-              entry_id: existingRow.id,
-              previous_entry_id: null,
-              client_id: ctx.client.client_id,
-              committed_at: nowIso,
+              commit_sha: sha, batch_id: batchId, entry_id: fm.id,
+              previous_entry_id: input.target_id ?? null,
+              client_id: ctx.client.client_id, committed_at: nowIso,
             });
           }
-          this.controlDb.recordBatchCommit({
-            commit_sha: commitSha,
-            batch_id: batchId,
-            entry_id: effectiveFrontmatter.id,
-            previous_entry_id: input.target_id ?? null,
-            client_id: ctx.client.client_id,
-            committed_at: nowIso,
-          });
-        }
-
-        this.controlDb.setState('last_reconciled_git_head', commitSha, nowIso);
-
-        return {
-          status: 'COMMITTED',
-          entry_id: effectiveFrontmatter.id,
-          version: effectiveFrontmatter.version,
-          git_commit_sha: commitSha,
-          batch_id: batchId,
-        };
+          save(response(sha));
+        });
+        return response(commitSha);
       },
     );
   }
@@ -1147,6 +1074,40 @@ export class FkbCoreEngine {
 
   /* ==================== Admin Governance Helpers ====================== */
 
+  async approveProposal(proposalId: string): Promise<string> {
+    const prop = this.controlDb.getProposal(proposalId);
+    if (!prop || prop.status !== 'PENDING') throw new FkbError('ERR_NOT_FOUND', '提案不存在或已处理');
+    const sealed = prop.payload_ref.endsWith('.sealed');
+    if (sealed && !this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', '批准前请先解锁');
+    const payload = sealed
+      ? await this.vaultStore.unsealQuarantine<Record<string, unknown>>(proposalId)
+      : JSON.parse(prop.payload_ref) as Record<string, unknown>;
+    const input = parseQueuedChange(prop, payload);
+    const fm = input.frontmatter;
+    const writeSealed = fm.sensitivity === 'L2'
+      ? await this.vaultStore.prepareArchived({ id: fm.id, version: fm.version, body: input.body, ext: fm.ext })
+      : undefined;
+
+    // 解密或加密期间可能有其他裁决；复查后直到状态更新都不让出执行权。
+    if (this.controlDb.getProposal(proposalId)?.status !== 'PENDING') {
+      throw new FkbError('ERR_OPTIMISTIC_LOCK_CONFLICT', '提案已处理');
+    }
+    if (sealed && !this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', '密钥环已锁定');
+    const now = this.now().toISOString();
+    applyArchive(this, input, {
+      actorUserId: prop.arbiter_user_id,
+      actorClientId: 'admin-ui',
+      message: `approve(${fm.domain}): ${prop.new_summary_line}`,
+    }, () => this.controlDb.resolveProposalStatus(proposalId, 'APPROVED', now), writeSealed);
+    this.sessionEcho.remove(fm.id);
+    if (sealed) this.vaultStore.deleteQuarantine(proposalId);
+    this.auditStore.append({
+      timestamp: now, actor_user_id: prop.arbiter_user_id, actor_client_id: 'admin-ui',
+      action: 'PROPOSAL_APPROVED', target_ids: [fm.id], result: `OK:${proposalId}`,
+    });
+    return fm.id;
+  }
+
   approveTicket(ticketId: string, ttlMinutes = 15, maxReads = 3): void {
     const expiresAt = new Date(this.now().getTime() + ttlMinutes * 60 * 1000).toISOString();
     this.controlDb.approveAccessTicket(ticketId, expiresAt, maxReads);
@@ -1191,12 +1152,10 @@ export class FkbCoreEngine {
     const row = this.indexDb.getEntryMeta(entryId);
     if (!row) return;
     const fm = { ...rowToFrontmatter(row), stage: 'deleted' as const };
-    const commitSha = this.gitRepo.commitEntry(fm, '', {
+    publishArchive(this, [{ frontmatter: fm, body: '' }], {
       message: `delete(${fm.domain}): admin delete ${entryId}`,
       actorUserId,
       actorClientId: 'admin-ui',
-    });
-    this.indexDb.upsertEntry(fm, '', commitSha);
-    this.controlDb.setState('last_reconciled_git_head', commitSha, formatIsoWithOffset(this.now()));
+    }, () => {});
   }
 }

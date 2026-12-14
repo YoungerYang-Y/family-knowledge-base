@@ -38,11 +38,19 @@ export class VaultL2Store {
 
   /** Public-key seal: works even when VaultKeyring is LOCKED (INV-02). */
   async sealArchived(payload: SealedArchivedL2Payload): Promise<string> {
+    const write = await this.prepareArchived(payload);
+    return write();
+  }
+
+  /** 加密期间允许其他请求前进，交由调用方在最终版本检查后同步写入。 */
+  async prepareArchived(payload: SealedArchivedL2Payload): Promise<() => string> {
     assertSafeId(payload.id);
     const armored = await this.keyring.sealToArmored(JSON.stringify(payload));
     const targetPath = join(this.archivedDir, `${payload.id}.sealed`);
-    this.writeAtomic(targetPath, armored);
-    return targetPath;
+    return () => {
+      this.writeAtomic(targetPath, armored);
+      return targetPath;
+    };
   }
 
   async unsealArchived(id: string): Promise<SealedArchivedL2Payload> {

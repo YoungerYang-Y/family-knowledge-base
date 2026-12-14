@@ -1,0 +1,286 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FkbCoreEngine, type AuthContext } from '@fkb/core';
+import { VaultKeyring } from '@fkb/crypto';
+import { EntryFrontmatterSchema, type EntryFrontmatter, type ProposeInput } from '@fkb/schema';
+import { generateUlid, IndexDatabase, rebuildIndex } from '@fkb/storage';
+import { afterEach, beforeEach, beforeAll, expect, it } from 'vitest';
+import { createAdminApp } from './admin-app.js';
+
+const now = '2026-12-14T00:00:00.000Z';
+const ctx: AuthContext = {
+  user: { user_id: 'a', role: 'member', display_name: 'a', allowed_workspaces: ['home', 'work'], l2_arbiter_user_id: 'ops' },
+  client: { user_id: 'a', client_id: 'daily', label: 'a', allowed_audiences: ['private','family','workspace'], workspace_whitelist: null, can_curate: false },
+};
+function entry(fields: Partial<EntryFrontmatter> = {}) {
+  return EntryFrontmatterSchema.parse({
+    id: generateUlid(), version: 1, type: 'fact', stage: 'archived', sensitivity: 'L1',
+    importance: 'routine', audience: 'family', domain: 'home', stub_title: '测试',
+    created_by: 'a', updated_by: 'a', recorded_at: now, valid_from: now,
+    source: { user_id: 'a', client_id: 'daily' }, ...fields,
+  });
+}
+function input(frontmatter: EntryFrontmatter, updates: Partial<ProposeInput> = {}): ProposeInput {
+  return { action: 'create', frontmatter, body: 'v1', change_summary: '归档', source_capture_ids: [],
+    idempotency_key: generateUlid(), ...updates };
+}
+function update(old: EntryFrontmatter, fields: Partial<EntryFrontmatter> = {}) {
+  return input({ ...old, version: old.version + 1, ...fields },
+    { action: 'supersede', target_id: old.id, base_version: old.version, body: 'v2' });
+}
+
+let engine: FkbCoreEngine;
+let keyring: VaultKeyring;
+let dir: string;
+beforeAll(async () => {
+  keyring = new VaultKeyring(await VaultKeyring.initialize('testing-passphrase-2026'));
+});
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'archive-test-'));
+  engine = new FkbCoreEngine({ dataDir: dir, keyring, now: () => new Date(now) });
+  engine.setDryRun(false);
+});
+afterEach(() => {
+  engine.close();
+  keyring.lock();
+  rmSync(dir, { recursive: true, force: true });
+});
+async function queue(p: ProposeInput) {
+  const result = await engine.propose(ctx, p);
+  if (result.status !== 'QUEUED') throw new Error('expected queue');
+  return result.proposal_id;
+}
+function approve(id: string) {
+  return createAdminApp({ engine }).request('/proposals/' + id + '/approve', { method: 'POST' });
+}
+
+it('创建重放保持幂等，拒绝重复 ID、错配目标和版本不递增', async () => {
+  const a = entry(), b = entry();
+  const p = input(a);
+  const created = await engine.propose(ctx, p);
+  expect(await engine.propose(ctx, p)).toEqual(created);
+  await engine.propose(ctx, input(b));
+  const sha = engine.gitRepo.getHeadSha();
+  for (const candidate of [input(a,{ body: 'other' }), update(a,{ id: b.id }), update(a,{ version: 1 })]) {
+    await expect(engine.propose(ctx, candidate)).rejects.toMatchObject({ code: 'ERR_OPTIMISTIC_LOCK_CONFLICT' });
+  }
+  await expect(engine.propose(ctx, { ...update(a, { id: generateUlid() }), action: 'freeze' })).rejects.toMatchObject({ code: 'ERR_INVALID_ARGUMENT' });
+  expect(engine.gitRepo.getHeadSha()).toBe(sha);
+  expect(engine.indexDb.getEntryMeta(b.id)?.body_plain).toBe('v1');
+});
+
+it('禁止以原 ID 跨空间写入，重建后仍能读取原记录', async () => {
+  for (const a of [entry({ audience: 'private', owner_id: 'a' }), entry({ audience: 'workspace' })]) {
+    await engine.propose(ctx, input(a));
+    const next = a.audience === 'private' ? { audience: 'family' as const, owner_id: undefined } : { domain: 'work' };
+    await expect(engine.propose(ctx, update(a,next))).rejects.toMatchObject({ code: 'ERR_INVALID_ARGUMENT' });
+    engine.indexDb.close();
+    rebuildIndex(dir);
+    engine.indexDb = new IndexDatabase(engine.paths.indexDbFile);
+    expect(engine.indexDb.getEntryMeta(a.id)).toMatchObject({ version: 1, audience: a.audience, domain: a.domain, body_plain: 'v1' });
+  }
+});
+
+it('同一基线的审批只生效一次，过期提案保留并返回冲突', async () => {
+  const a = entry();
+  await engine.propose(ctx,input(a));
+  engine.setDryRun(true);
+  const first = await queue(update(a));
+  const stale = await queue({ ...update(a), body: '过期' });
+  expect((await approve(first)).status).toBe(200);
+  const res = await approve(stale);
+  expect(res.status).toBe(409);
+  expect(await res.json()).toMatchObject({ code: 'ERR_OPTIMISTIC_LOCK_CONFLICT' });
+  expect(engine.controlDb.getProposal(stale)?.status).toBe('PENDING');
+  expect(engine.indexDb.getEntryMeta(a.id)?.body_plain).toBe('v2');
+});
+
+it.each([true,false])('跨 ID 取代保留来源和附件，与索引重建一致 dryRun=%s', async (dryRun) => {
+  engine.setDryRun(dryRun);
+  const cap = await engine.capture(ctx, { domain:'home', kind:'note', content:'来源', audience:'family', idempotency_key:'source' });
+  const a = entry({type:'entity', attachments:['a'.repeat(64)]});
+  const b = entry({type:'entity',version:2,supersedes_id:a.id});
+  for (const p of [input(a,{source_capture_ids:[cap.capture_id]}), update(a,b)]) {
+    if (dryRun) expect((await approve(await queue(p))).status).toBe(200);
+    else expect((await engine.propose(ctx,p)).status).toBe('COMMITTED');
+  }
+  for (const rebuild of [false,true]) {
+    if (rebuild) {
+      engine.indexDb.close();
+      rebuildIndex(dir);
+      engine.indexDb = new IndexDatabase(engine.paths.indexDbFile);
+    }
+    const result = await engine.get(ctx,{ ids:[a.id,b.id] });
+    expect(result.items[0]?.frontmatter).toMatchObject({stage:'superseded',source:{client_id:'daily',capture_ids:[cap.capture_id]},attachments:a.attachments});
+    expect(result.items[1]?.frontmatter.stage).toBe('archived');
+    expect(engine.indexDb.listRecentCaptures(true)).toHaveLength(0);
+    expect(engine.context(ctx).entities_directory.map(x=>x.id)).toEqual([b.id]);
+  }
+});
+
+it('L2 并发审批只发布获批版本，重复创建不能替换密文', async () => {
+  const fm = entry({ sensitivity: 'L2' });
+  const left = await queue(input(fm, { body: '密文甲' }));
+  const right = await queue(input(fm, { body: '密文乙' }));
+  await keyring.unlock('testing-passphrase-2026');
+  const result = await Promise.all([approve(left), approve(right)]);
+  expect(result.map(r => r.status).sort()).toEqual([200, 409]);
+  const winner = result[0]!.status === 200 ? '密文甲' : '密文乙';
+  const pending = result[0]!.status === 200 ? right : left;
+  expect(engine.controlDb.getProposal(pending)?.status).toBe('PENDING');
+  expect((await engine.vaultStore.unsealArchived(fm.id)).body).toBe(winner);
+  const sha = engine.gitRepo.getHeadSha();
+  await expect(engine.propose(ctx, input(entry({ id: fm.id })))).rejects.toMatchObject({ code: 'ERR_OPTIMISTIC_LOCK_CONFLICT' });
+  expect((await approve(pending)).status).toBe(409);
+  expect((await engine.vaultStore.unsealArchived(fm.id)).body).toBe(winner);
+  expect(engine.gitRepo.getHeadSha()).toBe(sha);
+  expect(engine.indexDb.getEntryMeta(fm.id)?.body_plain).toBeNull();
+});
+
+it('两个来源字段都只能归拢当前凭证可见的流水', async () => {
+  const cap = await engine.capture(ctx, {
+    domain: 'home', kind: 'note', content: '仅本人', audience: 'private', idempotency_key: 'private',
+  });
+  const family = { user: ctx.user, client: { ...ctx.client, allowed_audiences: ['family' as const] } };
+  const original = entry();
+  const source = { ...original.source, capture_ids: [cap.capture_id] };
+  for (const proposal of [
+    input(original, { source_capture_ids: [cap.capture_id] }),
+    input({ ...original, source }),
+  ]) {
+    await expect(engine.propose(family, proposal)).rejects.toMatchObject({ code: 'ERR_SPACE_FORBIDDEN' });
+    expect(engine.indexDb.listRecentCaptures(true)).toHaveLength(1);
+    expect(engine.indexDb.getEntryMeta(original.id)).toBeNull();
+  }
+});
+
+it.each(['git', 'index', 'control', 'vault'])('归档发布在 %s 出错后保留原密文、版本和待审批状态，允许原单重试', async (failure) => {
+  await keyring.unlock('testing-passphrase-2026');
+  const fm = entry({ sensitivity: 'L2' });
+  await engine.approveProposal(await queue(input(fm)));
+  const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
+  const { ticket_id } = engine.requestAccess(steward, {
+    mode: 'curate', target_ids: [fm.id], intent: '更新', idempotency_key: 'modify',
+  });
+  engine.approveTicket(ticket_id);
+  const pending = await engine.propose(steward, { ...update(fm), ticket_id });
+  if (pending.status !== 'QUEUED') throw new Error('expected queue');
+  const id = pending.proposal_id;
+  const head = engine.gitRepo.getHeadSha();
+  const sealedPath = join(engine.paths.vaultL2ArchivedDir, fm.id + '.sealed');
+  const original = readFileSync(sealedPath);
+  const gitHook = join(engine.paths.repoDir, '.git/hooks/pre-commit');
+  const blockedTemp = sealedPath + '.tmp.' + process.pid;
+
+  if (failure === 'git') writeFileSync(gitHook, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  if (failure === 'index') engine.indexDb.db.exec(
+    "CREATE TRIGGER fail_change BEFORE UPDATE ON entries_meta BEGIN SELECT RAISE(ABORT,'test'); END",
+  );
+  if (failure === 'control') engine.controlDb.db.exec(
+    "CREATE TRIGGER fail_change BEFORE UPDATE ON proposals_queue BEGIN SELECT RAISE(ABORT,'test'); END",
+  );
+  if (failure === 'vault') mkdirSync(blockedTemp);
+  await expect(engine.approveProposal(id)).rejects.toThrow();
+  expect(readFileSync(sealedPath)).toEqual(original);
+  expect(engine.gitRepo.getHeadSha()).toBe(head);
+  expect(engine.indexDb.getEntryMeta(fm.id)?.version).toBe(1);
+  expect(engine.gitRepo.readEntryFile('entries/family/' + fm.id + '.md').frontmatter.version).toBe(1);
+  expect(engine.controlDb.getProposal(id)?.status).toBe('PENDING');
+  expect(existsSync(join(engine.paths.stateDir, 'archive-pending.json'))).toBe(false);
+  engine.controlDb.db.exec('DROP TRIGGER IF EXISTS fail_change');
+  engine.indexDb.db.exec('DROP TRIGGER IF EXISTS fail_change');
+  if (failure === 'git') rmSync(gitHook);
+  if (failure === 'vault') rmSync(blockedTemp, { recursive: true });
+  expect(await engine.approveProposal(id)).toBe(fm.id);
+  expect((await engine.vaultStore.unsealArchived(fm.id)).version).toBe(2);
+  expect(engine.indexDb.getEntryMeta(fm.id)?.version).toBe(2);
+}, 15000);
+
+it('控制库提交前进程退出，重启恢复之前的 Git、密文与索引', async () => {
+  await keyring.unlock('testing-passphrase-2026');
+  const fm = entry({ sensitivity: 'L2' });
+  await engine.approveProposal(await queue(input(fm)));
+  const head = engine.gitRepo.getHeadSha();
+  const paths = engine.paths;
+  const original = readFileSync(join(paths.vaultL2ArchivedDir, fm.id + '.sealed'));
+  engine.close();
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { ControlDatabase, IndexDatabase, GitArchiveRepo, resolveDataPaths, publishArchive } from '@fkb/storage';
+    const paths = resolveDataPaths(process.argv[1]);
+    const gitRepo = new GitArchiveRepo(paths.repoDir);
+    const controlDb = new ControlDatabase(paths.controlDbFile);
+    const indexDb = new IndexDatabase(paths.indexDbFile);
+    const frontmatter = JSON.parse(process.argv[2]);
+    publishArchive({ paths, gitRepo, controlDb, indexDb }, [{ frontmatter, body: '' }],
+      { message: 'interrupted', actorUserId: 'ops', actorClientId: 'test' }, () => {}, () => {
+        writeFileSync(join(paths.vaultL2ArchivedDir, frontmatter.id + '.sealed'), 'interrupted');
+        process.exit(43);
+      });
+  `, dir, JSON.stringify({ ...fm, version: 2 })], { cwd: new URL('../', import.meta.url), encoding: 'utf8' });
+  expect(child.status, child.stderr).toBe(43);
+  const marker = join(paths.stateDir, 'archive-pending.json');
+  expect(existsSync(marker)).toBe(true);
+  expect(rebuildIndex(dir).gitHead).toBe(head);
+  expect(existsSync(marker)).toBe(false);
+  expect(readFileSync(join(paths.vaultL2ArchivedDir, fm.id + '.sealed'))).toEqual(original);
+  engine = new FkbCoreEngine({ dataDir: dir, keyring });
+  expect(engine.indexDb.getEntryMeta(fm.id)?.version).toBe(1);
+  expect((await engine.vaultStore.unsealArchived(fm.id)).version).toBe(1);
+});
+
+it('首条归档失败时回收新增文件、批次和幂等回执，同键可安全重试', async () => {
+  const p = input(entry(), { batch_id: 'retry' });
+  const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
+  engine.controlDb.db.exec("CREATE TRIGGER fail_idem BEFORE INSERT ON idempotency_store BEGIN SELECT RAISE(ABORT,'test-idem'); END");
+  await expect(engine.propose(steward, p)).rejects.toThrow('test-idem');
+  expect(engine.gitRepo.getHeadSha()).toBeNull();
+  expect(engine.gitRepo.listEntryFiles()).toHaveLength(0);
+  expect(engine.controlDb.listBatchCommits('retry')).toEqual([]);
+  expect(engine.indexDb.getEntryMeta(p.frontmatter.id)).toBeNull();
+  engine.controlDb.db.exec('DROP TRIGGER fail_idem');
+  const success = await engine.propose(steward, p);
+  expect(await engine.propose(steward, p)).toEqual(success);
+  expect(engine.controlDb.listBatchCommits('retry')).toHaveLength(1);
+});
+
+it('派生库已提交但控制库最终提交失败时停用索引，恢复后不保留半份归档', async () => {
+  const original = entry();
+  await engine.propose(ctx, input(original));
+  const previous = engine.gitRepo.getHeadSha();
+  engine.controlDb.db.exec(`
+    CREATE TABLE parent_test(id INTEGER PRIMARY KEY);
+    CREATE TABLE deferred_test(id INTEGER REFERENCES parent_test(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER fail_commit AFTER INSERT ON idempotency_store
+    BEGIN INSERT INTO deferred_test VALUES(1); END;
+  `);
+  await expect(engine.propose(ctx, update(original))).rejects.toThrow('ERR_ARCHIVE_RECOVERY_REQUIRED');
+  expect(engine.indexDb.db.open).toBe(false);
+  const marker = join(engine.paths.stateDir, 'archive-pending.json');
+  expect(existsSync(marker)).toBe(true);
+  engine.close();
+  expect(rebuildIndex(dir).gitHead).toBe(previous);
+  engine = new FkbCoreEngine({ dataDir: dir, keyring });
+  expect(engine.indexDb.getEntryMeta(original.id)?.version).toBe(1);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it('控制库已提交但恢复文件未清理，重建保留已确认版本和原回执', async () => {
+  const p = input(entry());
+  const saved = await engine.propose(ctx, p);
+  const marker = join(engine.paths.stateDir, 'archive-pending.json');
+  writeFileSync(marker, JSON.stringify({
+    id: engine.controlDb.getState('last_archive_transaction'), parent: null,
+    files: engine.gitRepo.listEntryFiles(), previous: [],
+  }));
+  const head = engine.gitRepo.getHeadSha();
+  engine.close();
+  expect(rebuildIndex(dir).gitHead).toBe(head);
+  engine = new FkbCoreEngine({ dataDir: dir, keyring });
+  expect(engine.indexDb.getEntryMeta(p.frontmatter.id)?.version).toBe(1);
+  expect(await engine.propose(ctx, p)).toEqual(saved);
+  expect(existsSync(marker)).toBe(false);
+});

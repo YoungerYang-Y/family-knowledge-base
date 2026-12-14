@@ -5,6 +5,7 @@
 服务端守护任务经境内 Webhook（飞书 / 企微 / Bark）发送以下告警（**只催办告警，永不自动批驳**）：
 - **管家失联**：`system_state.last_steward_sync_at` 超过 48 小时未更新。
 - **队列积压**：`proposals_queue` 中 `PENDING` 数量 > 15 条，或最老一条 > 7 天。
+- **流水压实受阻**（`CAPTURE_COMPACTION_BLOCKED`）说明索引缺少分片记录。保留原分片，按[停服重建流程](./backup-and-restore.md)核对并修复。
 - **L3 指针到期预警**：`L3_POINTER` 条目进入 `expires_at - alert_days_before` 窗口。
 - **管家配额熔断（P5）**：`can_curate` 凭证单批自动合入 > 8 条，或 24 小时累计 > 12 条，触发 `QUOTA_CIRCUIT_BREAK`。
 
