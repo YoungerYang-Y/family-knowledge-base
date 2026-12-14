@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import { createAdminApp } from './admin-app.js';
 import { ingestAttachment } from './attachments.js';
 import { authenticateBearer, SlidingWindowLimiter } from './auth-gateway.js';
+import { installBackupSignalHandler } from './backup.js';
 import { handleMcpHttpRequest } from './mcp-handler.js';
 import { createWebhookNotifier, runPatrolOnce, type WebhookProvider } from './patrol.js';
 
@@ -126,6 +127,7 @@ export function bootProductionServer(): void {
     process.env['FKB_DATA_DIR'] ?? '/var/lib/fkb',
     process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
   );
+  const removeBackupHandler = installBackupSignalHandler(engine);
   const publicApp = createPublicApp({ engine });
   const adminApp = createAdminApp({
     engine,
@@ -159,6 +161,7 @@ export function bootProductionServer(): void {
   patrolTimer.unref();
 
   const shutdown = (): void => {
+    removeBackupHandler();
     clearInterval(patrolTimer);
     engine.keyring.lock();
     publicServer.close();

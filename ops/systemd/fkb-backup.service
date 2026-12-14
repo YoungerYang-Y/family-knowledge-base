@@ -7,5 +7,5 @@ Wants=network-online.target
 Type=oneshot
 User=root
 Group=root
-ExecStart=/opt/fkb/ops/systemd/fkb-backup.sh
+ExecStart=/bin/bash /opt/fkb/ops/systemd/fkb-backup.sh
 MemoryMax=512M

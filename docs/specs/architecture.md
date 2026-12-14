@@ -120,6 +120,7 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 ### 6.3 进程内/定时守护巡检
 
 - 启动时先按[归档恢复协议](./storage-schema.md)处理未完成的发布，再重建索引。遇到无法归属的提交或脏归档时停止启动，保留现场。
+- 在线备份需要单写进程及 Linux `/proc`。备份任务与服务通过本地请求 ID 和 `SIGUSR2` 协调，服务在同一同步操作中生成控制库快照和独立文件副本。完成目录为 `state/backup/ready/`。复制期间请求与巡检会暂停，Restic 上传期间可继续写入。失败或存在未恢复的发布时禁止上传。详见[恢复手册](../runbooks/backup-and-restore.md)。
 - **告警巡检**：`last_steward_sync_at` > 48h 失联、`proposals_queue` `PENDING` > 15 条或最老 > 7 天、`L3_POINTER` 进入 `expires_at - alert_days_before` 窗口 → 触发境内 Webhook（飞书/企微/Bark 模板），只催办不自动批驳。
 - **月度流水压实**：每小时巡检满 12 个月的 `captures-YYYY-MM.jsonl`，逐条按分片 ID 查询索引，只有全部 `consolidated=1` 才压实为 `.tombstone.jsonl`；仍有待整理记录则保留。任一 ID 缺行时保留原文件，记录 `CAPTURE_COMPACTION_BLOCKED` 审计并触发同名 Webhook 告警，停服重建后再处理。
 - **启动对账**：在打开引擎索引、监听 HTTP 或启动巡检前，始终从 Git 归档和活跃 L1 流水构建临时索引，成功后原子替换 `index.sqlite` 并更新 `last_reconciled_git_head`。HEAD 未变、无 Git 提交、索引缺失或部分缺行均走同一路径。发现归档重复 ID 时以 `ERR_DUPLICATE_ENTRY_ID` 拒绝启动、清理临时库，保留原索引与对账标记，禁止按路径顺序覆盖。

@@ -4,7 +4,11 @@
 
 脚本见 [ops/systemd/fkb-backup.sh](../../ops/systemd/fkb-backup.sh)，配套 systemd 单元见 [fkb-backup.service](../../ops/systemd/fkb-backup.service) 与 [fkb-backup.timer](../../ops/systemd/fkb-backup.timer)（每日 03:30 运行，限制 `GOGC=20`、`GOMEMLIMIT=384MiB`）：
 - 凭据文件 `/etc/fkb/restic-oss.env` 权限必须为 `root:root 0600`，使用独立 RAM 子账号（仅备份桶权限 + 开启版本控制/合规保留）。
-- 备份前通过 `sqlite3 -cmd ".timeout 5000" ... "VACUUM INTO 'control.snapshot.sqlite';"` 获取一致快照，排除可重建的 `index.sqlite*`。
+- root 脚本以清空环境的 `fkb` helper 写入随机 UUID 请求，再向 `fkb-server.service` 的主进程发送 `SIGUSR2`。服务在同一个同步 tick 内执行控制库 `VACUUM INTO`，并复制 `config/`、`repo/`、`vault_l2/`、`cas/`、`streams/`；不复制可重建索引与 SQLite 活跃 WAL。文件优先 reflink，不支持时独立复制，禁止硬链接可变流水。复制期间 HTTP 和巡检会短暂停顿；数据较大时应先在同等规模副本测量耗时与额外空间。
+- 全部成功后才原子发布 `state/backup/ready/` 与匹配本次 UUID 的完成标记。超时（10 分钟）、复制失败、旧副本未释放或存在 `state/archive-pending.json` 均失败退出，绝不退回备份活跃目录。完成标记及只读副本在上传期间保持不变；Restic 固定从 `ready/` 工作目录读取，保留策略按 `host,tags` 分组，避免随机 UUID 产生独立保留组。
+- `config/idempotency.key` 与控制库快照配对进入同一份备份。若使用外部 `FKB_IDEMPOTENCY_HMAC_KEY`，须另外加密备份该配置的**原始值**，恢复时不要改成摘要或另生成密钥。
+- 单机只允许运行一个 FKB 写入进程，备份期间不得运行离线写入 CLI、Git 操作或其他直接改数据目录的程序。数据目录由受信任的 `fkb` 用户独占；该方案不提供对已被攻陷的同 UID 进程的文件系统隔离。快照拒绝源树符号链接及特殊文件；Restic 不跟随树内符号链接，root 固定并复核快照 cwd 后只读，数据目录写入和递归清理均由 `fkb` 身份完成。OSS/Restic 凭据仅加载在 root 备份进程，helper 始终使用 `env -i`。
+- root `flock` 防止多次备份同时运行；服务安装信号处理器后发布绑定 PID 与 Linux 进程启动时间的协议标记，脚本匹配运行中主进程后才发送信号。旧版或已停止的服务直接拒绝备份，脚本不会停服或重启。失败留下的副本只允许由 `fkb` 身份检查与清理；下一次备份会先清理旧 `ready/`，重新生成 UUID，不能复用旧完成标记。
 - 使用同地域内网端点 `https://${OSS_REGION}-internal.aliyuncs.com/${OSS_BUCKET}/fkb-v1`，保留策略：`--keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune`。
 
 ```bash
@@ -34,7 +38,9 @@ sudo systemctl start fkb-server
 
 ### 2.2 控制库与幂等密钥恢复
 
-恢复服务前，停止全部写入进程，将**同一快照数据根**完整还原至干净的 `/var/lib/fkb`，将其中 `state/control.snapshot.sqlite` 重命名为 `state/control.sqlite`，避免混用旧数据、旧 `-wal` / `-shm` 或其他时间点的活跃流水。配对还原 `config/idempotency.key`，所有者为 `fkb:fkb`、目录权限 `0700`、文件权限 `0600`；外部密钥部署则先还原原 `FKB_IDEMPOTENCY_HMAC_KEY` 配置。再执行索引重建、启动服务，并用已保存的原请求验证：同键同载荷回放原响应、同键不同载荷冲突、流水不新增。
+先将 Restic 备份恢复到隔离目录，检查 `restic ls <snapshot>` 确认根布局：新快照的数据根位于 `var/lib/fkb/state/backup/ready/`（实际以快照路径为准），其下直接是 `config/`、`repo/`、`vault_l2/`、`cas/`、`streams/`、`state/control.snapshot.sqlite`；旧版本则可能是 `var/lib/fkb/`。不要把新快照整个嵌套目录直接复制进生产数据根。
+
+恢复服务前，停止全部写入进程，将**同一快照数据根**完整还原至干净的 `/var/lib/fkb`，将其中 `state/control.snapshot.sqlite` 重命名为 `state/control.sqlite`，避免混用旧数据、旧 `-wal` / `-shm` 或其他时间点的活跃流水。配对还原 `config/idempotency.key`，所有者为 `fkb:fkb`、目录权限 `0700`、文件权限 `0600`；外部密钥部署则先还原原 `FKB_IDEMPOTENCY_HMAC_KEY` 配置。再执行索引重建、启动服务，并用已保存的原请求验证：同键同载荷回放原响应、同键不同载荷冲突、流水不新增。`.request-id` 只是快照关联标记，不是业务数据或恢复凭据，可在隔离副本中移除。
 
 - `ERR_IDEMPOTENCY_KEY_MISSING`：控制库已有幂等记录，先恢复原密钥，禁止生成新密钥或清空幂等表来绕过。
 - `ERR_IDEMPOTENCY_KEY_INVALID`：检查文件格式或空环境值，保留原值恢复；文件要求 64 位小写十六进制。
