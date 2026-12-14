@@ -120,6 +120,24 @@ it.each([true,false])('跨 ID 取代保留来源和附件，与索引重建一�
   }
 });
 
+it('批量查询实体关联仅取匹配的记录，移除关联和删除保持同步', async () => {
+  const entities = Array.from({ length: 3 }, () => entry({ type: 'entity' }));
+  const targets = entities.map(e => e.id);
+  for (const fm of [...entities, ...Array.from({ length: 97 }, () => entry())]) {
+    engine.indexDb.upsertEntry(fm, '测试', 'seed');
+  }
+  expect(engine.indexDb.listRelatedEntries(targets)).toHaveLength(0);
+  const related = entry({ relations: targets.map(target_id => ({ target_id, rel: 'belongs_to' })) });
+  engine.indexDb.upsertEntry(related, '关联', 'seed');
+  expect(engine.indexDb.listRelatedEntries(targets)).toHaveLength(1);
+  expect((await engine.get(ctx, { ids: targets })).items.map(i => i.slice_entries?.length)).toEqual([1,1,1]);
+  engine.indexDb.upsertEntry({ ...related, relations: [] }, '更新', 'seed');
+  expect(engine.indexDb.listRelatedEntries(targets)).toHaveLength(0);
+  engine.indexDb.upsertEntry(related, '关联', 'seed');
+  engine.indexDb.deleteEntry(related.id);
+  expect(engine.indexDb.listRelatedEntries(targets)).toHaveLength(0);
+});
+
 it('L2 并发审批只发布获批版本，重复创建不能替换密文', async () => {
   const fm = entry({ sensitivity: 'L2' });
   const left = await queue(input(fm, { body: '密文甲' }));
@@ -137,6 +155,21 @@ it('L2 并发审批只发布获批版本，重复创建不能替换密文', asyn
   expect((await engine.vaultStore.unsealArchived(fm.id)).body).toBe(winner);
   expect(engine.gitRepo.getHeadSha()).toBe(sha);
   expect(engine.indexDb.getEntryMeta(fm.id)?.body_plain).toBeNull();
+});
+
+it('解密失败仍扣一次，重复使用被拒绝', async () => {
+  const target = entry({ sensitivity: 'L2' });
+  engine.indexDb.upsertEntry(target, null, 'seed');
+  await keyring.unlock('testing-passphrase-2026');
+  const { ticket_id } = engine.requestAccess(ctx, {
+    mode: 'consume', target_ids: [target.id], intent: '缺密文的测试', idempotency_key: 'read-failure',
+  });
+  engine.approveTicket(ticket_id, 15, 1);
+  const read = () => engine.get(ctx, { ids: [target.id], ticket_id });
+  await expect(read()).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(read()).rejects.toMatchObject({ code: 'ERR_TICKET_SCOPE_VIOLATION' });
+  expect(engine.controlDb.getAccessTicket(ticket_id)?.used_reads).toBe(1);
+  expect(engine.auditStore.verifyMonthChain('2026-12')).toMatchObject({ valid: true, count: 3 });
 });
 
 it('两个来源字段都只能归拢当前凭证可见的流水', async () => {

@@ -55,7 +55,8 @@ export const ContextOutputSchema = z.object({
     z.object({
       id: z.string().ulid(),
       domain: DomainSchema,
-      redline_l1_summary: z.string().max(120),
+      // 原始脱敏摘要仍最多120字；返回时为他人文本预留完整包装边界。
+      redline_l1_summary: z.string().max(320),
     }),
   ),
   active_focus: z.array(
@@ -83,6 +84,19 @@ export const ContextOutputSchema = z.object({
       pending_l2_stub_ids: z.array(z.string().ulid()),
     })
     .optional(),
+  // 被预算排除的条目数；红线有遗漏时，调用方不得将热地图视为完整红线集合。
+  truncation: z.object({
+    entities_directory: z.number().int().min(0),
+    calibrations: z.number().int().min(0),
+    redlines: z.number().int().min(0),
+    active_focus: z.number().int().min(0),
+    pending_l2_stub_ids: z.number().int().min(0),
+  }).optional(),
+}).superRefine((data, ctx) => {
+  const { domain_pack: _domainPack, ...heatMap } = data;
+  if (JSON.stringify(heatMap).length > 1500) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: '热地图序列化JSON不得超过1500个UTF-16代码单元（域包单独计量）' });
+  }
 });
 export type ContextOutput = z.infer<typeof ContextOutputSchema>;
 

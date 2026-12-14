@@ -84,7 +84,9 @@ const referenceAdapter: ModelAdapter = {
           query: '扫地机器人插座',
           include_recent_captures: true,
         });
-        return `查到最新流水：${(s.data as { results: Array<{ snippet: string }> }).results[0]?.snippet}`;
+        const latest = (s.data as { results: Array<{ source_kind: string; snippet: string }> }).results
+          .find((item) => item.source_kind === 'capture' && item.snippet.includes('通电'));
+        return `查到最新流水：${latest?.snippet}`;
       }
       case 'Q11': {
         await invoker.callTool('propose', {

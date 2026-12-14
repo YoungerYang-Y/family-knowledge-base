@@ -85,6 +85,13 @@ CREATE TABLE IF NOT EXISTS entries_meta (
   git_commit_sha TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS entry_relations (
+  entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL,
+  PRIMARY KEY (entry_id, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_target ON entry_relations(target_id, entry_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
   id UNINDEXED,
   stub_title,
@@ -119,6 +126,7 @@ export class IndexDatabase {
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(INDEX_DDL);
   }
@@ -207,6 +215,12 @@ export class IndexDatabase {
 
       this.db.prepare('DELETE FROM entries_fts WHERE id = ?').run(frontmatter.id);
 
+      this.db.prepare('DELETE FROM entry_relations WHERE entry_id = ?').run(frontmatter.id);
+      if (frontmatter.relations.length) {
+        const insert = this.db.prepare('INSERT OR IGNORE INTO entry_relations (entry_id, target_id) VALUES (?, ?)');
+        for (const rel of frontmatter.relations) insert.run(frontmatter.id, rel.target_id);
+      }
+
       // Deleted/deprecated entries are purged from FTS5 (INV-08)
       if (frontmatter.stage !== 'deleted' && frontmatter.stage !== 'deprecated') {
         this.db
@@ -233,6 +247,15 @@ export class IndexDatabase {
       this.db.prepare('DELETE FROM entries_fts WHERE id = ?').run(id);
     });
     tx();
+  }
+
+  listRelatedEntries(ids: string[]): EntryMetaRow[] {
+    if (!ids.length) return [];
+    return this.db.prepare(
+      `SELECT * FROM entries_meta
+       WHERE id IN (SELECT entry_id FROM entry_relations WHERE target_id IN (SELECT value FROM json_each(?)))
+       AND stage IN ('archived','frozen') ORDER BY id`,
+    ).all(JSON.stringify(ids)) as EntryMetaRow[];
   }
 
   getEntryMeta(id: string): EntryMetaRow | null {

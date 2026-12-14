@@ -21,6 +21,7 @@
 
 - 归档先校验两处引用的活跃流水是否对凭证可见，再将 `frontmatter.source.capture_ids` 和 `source_capture_ids` 取并集去重，原位更新保留旧版来源流水。在线整理标记与索引重建都以持久化的 `source.capture_ids` 为准。来源及附件哈希属于公开存根元数据，不得夹带敏感正文。
 - 同一 ID 的受众、私有空间归属和工作区 `domain` 固定，原位更新需要版本递增。跨 ID 取代在一个 Git 提交内保存旧版 `superseded` 与新版，保留旧版来源及附件。已取代或删除的目标不接受过期提案。
+- [热地图](./mcp-contract.md)中 `truncation` 仅描述本次输出遗漏数量，不改变条目状态。
 
 ## 2. L2 / L3 领域切分标准
 

@@ -9,6 +9,8 @@
 2. **管家完整版（`can_curate = true`：云端管家 Muse）**
    - 保留完整第 0–6 节，仅剥离 HTML 注释标记。
 
+更新母版后重新编译并分发对应版本。客户端需识别 `context.truncation`。当 `redlines` 遗漏数大于零时，明确提示并在核实前暂停相关建议。原位更新请保留空间并递增版本。
+
 ## 2. 通用连接参数与 P7 离线快败红线
 
 - **端点**：`https://<your-fkb-domain>/mcp`（Streamable HTTP）

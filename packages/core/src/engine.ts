@@ -1,13 +1,12 @@
 import { applyArchive, checkArchiveTarget, parseQueuedChange, rowToFrontmatter } from './archive.js';
+import { buildContext, searchEntries } from './retrieval.js';
 import { detectL3Violation, VaultKeyring } from '@fkb/crypto';
 import {
   CaptureInputSchema,
-  ContextInputSchema,
   FkbError,
   GetInputSchema,
   ProposeInputSchema,
   RequestAccessInputSchema,
-  SearchInputSchema,
   type Audience,
   type CaptureInput,
   type CaptureOutput,
@@ -35,6 +34,7 @@ import {
   rebuildIndex,
   publishArchive,
   VaultL2Store,
+  type SealedArchivedL2Payload,
   type EntryMetaRow,
   type FkbDataPaths,
   type RevertBatchResult,
@@ -43,7 +43,7 @@ import { canAccessSpace, type AuthContext } from './authz.js';
 import { isSuspectedL2 } from './l2-detector.js';
 import { evaluateProposalRoute, type ExistingEntrySnapshot } from './rules-engine.js';
 import { SessionEchoCache } from './session-echo.js';
-import { wrapUntrustedData } from './untrusted.js';
+import { wrapAuthoredData } from './untrusted.js';
 
 export interface FkbCoreEngineOptions {
   dataDir: string;
@@ -52,13 +52,6 @@ export interface FkbCoreEngineOptions {
   now?: () => Date;
 }
 
-const STAGE_DECAY: Record<string, number> = {
-  archived: 1.0,
-  frozen: 0.6,
-  superseded: 0.25,
-};
-
-const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 function formatIsoWithOffset(date: Date): string {
@@ -212,271 +205,11 @@ export class FkbCoreEngine {
   /* ============================ 1. context ============================ */
 
   context(ctx: AuthContext, rawInput: ContextInput = { include_domain_pack: false }): ContextOutput {
-    const input = ContextInputSchema.parse(rawInput);
-    const nowDate = this.now();
-    const cutoffMs = nowDate.getTime() - FOURTEEN_DAYS_MS;
-
-    // Hard-filter frozen/superseded/deprecated/deleted from heat map (P4)
-    const rows = this.indexDb.db
-      .prepare(`SELECT * FROM entries_meta WHERE stage = 'archived' ORDER BY id ASC`)
-      .all() as EntryMetaRow[];
-
-    const visible = rows.filter((r) =>
-      canAccessSpace(ctx, {
-        audience: r.audience as Audience,
-        owner_id: r.owner_id ?? undefined,
-        domain: r.domain,
-      }),
-    );
-
-    const entitiesDirectory = visible
-      .filter((r) => r.type === 'entity')
-      .map((r) => ({
-        id: r.id,
-        stub_title: r.stub_title,
-        aliases: JSON.parse(r.aliases_json) as string[],
-        domain: r.domain,
-        audience: r.audience as Audience,
-        type: r.type as EntryFrontmatter['type'],
-      }))
-      .sort((a, b) => a.stub_title.localeCompare(b.stub_title) || a.id.localeCompare(b.id));
-
-    const calibrations = visible
-      .filter((r) => r.is_calibration === 1 && r.sensitivity !== 'L2')
-      .map((r) => ({
-        id: r.id,
-        domain: r.domain,
-        stub_title: r.stub_title,
-        summary: (r.body_plain ?? r.stub_title).slice(0, 200),
-      }))
-      .sort((a, b) => a.domain.localeCompare(b.domain) || a.id.localeCompare(b.id));
-
-    const redlines = visible
-      .filter((r) => r.is_redline === 1 && r.redline_l1_summary)
-      .map((r) => ({
-        id: r.id,
-        domain: r.domain,
-        redline_l1_summary: r.redline_l1_summary!,
-      }))
-      .sort((a, b) => a.id.localeCompare(b.id));
-
-    const activeFocus = visible
-      .filter(
-        (r) =>
-          (r.type === 'goal' || r.type === 'decision' || r.type === 'project') &&
-          Date.parse(r.recorded_at) >= cutoffMs,
-      )
-      .map((r) => ({
-        id: r.id,
-        type: r.type as EntryFrontmatter['type'],
-        domain: r.domain,
-        stub_title: r.stub_title,
-        updated_at: r.recorded_at,
-      }))
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      .slice(0, 10);
-
-    let domainPack: ContextOutput['domain_pack'];
-    if (input.domain && input.include_domain_pack) {
-      domainPack = visible
-        .filter(
-          (r) =>
-            r.domain === input.domain &&
-            r.sensitivity !== 'L2' &&
-            (r.importance === 'high' || r.importance === 'critical'),
-        )
-        .map((r) => ({
-          id: r.id,
-          stub_title: r.stub_title,
-          importance: r.importance as 'high' | 'critical',
-          summary: (r.body_plain ?? r.stub_title).slice(0, 200),
-        }))
-        .sort((a, b) => a.id.localeCompare(b.id));
-    }
-
-    let stewardSummary: ContextOutput['steward_summary'];
-    if (ctx.client.can_curate) {
-      const unconsolidated = this.indexDb
-        .listRecentCaptures(true)
-        .filter((c) =>
-          canAccessSpace(ctx, {
-            audience: c.audience,
-            owner_id: c.owner_id ?? undefined,
-            domain: c.domain,
-          }),
-        );
-      const pendingL2 = visible.filter((r) => r.sensitivity === 'L2').map((r) => r.id);
-      stewardSummary = {
-        unconsolidated_l1_count: unconsolidated.length,
-        pending_l2_stub_ids: pendingL2,
-      };
-    }
-
-    return {
-      generated_at: formatIsoWithOffset(nowDate),
-      entities_directory: entitiesDirectory,
-      calibrations,
-      redlines,
-      active_focus: activeFocus,
-      ...(domainPack !== undefined ? { domain_pack: domainPack } : {}),
-      ...(stewardSummary !== undefined ? { steward_summary: stewardSummary } : {}),
-    };
+    return buildContext(this.indexDb, ctx, rawInput, this.now());
   }
 
-  /* ============================ 2. search ============================= */
-
   search(ctx: AuthContext, rawInput: SearchInput): SearchOutput {
-    const input = SearchInputSchema.parse(rawInput);
-    const queryLower = input.query.trim().toLowerCase();
-    const results: SearchOutput['results'] = [];
-
-    // 1. Archived/frozen/superseded entries via FTS5 + alias boost + stage decay
-    // Skip archived entries when caller explicitly requests unconsolidated captures only.
-    if (!input.unconsolidated_only) {
-      const ftsHits = queryLower ? this.indexDb.searchFts(input.query, 50) : [];
-      const ftsRankById = new Map<string, number>();
-      for (const hit of ftsHits) {
-        ftsRankById.set(hit.id, hit.rank);
-      }
-
-      const allMeta = this.indexDb.db
-        .prepare(`SELECT * FROM entries_meta WHERE stage IN ('archived', 'frozen', 'superseded')`)
-        .all() as EntryMetaRow[];
-
-      for (const row of allMeta) {
-        if (
-          !canAccessSpace(ctx, {
-            audience: row.audience as Audience,
-            owner_id: row.owner_id ?? undefined,
-            domain: row.domain,
-          })
-        ) {
-          continue;
-        }
-        if (input.domain && row.domain !== input.domain) continue;
-        if (input.types && !input.types.includes(row.type as EntryFrontmatter['type'])) continue;
-
-        const aliases = JSON.parse(row.aliases_json) as string[];
-        const exactAliasHit =
-          queryLower.length > 0 &&
-          aliases.some(
-            (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-          );
-        const ftsRank = ftsRankById.get(row.id);
-
-        if (queryLower.length > 0 && ftsRank === undefined && !exactAliasHit) {
-          continue;
-        }
-
-        const baseScore = ftsRank !== undefined ? 1 / (1 + Math.abs(ftsRank)) : 0.4;
-        const aliasBonus = exactAliasHit ? 0.5 : 0;
-        const decay = STAGE_DECAY[row.stage] ?? 0.25;
-        const score = Number(((baseScore + aliasBonus) * decay).toFixed(4));
-
-        const isL2 = row.sensitivity === 'L2';
-        let snippet: string;
-        if (isL2) {
-          snippet = `[LOCKED_L2] ${row.stub_title} (${row.domain}) — 请调 request_access 申领定向访问票据`;
-        } else {
-          const rawSnippet = (row.body_plain ?? row.stub_title).slice(0, 240);
-          const prefixed = row.stage === 'frozen' ? `[已完结冷冻] ${rawSnippet}` : rawSnippet;
-          snippet =
-            row.updated_by !== ctx.user.user_id
-              ? wrapUntrustedData(row.updated_by, prefixed)
-              : prefixed;
-        }
-
-        const relations = JSON.parse(row.relations_json) as Array<{ target_id: string; rel: string }>;
-        results.push({
-          id: row.id,
-          source_kind: 'archived',
-          version: row.version,
-          stage: row.stage as EntryFrontmatter['stage'],
-          sensitivity: row.sensitivity as EntryFrontmatter['sensitivity'],
-          audience: row.audience as Audience,
-          domain: row.domain,
-          type: row.type as EntryFrontmatter['type'],
-          stub_title: row.stub_title,
-          snippet,
-          score,
-          locked_l2: isL2,
-          related_entity_ids: relations.map((rel) => rel.target_id),
-        });
-      }
-    }
-
-    // 2. Recent L1 captures (read-your-own-writes + steward consolidation)
-    if (input.include_recent_captures || input.unconsolidated_only) {
-      const captures = this.indexDb.listRecentCaptures(input.unconsolidated_only);
-      for (const cap of captures) {
-        if (
-          !canAccessSpace(ctx, {
-            audience: cap.audience,
-            owner_id: cap.owner_id ?? undefined,
-            domain: cap.domain,
-          })
-        ) {
-          continue;
-        }
-        if (input.domain && cap.domain !== input.domain) continue;
-        if (
-          queryLower.length > 0 &&
-          !cap.content_l1.toLowerCase().includes(queryLower) &&
-          !cap.domain.toLowerCase().includes(queryLower)
-        ) {
-          // Also check simple tokenized overlap for Chinese phrases
-          const terms = queryLower.split(/\s+/).filter((t) => t.length > 0);
-          const anyTermHit = terms.some((t) => cap.content_l1.toLowerCase().includes(t));
-          if (!anyTermHit) continue;
-        }
-
-        results.push({
-          id: cap.id,
-          source_kind: 'capture',
-          sensitivity: 'L1',
-          audience: cap.audience,
-          domain: cap.domain,
-          stub_title: `[流水/${cap.kind}] ${cap.domain}`,
-          snippet: wrapUntrustedData(cap.user_id, cap.content_l1),
-          score: 0.7,
-          locked_l2: false,
-          related_entity_ids: [],
-        });
-      }
-
-      // 3. v1.1 P3 SessionEchoCache (same user_id + client_id only, in-memory)
-      if (!input.unconsolidated_only) {
-        const echoes = this.sessionEcho.listForSession(ctx.user.user_id, ctx.client.client_id, {
-          domain: input.domain,
-          nowMs: this.now().getTime(),
-        });
-        for (const echo of echoes) {
-          if (
-            queryLower.length > 0 &&
-            !echo.content.toLowerCase().includes(queryLower) &&
-            !echo.domain.toLowerCase().includes(queryLower)
-          ) {
-            continue;
-          }
-          results.push({
-            id: echo.capture_id,
-            source_kind: 'session_echo',
-            sensitivity: 'L2',
-            audience: echo.audience,
-            domain: echo.domain,
-            stub_title: `[本会话暂存·加密归档中] ${echo.domain}`,
-            snippet: `[本会话暂存·加密归档中] ${echo.content}`,
-            score: 0.75,
-            locked_l2: false,
-            related_entity_ids: [],
-          });
-        }
-      }
-    }
-
-    results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-    const sliced = results.slice(0, input.limit);
-    return { results: sliced, total: results.length };
+    return searchEntries(this.indexDb, this.sessionEcho, ctx, rawInput, this.now());
   }
 
   /* ============================== 3. get ============================== */
@@ -486,6 +219,7 @@ export class FkbCoreEngine {
     ticketId: string,
     requiredL2Ids: string[],
     requiredMode?: 'curate' | 'consume',
+    reserveRead = false,
   ): void {
     const ticket = this.controlDb.getAccessTicket(ticketId);
     const nowIso = formatIsoWithOffset(this.now());
@@ -502,29 +236,33 @@ export class FkbCoreEngine {
       throw new FkbError('ERR_TICKET_SCOPE_VIOLATION', reason);
     };
 
-    if (!ticket) rejectAndAudit('ticket_not_found');
-    if (ticket!.client_id !== ctx.client.client_id || ticket!.user_id !== ctx.user.user_id) {
+    if (!ticket) return rejectAndAudit('ticket_not_found');
+    if (ticket.client_id !== ctx.client.client_id || ticket.user_id !== ctx.user.user_id) {
       rejectAndAudit('ticket_client_mismatch');
     }
-    if (requiredMode && ticket!.mode !== requiredMode) {
+    if (requiredMode && ticket.mode !== requiredMode) {
       rejectAndAudit('ticket_mode_mismatch');
     }
-    if (ticket!.status !== 'APPROVED') {
-      rejectAndAudit(`ticket_status_${ticket!.status}`);
+    if (ticket.status !== 'APPROVED') {
+      rejectAndAudit(`ticket_status_${ticket.status}`);
     }
-    if (!ticket!.expires_at || Date.parse(ticket!.expires_at) <= this.now().getTime()) {
+    if (!ticket.expires_at || !(Date.parse(ticket.expires_at) > Date.parse(nowIso))) {
       this.controlDb.markAccessTicketExpired(ticketId);
       rejectAndAudit('ticket_expired');
     }
-    if (ticket!.used_reads >= ticket!.max_reads) {
+    if (ticket.used_reads >= ticket.max_reads) {
       rejectAndAudit('ticket_reads_exhausted');
     }
 
-    const allowedIds = new Set(JSON.parse(ticket!.target_ids_json) as string[]);
+    const allowedIds = new Set(JSON.parse(ticket.target_ids_json) as string[]);
     for (const id of requiredL2Ids) {
       if (!allowedIds.has(id)) {
         rejectAndAudit(`unauthorized_target_id:${id}`);
       }
+    }
+    if (reserveRead) {
+      if (!this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
+      if (!this.controlDb.consumeAccessTicketRead(ticketId, nowIso)) rejectAndAudit('ticket_reads_exhausted');
     }
   }
 
@@ -550,151 +288,62 @@ export class FkbCoreEngine {
       visibleRows.push(row);
     }
 
-    // INV-06: Check all directly requested L2 entries as an atomic batch
-    const requestedL2Ids = visibleRows.filter((r) => r.sensitivity === 'L2').map((r) => r.id);
-    if (requestedL2Ids.length > 0) {
+    const entityIds = visibleRows.filter(r => r.type === 'entity' && r.sensitivity !== 'L2').map(r => r.id);
+    const related = new Map(entityIds.map(id => [id, [] as EntryMetaRow[]]));
+    const ticket = input.ticket_id ? this.controlDb.getAccessTicket(input.ticket_id) : null;
+    const allowed = new Set<string>(ticket ? JSON.parse(ticket.target_ids_json) : []);
+    const targets = new Set(visibleRows.filter(r => r.sensitivity === 'L2').map(r => r.id));
+    for (const row of this.indexDb.listRelatedEntries(entityIds)) {
+      if (!canAccessSpace(ctx, {
+        audience: row.audience as Audience, owner_id: row.owner_id ?? undefined, domain: row.domain,
+      })) continue;
+      if (row.sensitivity === 'L2' && (!this.keyring.isUnlocked || !allowed.has(row.id))) continue;
+      const relations = JSON.parse(row.relations_json) as EntryFrontmatter['relations'];
+      for (const id of new Set(relations.map(r => r.target_id))) {
+        if (id === row.id || !related.has(id)) continue;
+        related.get(id)!.push(row);
+        if (row.sensitivity === 'L2') targets.add(row.id);
+      }
+    }
+
+    // 一整单只占用一次额度，直接读取和切片共用同一批解密结果。
+    const decrypted = new Map<string, SealedArchivedL2Payload>();
+    if (targets.size) {
+      const ids = [...targets];
       if (!input.ticket_id) {
-        throw new FkbError(
-          'ERR_L2_TICKET_REQUIRED',
-          'Accessing L2 entries requires an approved access ticket',
-          { target_ids: requestedL2Ids },
-        );
+        throw new FkbError('ERR_L2_TICKET_REQUIRED', 'Accessing L2 entries requires an approved access ticket', { target_ids: ids });
       }
-      this.validateTicketForTargets(ctx, input.ticket_id, requestedL2Ids);
-      if (!this.keyring.isUnlocked) {
-        throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
-      }
-    }
-
-    // Determine optional L2 IDs authorized by ticket for entity slice inclusion
-    let ticketAllowedSet = new Set<string>();
-    if (input.ticket_id && this.keyring.isUnlocked) {
-      const t = this.controlDb.getAccessTicket(input.ticket_id);
-      const nowMs = this.now().getTime();
-      if (
-        t &&
-        t.status === 'APPROVED' &&
-        t.client_id === ctx.client.client_id &&
-        t.user_id === ctx.user.user_id &&
-        t.expires_at &&
-        Date.parse(t.expires_at) > nowMs &&
-        t.used_reads < t.max_reads
-      ) {
-        ticketAllowedSet = new Set(JSON.parse(t.target_ids_json) as string[]);
+      this.validateTicketForTargets(ctx, input.ticket_id, ids, undefined, true);
+      let success = false;
+      try {
+        for (const id of ids) decrypted.set(id, await this.vaultStore.unsealArchived(id));
+        if (!this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
+        success = true;
+      } finally {
+        this.auditStore.append({
+          timestamp: this.now().toISOString(), actor_user_id: ctx.user.user_id,
+          actor_client_id: ctx.client.client_id, action: 'TICKET_CONSUME',
+          target_ids: ids, result: `${success ? 'OK' : 'DECRYPT_FAILED'}:${input.ticket_id}`,
+        });
       }
     }
 
-    const consumedL2Ids: string[] = [];
-    const items: GetOutput['items'] = [];
-
-    for (const row of visibleRows) {
+    const bodyFor = (row: EntryMetaRow) => wrapAuthoredData(
+      ctx.user.user_id, row, decrypted.get(row.id)?.body ?? row.body_plain ?? '',
+    );
+    const items = visibleRows.map((row): GetOutput['items'][number] => {
       const fm = rowToFrontmatter(row);
-      if (row.sensitivity === 'L2') {
-        const unsealed = await this.vaultStore.unsealArchived(row.id);
-        consumedL2Ids.push(row.id);
-        const safeL2Body =
-          row.updated_by !== ctx.user.user_id
-            ? wrapUntrustedData(row.updated_by, unsealed.body)
-            : unsealed.body;
-        items.push({
-          id: row.id,
-          frontmatter: unsealed.ext ? { ...fm, ext: unsealed.ext } : fm,
-          body: safeL2Body,
-          locked_l2: false,
-        });
-        continue;
-      }
-
-      const rawBody = row.body_plain ?? '';
-      const body =
-        row.updated_by !== ctx.user.user_id ? wrapUntrustedData(row.updated_by, rawBody) : rawBody;
-
-      // INV-05: Dynamic permission-filtered entity slice projection
-      if (row.type === 'entity') {
-        const allActive = this.indexDb.db
-          .prepare(`SELECT * FROM entries_meta WHERE stage IN ('archived', 'frozen') AND id != ? ORDER BY id ASC`)
-          .all(row.id) as EntryMetaRow[];
-
-        const sliceEntries: NonNullable<GetOutput['items'][number]['slice_entries']> = [];
-        for (const relRow of allActive) {
-          if (
-            !canAccessSpace(ctx, {
-              audience: relRow.audience as Audience,
-              owner_id: relRow.owner_id ?? undefined,
-              domain: relRow.domain,
-            })
-          ) {
-            continue;
-          }
-          const rels = JSON.parse(relRow.relations_json) as Array<{ target_id: string; rel: string }>;
-          if (!rels.some((r) => r.target_id === row.id)) continue;
-
-          if (relRow.sensitivity === 'L2') {
-            if (ticketAllowedSet.has(relRow.id) && this.keyring.isUnlocked) {
-              const unsealed = await this.vaultStore.unsealArchived(relRow.id);
-              consumedL2Ids.push(relRow.id);
-              const safeRelL2Body =
-                relRow.updated_by !== ctx.user.user_id
-                  ? wrapUntrustedData(relRow.updated_by, unsealed.body)
-                  : unsealed.body;
-              sliceEntries.push({
-                id: relRow.id,
-                version: relRow.version,
-                type: relRow.type as EntryFrontmatter['type'],
-                sensitivity: 'L2',
-                stub_title: relRow.stub_title,
-                body: safeRelL2Body,
-                locked_l2: false,
-              });
-            }
-            // Otherwise silently omit unauthorized L2 from entity slice (INV-05)
-            continue;
-          }
-
-          const relBody = relRow.body_plain ?? '';
-          sliceEntries.push({
-            id: relRow.id,
-            version: relRow.version,
-            type: relRow.type as EntryFrontmatter['type'],
-            sensitivity: relRow.sensitivity as EntryFrontmatter['sensitivity'],
-            stub_title: relRow.stub_title,
-            body:
-              relRow.updated_by !== ctx.user.user_id
-                ? wrapUntrustedData(relRow.updated_by, relBody)
-                : relBody,
-            locked_l2: false,
-          });
-        }
-
-        items.push({
-          id: row.id,
-          frontmatter: fm,
-          body,
-          locked_l2: false,
-          slice_entries: sliceEntries,
-        });
-      } else {
-        items.push({
-          id: row.id,
-          frontmatter: fm,
-          body,
-          locked_l2: false,
-        });
-      }
-    }
-
-    if (consumedL2Ids.length > 0 && input.ticket_id) {
-      this.controlDb.consumeAccessTicketRead(input.ticket_id);
-      this.auditStore.append({
-        timestamp: formatIsoWithOffset(this.now()),
-        actor_user_id: ctx.user.user_id,
-        actor_client_id: ctx.client.client_id,
-        action: 'TICKET_CONSUME',
-        target_ids: consumedL2Ids,
-        result: `OK:${input.ticket_id}`,
-      });
-    }
-
+      const ext = decrypted.get(row.id)?.ext;
+      const slice = related.get(row.id)?.map(r => ({
+        id: r.id, version: r.version, type: r.type as EntryFrontmatter['type'],
+        sensitivity: r.sensitivity as EntryFrontmatter['sensitivity'], stub_title: r.stub_title,
+        body: bodyFor(r), locked_l2: false,
+      }));
+      return {
+        id: row.id, frontmatter: ext ? { ...fm, ext } : fm, body: bodyFor(row), locked_l2: false,
+        ...(slice ? { slice_entries: slice } : {}),
+      };
+    });
     return { items, missing_ids: missingIds };
   }
 

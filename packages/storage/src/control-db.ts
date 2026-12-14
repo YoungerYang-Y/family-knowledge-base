@@ -435,18 +435,16 @@ export class ControlDatabase {
       .run(ticketId);
   }
 
-  consumeAccessTicketRead(ticketId: string): AccessTicketRow | null {
-    const tx = this.db.transaction(() => {
-      const ticket = this.getAccessTicket(ticketId);
-      if (!ticket) return null;
-      const nextReads = ticket.used_reads + 1;
-      const nextStatus = nextReads >= ticket.max_reads ? 'CONSUMED' : ticket.status;
-      this.db
-        .prepare('UPDATE access_tickets SET used_reads = ?, status = ? WHERE ticket_id = ?')
-        .run(nextReads, nextStatus, ticketId);
-      return this.getAccessTicket(ticketId);
-    });
-    return tx();
+  consumeAccessTicketRead(ticketId: string, now = new Date().toISOString()): AccessTicketRow | null {
+    const row = this.db.prepare(
+      `UPDATE access_tickets
+       SET used_reads = used_reads + 1,
+           status = CASE WHEN used_reads + 1 >= max_reads THEN 'CONSUMED' ELSE 'APPROVED' END
+       WHERE ticket_id = ? AND status = 'APPROVED' AND used_reads < max_reads
+       AND julianday(expires_at) > julianday(?)
+       RETURNING *`,
+    ).get(ticketId, now) as AccessTicketRow | undefined;
+    return row ?? null;
   }
 
   close(): void {

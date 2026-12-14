@@ -101,7 +101,7 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 2. **域场景包（`context(domain)` 按任务装配）**：按指定域拼接该域 `high`/`critical` 级 L1 约束与关键规范。
 3. **温检索（`search` + `get` 按需深查）**：`canAccessSpace` 强制 SQL 过滤；FTS5 BM25（`Intl.Segmenter` 预分词）+ `aliases` 精确加权 + 阶段衰减（`archived: 1.0`、`captures_recent: 0.7`、`frozen: 0.6`、`superseded: 0.25`）；实体页按调用方权限实时切片组装 L1 条目。
 
-自动合入和审批共用归档逻辑，审批冲突保留待处理状态。
+热地图按[六工具契约](./mcp-contract.md)优先保留红线并显式标识截断，域包单独计量。实体切片通过 `entry_relations` 批量查询候选，逐条复核空间权限。自动合入和审批共用归档逻辑，审批冲突保留待处理状态。
 
 ## 6. HTTP 端点、管理面与后台守护契约（`apps/server`）
 

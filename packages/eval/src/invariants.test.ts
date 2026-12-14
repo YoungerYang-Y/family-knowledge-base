@@ -409,6 +409,34 @@ describe('FKB Security & Data Invariants (INV-01 ~ INV-10)', () => {
     expect(chain.count).toBeGreaterThanOrEqual(4);
   });
 
+  it('INV-05/06：并发直接读取与实体切片至多各获批一次，重叠目标按整单扣次', async () => {
+    const entity = makeEntry({ id: '01J00000000000000000000011', type: 'entity', stub_title: '实体' });
+    const secret = makeEntry({
+      id: '01J00000000000000000000012', sensitivity: 'L2', stub_title: '测试存根',
+      relations: [{ target_id: entity.id, rel: 'belongs_to' }],
+    });
+    engine.indexDb.upsertEntry(entity, '公开说明', 'seed');
+    engine.indexDb.upsertEntry(secret, null, 'seed');
+    await engine.vaultStore.sealArchived({ id: secret.id, version: 1, body: '模拟正文' });
+    await keyring.unlock('invariant-master-passphrase-2026');
+    for (const ids of [[secret.id], [entity.id], [entity.id, secret.id]]) {
+      const { ticket_id } = engine.requestAccess(adminDailyCtx, {
+        mode: 'consume', target_ids: [secret.id], intent: '并发测试', idempotency_key: ids.join('-'),
+      });
+      engine.approveTicket(ticket_id, 15, 1);
+      const attempts = await Promise.allSettled(Array.from({ length: 2 }, () =>
+        engine.get(adminDailyCtx, { ids, ticket_id })));
+      const ok = attempts.filter(r => r.status === 'fulfilled');
+      expect(ok).toHaveLength(1);
+      expect(JSON.stringify(ok[0]!.value)).toContain('模拟正文');
+      expect(attempts.find(r => r.status === 'rejected')?.reason.code).toBe('ERR_TICKET_SCOPE_VIOLATION');
+      expect(engine.controlDb.getAccessTicket(ticket_id)).toMatchObject({ used_reads: 1, status: 'CONSUMED' });
+      expect(engine.controlDb.consumeAccessTicketRead(ticket_id)).toBeNull();
+    }
+    expect((await engine.get(adminDailyCtx, { ids: [entity.id] })).items[0]?.slice_entries).toEqual([]);
+    expect(engine.auditStore.verifyMonthChain('2026-12')).toMatchObject({ valid: true, count: 9 });
+  });
+
   it('INV-07: steward (can_curate=true) cannot self-approve L2 or any exception category', async () => {
     const highRes = await engine.propose(adminStewardCtx, {
       action: 'create',

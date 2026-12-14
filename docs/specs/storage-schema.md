@@ -130,6 +130,7 @@ CREATE INDEX idx_tickets_lookup ON access_tickets(client_id, status);
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
 
 CREATE TABLE entries_meta (
   id TEXT PRIMARY KEY,
@@ -162,6 +163,13 @@ CREATE TABLE entries_meta (
   git_commit_sha TEXT NOT NULL
 );
 
+CREATE TABLE entry_relations (
+  entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL,
+  PRIMARY KEY (entry_id, target_id)
+);
+CREATE INDEX idx_relations_target ON entry_relations(target_id, entry_id);
+
 -- 所有入索引文本先经 tokenizeForFtsIndex (Intl.Segmenter('zh-CN')) 预分词为空格分隔词元
 CREATE VIRTUAL TABLE entries_fts USING fts5(
   id UNINDEXED,
@@ -191,7 +199,7 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
 
 ---
 
-生产启动从 Git 和活跃 JSONL 重建以上表。旧索引缺少来源和附件字段，离线工具需先执行重建。遇同一 ID 出现在多份 Markdown 时，重建抛出 `ERR_DUPLICATE_ENTRY_ID` 并保留原索引。
+生产启动从 Git 和活跃 JSONL 重建以上表。旧索引缺少来源、附件和关系字段，离线工具需先执行重建。遇同一 ID 出现在多份 Markdown 时，重建抛出 `ERR_DUPLICATE_ENTRY_ID` 并保留原索引。关系索引只存条目 ID，按目标 ID 批量读取后仍需逐条鉴权。
 
 ## 3. 物理文件落盘格式契约
 
