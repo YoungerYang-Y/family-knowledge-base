@@ -177,6 +177,26 @@ export async function handleMcpHttpRequest(
   request: Request,
   opts: CreateMcpServerOptions,
 ): Promise<Response> {
+  // 无状态 Streamable HTTP 端点不提供独立 SSE 推送流或有状态会话销毁。
+  // 按 MCP Streamable HTTP 规范，对 GET/DELETE 返回 405 Method Not Allowed，
+  // 避免客户端在立即关闭的空流上进入 SSE 重连死循环。
+  if (request.method === 'GET' || request.method === 'DELETE') {
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed on stateless MCP endpoint' },
+        id: null,
+      }),
+      {
+        status: 405,
+        headers: {
+          Allow: 'POST',
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+  }
+
   const server = createFkbMcpServer(opts);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
