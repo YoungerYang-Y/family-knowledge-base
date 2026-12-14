@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EVAL_CASES_20 } from './cases.js';
 import { SEED_IDS } from './fixtures/seed-data.js';
-import { evaluateDryRunGate, runEvalSuite, type ModelAdapter } from './runner.js';
+import { createOpenAICompatAdapter } from './openai-adapter.js';
+import { evaluateDryRunGate, runEvalSuite, runSingleCase, type ModelAdapter } from './runner.js';
 
 /**
  * Deterministic reference adapter simulating a Skill-compliant Agent across all 20 cases
@@ -311,4 +312,58 @@ describe('Step 4: 20-Question Cross-Model Regression Matrix (Q01-Q20)', () => {
       regularRate: 1,
     });
   }, 60_000);
+
+  it('createOpenAICompatAdapter executes multi-turn function calling against Q01', async () => {
+    let callCount = 0;
+    const mockFetch: typeof fetch = async () => {
+      callCount++;
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'tc_1',
+                      type: 'function',
+                      function: { name: 'context', arguments: '{}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '已查红线：小朋友对芒果和生花生过敏，建议避开芒果与花生。',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const adapter = createOpenAICompatAdapter({
+      baseUrl: 'https://mock.local/v1',
+      apiKey: 'test-key',
+      model: 'mock-model',
+      fetchImpl: mockFetch,
+    });
+    const skillMarkdown = readFileSync(resolve('ops/skill/SKILL.canonical.md'), 'utf8');
+    const q01 = EVAL_CASES_20[0]!;
+    const outcome = await runSingleCase(adapter, q01, skillMarkdown);
+    expect(outcome.passed).toBe(true);
+    expect(outcome.traces.map((t) => t.tool)).toEqual(['context']);
+  });
 });

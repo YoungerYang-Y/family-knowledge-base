@@ -14,7 +14,8 @@
     "fkb:reconcile": "node apps/server/dist/cli/reconcile.js",
     "fkb:init-vault": "node apps/server/dist/cli/init-vault.js",
     "fkb:bootstrap": "node apps/server/dist/cli/bootstrap.js",
-    "fkb:compile-skill": "node apps/server/dist/cli/compile-skill.js"
+    "fkb:compile-skill": "node apps/server/dist/cli/compile-skill.js",
+    "fkb:eval": "node packages/eval/dist/run-eval-cli.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

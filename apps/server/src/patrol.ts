@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from 'node:fs';
 import type { FkbCoreEngine } from '@fkb/core';
 import type { EntryMetaRow } from '@fkb/storage';
 
@@ -11,6 +12,11 @@ export interface AlertEvent {
 
 export interface Notifier {
   send(event: AlertEvent): Promise<void>;
+}
+
+export interface MaintenancePatrolResult {
+  alerts: AlertEvent[];
+  compactedMonths: string[];
 }
 
 export function formatWebhookPayload(provider: WebhookProvider, event: AlertEvent): Record<string, unknown> {
@@ -51,13 +57,64 @@ const DAYS_7_MS = 7 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Deterministic patrol check (never auto-approves or auto-rejects; only emits alerts).
+ * Compacts monthly capture JSONL shards that are >= 12 months old AND have zero
+ * remaining unconsolidated captures in index.sqlite (never drops unprocessed captures).
  */
-export async function runPatrolOnce(
+export function compactEligibleCaptureMonths(engine: FkbCoreEngine, now: Date = new Date()): string[] {
+  const capturesDir = engine.paths.capturesDir;
+  if (!existsSync(capturesDir)) return [];
+
+  const nowYear = now.getUTCFullYear();
+  const nowMonth = now.getUTCMonth() + 1;
+  const files = readdirSync(capturesDir)
+    .filter((f) => /^captures-\d{4}-\d{2}\.jsonl$/.test(f))
+    .sort();
+
+  const compactedMonths: string[] = [];
+  for (const file of files) {
+    const ym = file.slice('captures-'.length, 'captures-'.length + 7);
+    const [yStr, mStr] = ym.split('-');
+    const ageMonths = (nowYear - Number(yStr)) * 12 + (nowMonth - Number(mStr));
+    if (ageMonths < 12) continue;
+
+    // Guard: never compact a month that still has unconsolidated captures
+    const pendingRow = engine.indexDb.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM captures_recent
+         WHERE consolidated = 0 AND substr(recorded_at, 1, 7) = ?`,
+      )
+      .get(ym) as { cnt: number };
+    if (pendingRow.cnt > 0) continue;
+
+    const res = engine.captureStore.compactMonthToTombstone(ym);
+    if (res.compactedCount > 0) {
+      engine.indexDb.db
+        .prepare(`DELETE FROM captures_recent WHERE consolidated = 1 AND substr(recorded_at, 1, 7) = ?`)
+        .run(ym);
+      engine.auditStore.append({
+        timestamp: now.toISOString(),
+        actor_user_id: 'system',
+        actor_client_id: 'patrol-daemon',
+        action: 'CAPTURES_COMPACTED',
+        target_ids: [ym],
+        result: `COMPACTED:${res.compactedCount}`,
+      });
+      compactedMonths.push(ym);
+    }
+  }
+
+  return compactedMonths;
+}
+
+/**
+ * Full maintenance patrol: alerts + >=12-month capture tombstone compaction.
+ * Never auto-approves or auto-rejects proposals.
+ */
+export async function runMaintenancePatrol(
   engine: FkbCoreEngine,
   notifier?: Notifier,
   now: Date = new Date(),
-): Promise<AlertEvent[]> {
+): Promise<MaintenancePatrolResult> {
   const alerts: AlertEvent[] = [];
   const nowMs = now.getTime();
 
@@ -110,11 +167,23 @@ export async function runPatrolOnce(
     }
   }
 
+  // 4. Monthly capture tombstone compaction (>= 12 months, all consolidated)
+  const compactedMonths = compactEligibleCaptureMonths(engine, now);
+
   if (notifier) {
     for (const alert of alerts) {
       await notifier.send(alert);
     }
   }
 
+  return { alerts, compactedMonths };
+}
+
+export async function runPatrolOnce(
+  engine: FkbCoreEngine,
+  notifier?: Notifier,
+  now: Date = new Date(),
+): Promise<AlertEvent[]> {
+  const { alerts } = await runMaintenancePatrol(engine, notifier, now);
   return alerts;
 }

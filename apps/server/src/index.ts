@@ -29,7 +29,7 @@ export function createPublicApp(opts: PublicAppOptions): Hono {
     return c.json({ status: 'ok', service: 'fkb-server' });
   });
 
-  app.post('/mcp', async (c) => {
+  app.all('/mcp', async (c) => {
     let session;
     try {
       session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
@@ -127,6 +127,7 @@ export function bootProductionServer(): void {
   const adminApp = createAdminApp({
     engine,
     totpSecret: process.env['FKB_ADMIN_TOTP_SECRET'],
+    adminPassphrase: process.env['FKB_ADMIN_MASTER_PASS'],
   });
 
   const publicPort = Number(process.env['FKB_PORT'] ?? 8787);

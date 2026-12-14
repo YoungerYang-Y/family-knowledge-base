@@ -1,24 +1,42 @@
-import { existsSync } from 'node:fs';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { FkbCoreEngine } from '@fkb/core';
 import { EntryFrontmatterSchema, type Audience, type EntryFrontmatter } from '@fkb/schema';
-import type { AccessTicketRow, ClientCredentialRow } from '@fkb/storage';
-import { Hono } from 'hono';
+import type {
+  AccessTicketRow,
+  AuditLogRecord,
+  ClientCredentialRow,
+  EntryMetaRow,
+  ProposalQueueRow,
+  UserRow,
+} from '@fkb/storage';
+import { Hono, type Context } from 'hono';
+import { escapeHtml, renderAdminDashboard, renderLoginPage } from './admin-ui.js';
 import { generateBearerToken, hashBearerToken } from './auth-gateway.js';
 import { AdminAttemptGuard, verifyTotpCode } from './totp.js';
 
 export interface AdminAppOptions {
   engine: FkbCoreEngine;
   totpSecret?: string;
+  /** Optional global admin login passphrase (recommended if ever exposed beyond 127.0.0.1). */
+  adminPassphrase?: string;
   attemptGuard?: AdminAttemptGuard;
 }
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function prefersHtml(c: Context): boolean {
+  const accept = c.req.header('accept') ?? '';
+  return accept.includes('text/html') && !accept.includes('application/json');
+}
+
+function parseCookie(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return rest.join('=');
+  }
+  return null;
 }
 
 interface QueuedProposalPayload {
@@ -38,12 +56,48 @@ interface QueuedProposalPayload {
 }
 
 export function createAdminApp(opts: AdminAppOptions): Hono {
-  const { engine, totpSecret } = opts;
+  const { engine, totpSecret, adminPassphrase } = opts;
   const guard = opts.attemptGuard ?? new AdminAttemptGuard();
+  const sessionSecret = randomBytes(32);
   const app = new Hono();
+
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const cssCandidates = [
+    join(currentDir, 'assets', 'admin.css'),
+    join(currentDir, '..', 'dist', 'assets', 'admin.css'),
+  ];
+  let cachedAdminCss: string | null = null;
+  app.get('/assets/admin.css', (c) => {
+    if (cachedAdminCss === null) {
+      const found = cssCandidates.find((p) => existsSync(p));
+      cachedAdminCss = found ? readFileSync(found, 'utf8') : '';
+    }
+    return c.body(cachedAdminCss, 200, {
+      'Content-Type': 'text/css; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+    });
+  });
 
   const getClientIp = (req: Request): string =>
     req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '127.0.0.1';
+
+  const signSessionCookie = (expiresAtMs: number): string => {
+    const expStr = String(expiresAtMs);
+    const sig = createHmac('sha256', sessionSecret).update(expStr).digest('hex');
+    return `${expStr}.${sig}`;
+  };
+
+  const verifySessionCookie = (raw: string | null): boolean => {
+    if (!raw) return false;
+    const [expStr, sig] = raw.split('.');
+    if (!expStr || !sig) return false;
+    const expMs = Number(expStr);
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+    const expected = createHmac('sha256', sessionSecret).update(expStr).digest('hex');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
 
   const checkTotpIfConfigured = (
     ip: string,
@@ -61,14 +115,123 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     return { ok: true };
   };
 
-  /* -------------------- SSR Dashboard (4 Modules) -------------------- */
-  app.get('/', (c) => {
-    const unlocked = engine.keyring.isUnlocked;
-    const dryRun = engine.dryRun;
-    const proposals = engine.controlDb.listPendingProposals();
+  const respondOrRedirect = (
+    c: Context,
+    jsonPayload: Record<string, unknown>,
+    flashMessage: string,
+    status: 200 | 201 = 200,
+    extraParams?: Record<string, string>,
+  ) => {
+    if (prefersHtml(c)) {
+      const params = new URLSearchParams();
+      const tab = c.req.query('tab');
+      if (tab) params.set('tab', tab);
+      params.set('msg', flashMessage);
+      if (extraParams) {
+        for (const [k, v] of Object.entries(extraParams)) params.set(k, v);
+      }
+      return c.redirect(`/?${params.toString()}`, 303);
+    }
+    return c.json(jsonPayload, status);
+  };
+
+  /* -------------------- Optional Global Admin Session ---------------- */
+  if (adminPassphrase) {
+    app.get('/login', (c) => {
+      return c.html(renderLoginPage({ error: c.req.query('err'), requireTotp: Boolean(totpSecret) }));
+    });
+
+    app.post('/login', async (c) => {
+      const ip = getClientIp(c.req.raw);
+      if (guard.isBanned(ip)) {
+        return c.json({ error: 'IP temporarily banned' }, 429);
+      }
+      const body = await c.req.parseBody();
+      const pass = typeof body['passphrase'] === 'string' ? body['passphrase'] : '';
+      const totp = typeof body['totp'] === 'string' ? body['totp'] : undefined;
+
+      const passA = createHmac('sha256', sessionSecret).update(pass).digest();
+      const passB = createHmac('sha256', sessionSecret).update(adminPassphrase).digest();
+      const passOk = timingSafeEqual(passA, passB);
+      const totpOk = !totpSecret || (Boolean(totp) && verifyTotpCode(totpSecret, totp!));
+
+      if (!passOk || !totpOk) {
+        guard.recordFailure(ip);
+        if (prefersHtml(c)) return c.redirect('/login?err=口令或TOTP错误', 303);
+        return c.json({ error: 'Invalid credentials' }, 401);
+      }
+
+      guard.recordSuccess(ip);
+      const cookieVal = signSessionCookie(Date.now() + 8 * 60 * 60 * 1000);
+      c.header('Set-Cookie', `fkb_admin_sess=${cookieVal}; HttpOnly; SameSite=Strict; Path=/`);
+      if (prefersHtml(c)) return c.redirect('/', 303);
+      return c.json({ status: 'LOGGED_IN' });
+    });
+
+    app.post('/logout', (c) => {
+      c.header('Set-Cookie', 'fkb_admin_sess=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+      if (prefersHtml(c)) return c.redirect('/login', 303);
+      return c.json({ status: 'LOGGED_OUT' });
+    });
+
+    app.use('*', async (c, next) => {
+      if (c.req.path === '/login' || c.req.path === '/assets/admin.css') return next();
+      const token = parseCookie(c.req.header('cookie'), 'fkb_admin_sess');
+      if (!verifySessionCookie(token)) {
+        if (prefersHtml(c)) return c.redirect('/login', 303);
+        return c.json({ error: 'Admin authentication required' }, 401);
+      }
+      return next();
+    });
+  }
+
+  /* -------------------- Helper: Render Proposal Preview/Diff --------- */
+  const renderProposalPreview = async (p: ProposalQueueRow): Promise<string> => {
+    const preClass =
+      'mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100';
+    const isSealed = p.payload_ref.endsWith('.sealed') && existsSync(p.payload_ref);
+    if (isSealed) {
+      if (!engine.keyring.isUnlocked) {
+        return '<p class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">密钥环已锁定，请先在「密钥环与治理」解锁后查看 L2 密文预览。</p>';
+      }
+      try {
+        const decrypted = await engine.vaultStore.unsealQuarantine<QueuedProposalPayload>(p.proposal_id);
+        const text = decrypted.body ?? decrypted.content ?? JSON.stringify(decrypted, null, 2);
+        return `<pre class="${preClass}">${escapeHtml(text)}</pre>`;
+      } catch {
+        return '<p class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">无法解密隔离区载荷。</p>';
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(p.payload_ref) as QueuedProposalPayload;
+      const newBody = parsed.body ?? parsed.content ?? '';
+      const oldMeta = p.target_entry_id ? engine.indexDb.getEntryMeta(p.target_entry_id) : null;
+      if (oldMeta?.body_plain) {
+        return `<div class="mt-2 grid gap-3 md:grid-cols-2"><div><div class="text-xs font-semibold text-slate-500">旧正文</div><pre class="${preClass}">${escapeHtml(oldMeta.body_plain)}</pre></div><div><div class="text-xs font-semibold text-emerald-700">新正文</div><pre class="${preClass}">${escapeHtml(newBody)}</pre></div></div>`;
+      }
+      return `<pre class="${preClass}">${escapeHtml(newBody || p.payload_ref)}</pre>`;
+    } catch {
+      return `<pre class="${preClass}">${escapeHtml(p.payload_ref)}</pre>`;
+    }
+  };
+
+  /* -------------------- SSR Dashboard (5 Tabs) ----------------------- */
+  app.get('/', async (c) => {
+    const proposalsRaw = engine.controlDb.listPendingProposals();
+    const proposalPreviews = await Promise.all(proposalsRaw.map((p) => renderProposalPreview(p)));
+
     const pendingTickets = engine.controlDb.db
       .prepare(`SELECT * FROM access_tickets WHERE status = 'PENDING' ORDER BY created_at ASC`)
       .all() as AccessTicketRow[];
+    const entries = engine.indexDb.db
+      .prepare(
+        `SELECT * FROM entries_meta WHERE stage != 'deleted' ORDER BY recorded_at DESC LIMIT 100`,
+      )
+      .all() as EntryMetaRow[];
+    const users = engine.controlDb.db
+      .prepare(`SELECT * FROM users ORDER BY created_at ASC`)
+      .all() as UserRow[];
     const credentials = engine.controlDb.db
       .prepare(`SELECT * FROM client_credentials ORDER BY created_at DESC`)
       .all() as ClientCredentialRow[];
@@ -80,92 +243,36 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
       )
       .all() as Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }>;
 
-    const html = `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>FKB Admin</title>
-<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;line-height:1.5}
-section{border:1px solid #ddd;border-radius:8px;padding:16px;margin-bottom:20px}
-.card{background:#f9f9f9;padding:12px;border-radius:6px;margin:8px 0}
-.badge{padding:2px 8px;border-radius:4px;font-weight:600}
-.locked{background:#fee;color:#900}.unlocked{background:#efe;color:#060}</style></head>
-<body>
-<h1>FKB 管理面（本地独占）</h1>
+    const ym = new Date().toISOString().slice(0, 7);
+    const auditFile = join(engine.paths.auditDir, `audit-${ym}.jsonl`);
+    let recentAudits: AuditLogRecord[] = [];
+    if (existsSync(auditFile)) {
+      recentAudits = readFileSync(auditFile, 'utf8')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .slice(-15)
+        .reverse()
+        .map((l) => JSON.parse(l) as AuditLogRecord);
+    }
 
-<section>
-<h2>1. L2 密钥环状态</h2>
-<p>当前状态：<span class="badge ${unlocked ? 'unlocked' : 'locked'}">${unlocked ? 'UNLOCKED' : 'LOCKED'}</span></p>
-<form method="post" action="/vault/unlock">
-  <input type="password" name="passphrase" placeholder="输入主口令解锁 L2 私钥" required />
-  <button type="submit">解锁密钥环</button>
-</form>
-<form method="post" action="/vault/lock" style="margin-top:8px">
-  <button type="submit">立即锁定并清零内存</button>
-</form>
-</section>
-
-<section>
-<h2>2. 例外审批队列（${proposals.length} 条待裁决）</h2>
-${proposals
-  .map(
-    (p) => `<div class="card">
-  <div><strong>[${escapeHtml(p.exception_type)}]</strong> <code>${escapeHtml(p.proposal_id)}</code></div>
-  <div>旧内容：${escapeHtml(p.old_summary_line ?? '（新建）')}</div>
-  <div>建议修改：${escapeHtml(p.new_summary_line)}</div>
-  <div>来源：${escapeHtml(p.source_line)}</div>
-  <details><summary>查看载荷引用</summary><pre>${escapeHtml(p.payload_ref)}</pre></details>
-  <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/approve" style="display:inline"><button type="submit">同意</button></form>
-  <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/reject" style="display:inline"><button type="submit">拒绝</button></form>
-</div>`,
-  )
-  .join('')}
-</section>
-
-<section>
-<h2>3. L2 访问票据放行台（${pendingTickets.length} 条待审批）</h2>
-${pendingTickets
-  .map(
-    (t) => `<div class="card">
-  <div><strong>[${escapeHtml(t.mode)}]</strong> <code>${escapeHtml(t.ticket_id)}</code> — ${escapeHtml(t.user_id)} / ${escapeHtml(t.client_id)}</div>
-  <div>意图：${escapeHtml(t.intent)}</div>
-  <div>目标存根：<code>${escapeHtml(t.target_ids_json)}</code></div>
-  <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/approve" style="display:inline">
-    <input name="totp" placeholder="TOTP 6位码" />
-    <button type="submit">批准（15分钟/3次）</button>
-  </form>
-  <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/deny" style="display:inline"><button type="submit">拒绝</button></form>
-</div>`,
-  )
-  .join('')}
-</section>
-
-<section>
-<h2>4. 凭证与批次治理（dry_run=${dryRun ? 'true' : 'false'}）</h2>
-<form method="post" action="/dry-run">
-  <input type="hidden" name="enabled" value="${dryRun ? 'false' : 'true'}" />
-  <button type="submit">切换 auto_archive_dry_run 为 ${dryRun ? 'false' : 'true'}</button>
-</form>
-<h3>活跃凭证（${credentials.length}）</h3>
-<ul>${credentials
-  .map(
-    (cr) =>
-      `<li><code>${escapeHtml(cr.client_id)}</code> (${escapeHtml(cr.user_id)}, ${escapeHtml(cr.label)}, curate=${cr.can_curate}) ${
-        cr.revoked_at
-          ? '[已吊销]'
-          : `<form method="post" action="/credentials/${encodeURIComponent(cr.client_id)}/revoke" style="display:inline"><button type="submit">吊销</button></form>`
-      }</li>`,
-  )
-  .join('')}</ul>
-<h3>管家自动合入批次（整批逆序回滚）</h3>
-<ul>${recentBatches
-  .map(
-    (b) =>
-      `<li><code>${escapeHtml(b.batch_id)}</code> (${b.cnt} commits, ${escapeHtml(b.last_at)})
-      <form method="post" action="/batches/${encodeURIComponent(b.batch_id)}/rollback" style="display:inline"><button type="submit">整批回滚</button></form></li>`,
-  )
-  .join('')}</ul>
-</section>
-</body></html>`;
-
-    return c.html(html);
+    const activeTab = c.req.query('tab') ?? 'proposals';
+    return c.html(
+      renderAdminDashboard({
+        unlocked: engine.keyring.isUnlocked,
+        dryRun: engine.dryRun,
+        flash: c.req.query('msg'),
+        mintedToken: c.req.query('minted'),
+        activeTab,
+        hasSessionAuth: Boolean(adminPassphrase),
+        proposals: proposalsRaw.map((row, idx) => ({ row, previewHtml: proposalPreviews[idx] ?? '' })),
+        pendingTickets,
+        entries,
+        users,
+        credentials,
+        recentBatches,
+        recentAudits,
+      }),
+    );
   });
 
   /* -------------------- Module 1: Vault Unlock / Lock ---------------- */
@@ -179,7 +286,7 @@ ${pendingTickets
     try {
       await engine.keyring.unlock(passphrase);
       guard.recordSuccess(ip);
-      return c.json({ status: 'UNLOCKED' });
+      return respondOrRedirect(c, { status: 'UNLOCKED' }, 'L2 密钥环已解锁');
     } catch {
       guard.recordFailure(ip);
       return c.json({ error: 'Invalid master passphrase' }, 401);
@@ -188,7 +295,7 @@ ${pendingTickets
 
   app.post('/vault/lock', (c) => {
     engine.keyring.lock();
-    return c.json({ status: 'LOCKED' });
+    return respondOrRedirect(c, { status: 'LOCKED' }, 'L2 密钥环已锁定并清零内存');
   });
 
   /* -------------------- Module 2: Proposal Approval ------------------ */
@@ -242,7 +349,6 @@ ${pendingTickets
       }
       archivedEntryId = fm.id;
     } else if (payload.capture_id && payload.content) {
-      // Archive L2-fused capture into vault_l2/archived + redacted Git stub + index.sqlite
       const audience: Audience = payload.audience ?? 'private';
       const nowIso = payload.recorded_at ?? new Date().toISOString();
       const fm = EntryFrontmatterSchema.parse({
@@ -290,7 +396,6 @@ ${pendingTickets
 
     const echoId = payload.capture_id ?? prop.target_entry_id;
     if (echoId) {
-      // P3 dedup: remove from ephemeral SessionEchoCache once resolved
       engine.sessionEcho.remove(echoId);
     }
     if (isSealedRef) {
@@ -306,7 +411,11 @@ ${pendingTickets
       target_ids: archivedEntryId ? [archivedEntryId] : [proposalId],
       result: `OK:${proposalId}`,
     });
-    return c.json({ status: 'APPROVED', proposal_id: proposalId, entry_id: archivedEntryId });
+    return respondOrRedirect(
+      c,
+      { status: 'APPROVED', proposal_id: proposalId, entry_id: archivedEntryId },
+      `提案 ${proposalId} 已批准入库`,
+    );
   });
 
   app.post('/proposals/:id/reject', (c) => {
@@ -328,7 +437,11 @@ ${pendingTickets
       target_ids: prop.target_entry_id ? [prop.target_entry_id] : [proposalId],
       result: `REJECTED:${proposalId}`,
     });
-    return c.json({ status: 'REJECTED', proposal_id: proposalId });
+    return respondOrRedirect(
+      c,
+      { status: 'REJECTED', proposal_id: proposalId },
+      `提案 ${proposalId} 已拒绝`,
+    );
   });
 
   /* -------------------- Module 3: Ticket TOTP Approval --------------- */
@@ -345,7 +458,11 @@ ${pendingTickets
       return c.json({ error: check.error }, check.status);
     }
     engine.approveTicket(ticketId, 15, 3);
-    return c.json({ status: 'APPROVED', ticket_id: ticketId });
+    return respondOrRedirect(
+      c,
+      { status: 'APPROVED', ticket_id: ticketId },
+      `票据 ${ticketId} 已批准（15分钟/3次）`,
+    );
   });
 
   app.post('/tickets/:id/deny', (c) => {
@@ -355,47 +472,140 @@ ${pendingTickets
       return c.json({ error: 'Ticket not found or not pending' }, 404);
     }
     engine.controlDb.denyAccessTicket(ticketId);
-    return c.json({ status: 'DENIED', ticket_id: ticketId });
+    return respondOrRedirect(
+      c,
+      { status: 'DENIED', ticket_id: ticketId },
+      `票据 ${ticketId} 已拒绝`,
+    );
   });
 
-  /* ---------------- Module 4: Dry-Run, Revoke, Rollback -------------- */
+  /* ---------------- Module 4: Users, Credentials, Rollback ----------- */
   app.post('/dry-run', async (c) => {
     const body = await c.req.parseBody();
     const enabled = body['enabled'] === 'true';
     engine.setDryRun(enabled);
-    return c.json({ auto_archive_dry_run: enabled });
+    return respondOrRedirect(
+      c,
+      { auto_archive_dry_run: enabled },
+      `auto_archive_dry_run 已切换为 ${enabled}`,
+    );
+  });
+
+  app.post('/users', async (c) => {
+    const isJson = (c.req.header('content-type') ?? '').includes('application/json');
+    let userId: string;
+    let displayName: string;
+    let role: 'admin' | 'member';
+    let allowedWorkspaces: string[];
+    let arbiterId: string;
+
+    if (isJson) {
+      const b = await c.req.json<{
+        user_id: string;
+        display_name: string;
+        role: 'admin' | 'member';
+        allowed_workspaces?: string[];
+        l2_arbiter_user_id: string;
+      }>();
+      userId = b.user_id;
+      displayName = b.display_name;
+      role = b.role;
+      allowedWorkspaces = b.allowed_workspaces ?? [];
+      arbiterId = b.l2_arbiter_user_id;
+    } else {
+      const b = await c.req.parseBody();
+      userId = String(b['user_id'] ?? '').trim();
+      displayName = String(b['display_name'] ?? '').trim();
+      role = b['role'] === 'admin' ? 'admin' : 'member';
+      const wsRaw = String(b['allowed_workspaces'] ?? '').trim();
+      allowedWorkspaces = wsRaw ? wsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      arbiterId = String(b['l2_arbiter_user_id'] ?? 'u_admin').trim();
+    }
+
+    engine.controlDb.upsertUser({
+      user_id: userId,
+      display_name: displayName,
+      role,
+      allowed_workspaces_json: JSON.stringify(allowedWorkspaces),
+      l2_arbiter_user_id: arbiterId,
+      status: 'ACTIVE',
+      created_at: new Date().toISOString(),
+    });
+
+    return respondOrRedirect(
+      c,
+      { status: 'SAVED', user_id: userId },
+      `成员 ${userId} (${displayName}) 已保存`,
+      201,
+    );
   });
 
   app.post('/credentials', async (c) => {
-    const body = await c.req.json<{
-      client_id: string;
-      user_id: string;
-      label: string;
-      allowed_audiences: Audience[];
-      workspace_whitelist?: string[] | null;
-      can_curate?: boolean;
-      rate_limit_rpm?: number;
-      daily_write_quota?: number;
-    }>();
+    const isJson = (c.req.header('content-type') ?? '').includes('application/json');
+    let clientId: string;
+    let userId: string;
+    let label: string;
+    let allowedAudiences: Audience[];
+    let workspaceWhitelist: string[] | null;
+    let canCurate: boolean;
+    let rateLimitRpm = 60;
+    let dailyWriteQuota = 300;
+
+    if (isJson) {
+      const body = await c.req.json<{
+        client_id: string;
+        user_id: string;
+        label: string;
+        allowed_audiences: Audience[];
+        workspace_whitelist?: string[] | null;
+        can_curate?: boolean;
+        rate_limit_rpm?: number;
+        daily_write_quota?: number;
+      }>();
+      clientId = body.client_id;
+      userId = body.user_id;
+      label = body.label;
+      allowedAudiences = body.allowed_audiences;
+      workspaceWhitelist = body.workspace_whitelist ?? null;
+      canCurate = Boolean(body.can_curate);
+      rateLimitRpm = body.rate_limit_rpm ?? 60;
+      dailyWriteQuota = body.daily_write_quota ?? 300;
+    } else {
+      const b = await c.req.parseBody();
+      clientId = String(b['client_id'] ?? '').trim();
+      userId = String(b['user_id'] ?? '').trim();
+      label = String(b['label'] ?? '').trim();
+      allowedAudiences = String(b['allowed_audiences'] ?? 'private')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean) as Audience[];
+      const wlRaw = String(b['workspace_whitelist'] ?? '').trim();
+      workspaceWhitelist = wlRaw ? wlRaw.split(',').map((s) => s.trim()).filter(Boolean) : null;
+      canCurate = b['can_curate'] === 'true';
+    }
+
     const rawToken = generateBearerToken();
     engine.controlDb.upsertClientCredential({
-      client_id: body.client_id,
-      user_id: body.user_id,
-      label: body.label,
+      client_id: clientId,
+      user_id: userId,
+      label,
       auth_type: 'bearer',
       secret_hash: hashBearerToken(rawToken),
-      allowed_audiences_json: JSON.stringify(body.allowed_audiences),
-      workspace_whitelist_json:
-        body.workspace_whitelist === undefined || body.workspace_whitelist === null
-          ? null
-          : JSON.stringify(body.workspace_whitelist),
-      can_curate: body.can_curate ? 1 : 0,
-      rate_limit_rpm: body.rate_limit_rpm ?? 60,
-      daily_write_quota: body.daily_write_quota ?? 300,
+      allowed_audiences_json: JSON.stringify(allowedAudiences),
+      workspace_whitelist_json: workspaceWhitelist === null ? null : JSON.stringify(workspaceWhitelist),
+      can_curate: canCurate ? 1 : 0,
+      rate_limit_rpm: rateLimitRpm,
+      daily_write_quota: dailyWriteQuota,
       revoked_at: null,
       created_at: new Date().toISOString(),
     });
-    return c.json({ client_id: body.client_id, bearer_token: rawToken }, 201);
+    return respondOrRedirect(
+      c,
+      { client_id: clientId, bearer_token: rawToken },
+      `凭证 ${clientId} 已签发`,
+      201,
+      { minted: rawToken },
+    );
   });
 
   app.post('/credentials/:clientId/revoke', (c) => {
@@ -403,13 +613,21 @@ ${pendingTickets
     engine.controlDb.db
       .prepare('UPDATE client_credentials SET revoked_at = ? WHERE client_id = ?')
       .run(new Date().toISOString(), clientId);
-    return c.json({ status: 'REVOKED', client_id: clientId });
+    return respondOrRedirect(
+      c,
+      { status: 'REVOKED', client_id: clientId },
+      `凭证 ${clientId} 已吊销`,
+    );
   });
 
   app.post('/batches/:batchId/rollback', (c) => {
     const batchId = c.req.param('batchId');
     const result = engine.rollbackBatch(batchId);
-    return c.json({ status: 'ROLLED_BACK', batch_id: batchId, ...result });
+    return respondOrRedirect(
+      c,
+      { status: 'ROLLED_BACK', batch_id: batchId, ...result },
+      `批次 ${batchId} 已逆序回滚（${result.revertedShas.length} 个提交）`,
+    );
   });
 
   return app;

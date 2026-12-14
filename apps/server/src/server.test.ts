@@ -12,7 +12,7 @@ import { runGenesisBootstrap } from './cli/bootstrap.js';
 import { compileCanonicalSkill } from './cli/compile-skill.js';
 import { initVaultDataDir } from './cli/init-vault.js';
 import { createPublicApp } from './index.js';
-import { formatWebhookPayload, runPatrolOnce } from './patrol.js';
+import { formatWebhookPayload, runMaintenancePatrol, runPatrolOnce } from './patrol.js';
 import { AdminAttemptGuard, generateTotpCode, generateTotpSecret } from './totp.js';
 
 describe('@fkb/server Step 3 integration', () => {
@@ -95,6 +95,15 @@ describe('@fkb/server Step 3 integration', () => {
     expect(capRes.status).toBe(200);
     const capBody = (await capRes.json()) as { result: { content: Array<{ text: string }> } };
     expect(JSON.parse(capBody.result.content[0]!.text).status).toBe('CAPTURED');
+
+    // 4. GET /mcp is handled by MCP transport (not Hono 404) and still requires Bearer
+    const getUnauth = await app.request('/mcp', { method: 'GET' });
+    expect(getUnauth.status).toBe(401);
+    const getAuth = await app.request('/mcp', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(getAuth.status).not.toBe(404);
   });
 
   it('POST /api/attachments deduplicates valid files and hard-blocks forbidden MIME & L3 secrets', async () => {
@@ -283,6 +292,46 @@ describe('@fkb/server Step 3 integration', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     expect(mintedCheck.status).toBe(200);
+
+    // Admin global session cookie + POST /users + unlocked L2 preview + browser PRG redirect
+    const protectedAdmin = createAdminApp({
+      engine,
+      adminPassphrase: 'super-admin-pass-2026',
+    });
+    expect((await protectedAdmin.request('/')).status).toBe(401);
+
+    const loginForm = new FormData();
+    loginForm.append('passphrase', 'super-admin-pass-2026');
+    const loginRes = await protectedAdmin.request('/login', { method: 'POST', body: loginForm });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get('set-cookie')!;
+    expect(setCookie).toContain('fkb_admin_sess=');
+    const cookieHeader = setCookie.split(';')[0]!;
+
+    // Create a member user via POST /users with browser Accept: text/html -> 303 redirect
+    const userForm = new FormData();
+    userForm.append('user_id', 'u_member_01');
+    userForm.append('display_name', 'Partner');
+    userForm.append('role', 'member');
+    userForm.append('l2_arbiter_user_id', 'u_admin');
+    const userRes = await protectedAdmin.request('/users', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, Accept: 'text/html' },
+      body: userForm,
+    });
+    expect(userRes.status).toBe(303);
+
+    // Unlocked dashboard shows decrypted L2 quarantine preview
+    await engine.capture(ctx, {
+      content: '装修三期预算 32000 元预览测试',
+      domain: 'home',
+      kind: 'note',
+      audience: 'family',
+      idempotency_key: 'adm-l2-preview',
+    });
+    const authedDash = await protectedAdmin.request('/', { headers: { Cookie: cookieHeader } });
+    expect(authedDash.status).toBe(200);
+    expect(await authedDash.text()).toContain('装修三期预算 32000 元预览测试');
   });
 
   it('runPatrolOnce triggers steward-offline, queue-backlog, and L3-pointer-expiring alerts', async () => {
@@ -346,6 +395,37 @@ describe('@fkb/server Step 3 integration', () => {
     expect(formatWebhookPayload('feishu', alerts[0]!)).toHaveProperty('msg_type', 'text');
     expect(formatWebhookPayload('wecom', alerts[0]!)).toHaveProperty('msgtype', 'text');
     expect(formatWebhookPayload('bark', alerts[0]!)).toHaveProperty('title');
+
+    // Monthly auto-compaction compacts >= 12-month consolidated shard but skips unconsolidated shard
+    engine.captureStore.appendCapture({
+      id: '01J00000000000000000000801',
+      recorded_at: '2025-10-05T10:00:00+08:00',
+      user_id: 'u_admin',
+      client_id: 'c_admin_daily',
+      audience: 'family',
+      domain: 'home',
+      kind: 'note',
+      content: '超过12个月已整理流水',
+    });
+    engine.indexDb.upsertCaptureRecent({
+      id: '01J00000000000000000000801',
+      user_id: 'u_admin',
+      client_id: 'c_admin_daily',
+      audience: 'family',
+      owner_id: null,
+      domain: 'home',
+      kind: 'note',
+      content_l1: '超过12个月已整理流水',
+      recorded_at: '2025-10-05T10:00:00+08:00',
+      consolidated: 1,
+    });
+    const patrolRes = await runMaintenancePatrol(
+      engine,
+      undefined,
+      new Date('2026-12-14T10:00:00+08:00'),
+    );
+    expect(patrolRes.compactedMonths).toEqual(['2025-10']);
+    expect(engine.captureStore.readTombstones('2025-10')).toHaveLength(1);
   });
 
   it('P1 runGenesisBootstrap validates L3, seals L2 directly, commits once, and blocks rerun; compileCanonicalSkill strips/keeps Steward section', async () => {

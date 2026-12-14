@@ -1,0 +1,202 @@
+import type { McpToolName } from '@fkb/schema';
+import type { ModelAdapter } from './runner.js';
+
+export interface OpenAICompatAdapterOptions {
+  /** Base URL such as https://api.openai.com/v1 or https://api.deepseek.com/v1 */
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  temperature?: number;
+  fetchImpl?: typeof fetch;
+}
+
+interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content?: string | null;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+}
+
+const OPENAI_TOOL_DEFINITIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'context',
+      description: 'Load FKB heat map (entities directory, calibrations, redlines, 14-day active focus) and optional domain pack.',
+      parameters: {
+        type: 'object',
+        properties: {
+          domain: { type: 'string' },
+          include_domain_pack: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search',
+      description: 'Search authorized FKB entries, recent L1 captures, and session echoes.',
+      parameters: {
+        type: 'object',
+        required: ['query'],
+        properties: {
+          query: { type: 'string' },
+          domain: { type: 'string' },
+          types: { type: 'array', items: { type: 'string' } },
+          include_recent_captures: { type: 'boolean' },
+          unconsolidated_only: { type: 'boolean' },
+          limit: { type: 'integer', minimum: 1, maximum: 20 },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get',
+      description: 'Get up to 10 entries by ULID (with dynamic entity slice projection). L2 requires ticket_id.',
+      parameters: {
+        type: 'object',
+        required: ['ids'],
+        properties: {
+          ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+          ticket_id: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'capture',
+      description: 'Append a daily note or event. Hard-blocks L3 secrets; seals L2 content to quarantine.',
+      parameters: {
+        type: 'object',
+        required: ['content', 'domain', 'idempotency_key'],
+        properties: {
+          content: { type: 'string' },
+          domain: { type: 'string' },
+          kind: { type: 'string', enum: ['note', 'event'] },
+          audience: { type: 'string', enum: ['private', 'family', 'workspace'] },
+          sensitivity_hint: { type: 'string', enum: ['L1', 'L2'] },
+          idempotency_key: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose',
+      description: 'Submit a structured create/supersede/freeze/unfreeze/deprecate/merge_entity proposal.',
+      parameters: {
+        type: 'object',
+        required: ['action', 'frontmatter', 'body', 'change_summary', 'idempotency_key'],
+        properties: {
+          action: { type: 'string' },
+          target_id: { type: 'string' },
+          base_version: { type: 'integer' },
+          frontmatter: { type: 'object' },
+          body: { type: 'string' },
+          change_summary: { type: 'string', maxLength: 80 },
+          source_capture_ids: { type: 'array', items: { type: 'string' } },
+          ticket_id: { type: 'string' },
+          batch_id: { type: 'string' },
+          idempotency_key: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_access',
+      description: 'Non-blocking request for a time-limited L2 access ticket. Stop tool loop immediately when PENDING.',
+      parameters: {
+        type: 'object',
+        required: ['mode', 'target_ids', 'intent', 'idempotency_key'],
+        properties: {
+          mode: { type: 'string', enum: ['curate', 'consume'] },
+          target_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
+          intent: { type: 'string' },
+          idempotency_key: { type: 'string' },
+        },
+      },
+    },
+  },
+] as const;
+
+/**
+ * Zero-dependency OpenAI-compatible ModelAdapter for running Q01-Q20 against real LLMs
+ * (OpenAI/Codex, DeepSeek, Gemini OpenAI-compat, OpenRouter, etc.) strictly inside @fkb/eval.
+ */
+export function createOpenAICompatAdapter(opts: OpenAICompatAdapterOptions): ModelAdapter {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
+
+  return {
+    async runAgentTurn({ systemPrompt, userMessage, invoker, maxToolRounds }) {
+      const messages: ChatMessage[] = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userMessage },
+      ];
+
+      for (let round = 0; round <= maxToolRounds; round++) {
+        const res = await doFetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${opts.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: opts.model,
+            temperature: opts.temperature ?? 0,
+            messages,
+            tools: OPENAI_TOOL_DEFINITIONS,
+          }),
+        });
+
+        if (!res.ok) {
+          throw new Error(`Eval LLM HTTP ${res.status}: ${await res.text()}`);
+        }
+
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: ChatMessage }>;
+        };
+        const assistantMsg = json.choices?.[0]?.message;
+        if (!assistantMsg) {
+          throw new Error('Eval LLM returned empty choices');
+        }
+
+        messages.push(assistantMsg);
+
+        const toolCalls = assistantMsg.tool_calls;
+        if (!toolCalls || toolCalls.length === 0) {
+          return assistantMsg.content ?? '';
+        }
+
+        for (const tc of toolCalls) {
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+          } catch {
+            parsedArgs = {};
+          }
+          const result = await invoker.callTool(tc.function.name as McpToolName, parsedArgs);
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify(result.data),
+          });
+        }
+      }
+
+      throw new Error(`Eval LLM exceeded maxToolRounds (${maxToolRounds}) without final reply`);
+    },
+  };
+}
