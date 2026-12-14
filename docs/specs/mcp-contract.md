@@ -24,10 +24,10 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 热地图按移除 `domain_pack` 后完整 `JSON.stringify` 的 UTF-16 长度计量，上限 1500。超限依次保留红线、校准、实体、焦点、管家待整理 ID 的稳定前缀。可选 `truncation` 返回 `redlines`、`calibrations`、`entities_directory`、`active_focus`、`pending_l2_stub_ids` 各自遗漏的数量。红线未完整返回时暂停填充低优先级内容，客户端须提示缺失并核实后再给依赖红线的建议。
 
 ### `search`
-- 入参：`{ query: string, domain?: string, types?: EntryType[], include_recent_captures?: boolean, unconsolidated_only?: boolean, limit?: number /* <=20 */ }`
-- 排序：FTS5 BM25（`Intl.Segmenter` 预分词 + 双引号防注入）+ `aliases` 精确加权 + 阶段衰减（`archived: 1.0`, `captures_recent: 0.7`, `frozen: 0.6`, `superseded: 0.25`）。
+- 入参：`{ query: string, domain?: string, tag?: string, types?: EntryType[], include_recent_captures?: boolean, unconsolidated_only?: boolean, limit?: number /* <=20 */ }`
+- 排序：FTS5 BM25（`Intl.Segmenter` 预分词 + 双引号防注入）+ `aliases`/`tags` 精确加权 + 阶段衰减（`archived: 1.0`, `captures_recent: 0.7`, `frozen: 0.6`, `superseded: 0.25`）。
 
-归档候选先以 SQL 限定空间、领域、类型和阶段，再按 `canAccessSpace` 复核。BM25 原始值越小越相关，转换成正向分数后叠加别名和阶段权重。按未舍入分数降序、ID 升序取前 `limit` 条，输出分数保留至多四位小数。
+归档候选先以 SQL 限定空间、领域、主题标签（`entry_tags`）、类型和阶段，再按 `canAccessSpace` 复核。BM25 原始值越小越相关，转换成正向分数后叠加别名/标签和阶段权重。按未舍入分数降序、ID 升序取前 `limit` 条，输出分数保留至多四位小数，结果附带 `tags`。
 
 ### `get`
 - 入参：`{ ids: string[] /* <=10 */, ticket_id?: string }`

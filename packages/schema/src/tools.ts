@@ -105,6 +105,7 @@ export type ContextOutput = z.infer<typeof ContextOutputSchema>;
 export const SearchInputSchema = z.object({
   query: z.string().max(500),
   domain: DomainSchema.optional(),
+  tag: z.string().trim().min(1).max(32).optional(),
   types: z.array(EntryTypeEnum).max(8).optional(),
   include_recent_captures: z.boolean().default(false),
   unconsolidated_only: z.boolean().default(false),
@@ -125,6 +126,7 @@ export const SearchResultItemSchema = z.object({
   snippet: z.string(),
   score: z.number(),
   locked_l2: z.boolean().default(false),
+  tags: z.array(z.string()).default([]),
   related_entity_ids: z.array(z.string().ulid()).default([]),
 });
 

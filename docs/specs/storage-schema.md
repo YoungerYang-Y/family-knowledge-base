@@ -155,6 +155,7 @@ CREATE TABLE entries_meta (
   confidence TEXT NOT NULL,
   stub_title TEXT NOT NULL,
   aliases_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
   relations_json TEXT NOT NULL,
   source_json TEXT NOT NULL,
   attachments_json TEXT NOT NULL,
@@ -169,6 +170,13 @@ CREATE TABLE entry_relations (
   PRIMARY KEY (entry_id, target_id)
 );
 CREATE INDEX idx_relations_target ON entry_relations(target_id, entry_id);
+
+CREATE TABLE entry_tags (
+  entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (entry_id, tag)
+);
+CREATE INDEX idx_entry_tags_tag ON entry_tags(tag, entry_id);
 
 -- 所有入索引文本先经 tokenizeForFtsIndex (Intl.Segmenter('zh-CN')) 预分词为空格分隔词元
 CREATE VIRTUAL TABLE entries_fts USING fts5(

@@ -95,6 +95,11 @@ function searchScope(ctx: AuthContext, input: SearchInput): { sql: string; param
     clauses.push('m.domain = ?');
     params.push(input.domain);
   }
+  if (input.tag) {
+    const normalizedTag = input.tag.replace(/^#+/, '').trim().toLowerCase();
+    clauses.push('EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = m.id AND t.tag = ?)');
+    params.push(normalizedTag);
+  }
   if (input.types) {
     clauses.push('m.type IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(input.types));
@@ -263,11 +268,13 @@ export function searchEntries(
       if (input.types && !input.types.includes(row.type as EntryFrontmatter['type'])) continue;
 
       const aliases = JSON.parse(row.aliases_json) as string[];
+      const tags = JSON.parse(row.tags_json || '[]') as string[];
       const exactAliasHit =
         queryLower.length > 0 &&
-        aliases.some(
+        (aliases.some(
           (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-        );
+        ) ||
+          tags.some((t) => t.toLowerCase() === queryLower));
       const ftsRank = ftsRankById.get(row.id);
 
       if (queryLower.length > 0 && ftsRank === undefined && !exactAliasHit) {
@@ -304,13 +311,14 @@ export function searchEntries(
         snippet,
         score,
         locked_l2: isL2,
+        tags,
         related_entity_ids: relations.map((rel) => rel.target_id),
       });
     }
   }
 
-  // 近期L1流水保留读己之写和管家整理入口。
-  if (input.include_recent_captures || input.unconsolidated_only) {
+  // 近期L1流水保留读己之写和管家整理入口（按标签筛选时仅查已归档条目）。
+  if (!input.tag && (input.include_recent_captures || input.unconsolidated_only)) {
     const captures = indexDb.listRecentCaptures(input.unconsolidated_only);
     for (const cap of captures) {
       if (
@@ -344,6 +352,7 @@ export function searchEntries(
         snippet: wrapUntrustedData(cap.user_id, cap.content_l1),
         score: 0.7,
         locked_l2: false,
+        tags: [],
         related_entity_ids: [],
       });
     }
@@ -377,6 +386,7 @@ export function searchEntries(
           snippet: wrapUntrustedData(echo.user_id, `[本会话暂存·加密归档中] ${echo.content}`),
           score: 0.75,
           locked_l2: false,
+          tags: [],
           related_entity_ids: [],
         });
       }

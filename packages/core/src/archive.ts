@@ -25,6 +25,7 @@ export function rowToFrontmatter(row: EntryMetaRow): EntryFrontmatter {
     source: JSON.parse(row.source_json),
     confidence: row.confidence,
     aliases: JSON.parse(row.aliases_json) as string[],
+    tags: JSON.parse(row.tags_json || '[]') as string[],
     relations: JSON.parse(row.relations_json) as EntryFrontmatter['relations'],
     attachments: JSON.parse(row.attachments_json),
     stub_title: row.stub_title,

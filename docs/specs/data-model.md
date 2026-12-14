@@ -11,6 +11,7 @@
 - **重要度（`importance`）**：`routine`、`high`、`critical`。
 - **阶段（`stage`）**：`archived`、`frozen`（v1.1 P4 冷冻退热地图，红线禁冻）、`superseded`、`deprecated`、`deleted`。
 - **类型（`type`）**：`fact`、`preference`、`decision`、`ledger`、`goal`、`project`、`entity`、`procedure`。
+- **领域与主题标签（`domain` / `tags`）**：`domain` 保持单选，承担工作区权限隔离与域包加载边界；`tags` 为可选轻量主题标签数组（默认 `[]`，最多 5 个，自动去重、剥离前导 `#` 并规范化小写），用于跨领域横向主题聚合与检索，不进入热地图。
 - **双时间轴**：`recorded_at`（记录时刻）与 `valid_from` / `valid_until`（生效区间），统一采用带时区的 ISO 8601 字符串。
 - **结构化扩展（`ext`）**：按 `sensitivity × type` 判别校验：
   - `sensitivity === 'L3_POINTER'` → 必须满足 `L3PointerExtSchema`（`asset_name`、`holder_label`、`masked_hint`、`vault_pointer`、`expires_at?`、`alert_days_before`）。

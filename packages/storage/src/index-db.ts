@@ -27,6 +27,7 @@ export interface EntryMetaRow {
   confidence: string;
   stub_title: string;
   aliases_json: string;
+  tags_json: string;
   relations_json: string;
   source_json: string;
   attachments_json: string;
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS entries_meta (
   confidence TEXT NOT NULL,
   stub_title TEXT NOT NULL,
   aliases_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
   relations_json TEXT NOT NULL,
   source_json TEXT NOT NULL,
   attachments_json TEXT NOT NULL,
@@ -91,6 +93,13 @@ CREATE TABLE IF NOT EXISTS entry_relations (
   PRIMARY KEY (entry_id, target_id)
 );
 CREATE INDEX IF NOT EXISTS idx_relations_target ON entry_relations(target_id, entry_id);
+
+CREATE TABLE IF NOT EXISTS entry_tags (
+  entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (entry_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag, entry_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
   id UNINDEXED,
@@ -129,6 +138,10 @@ export class IndexDatabase {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(INDEX_DDL);
+    const cols = this.db.prepare('PRAGMA table_info(entries_meta)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'tags_json')) {
+      this.db.exec(`ALTER TABLE entries_meta ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`);
+    }
   }
 
   /**
@@ -147,12 +160,12 @@ export class IndexDatabase {
             id, version, supersedes_id, stage, sensitivity, importance, audience, owner_id,
             created_by, updated_by, type, is_calibration, is_redline, redline_l1_summary,
             domain, scope, recorded_at, valid_from, valid_until, confidence, stub_title,
-            aliases_json, relations_json, source_json, attachments_json, ext_json, body_plain, git_commit_sha
+            aliases_json, tags_json, relations_json, source_json, attachments_json, ext_json, body_plain, git_commit_sha
           ) VALUES (
             @id, @version, @supersedes_id, @stage, @sensitivity, @importance, @audience, @owner_id,
             @created_by, @updated_by, @type, @is_calibration, @is_redline, @redline_l1_summary,
             @domain, @scope, @recorded_at, @valid_from, @valid_until, @confidence, @stub_title,
-            @aliases_json, @relations_json, @source_json, @attachments_json, @ext_json, @body_plain, @git_commit_sha
+            @aliases_json, @tags_json, @relations_json, @source_json, @attachments_json, @ext_json, @body_plain, @git_commit_sha
           )
           ON CONFLICT(id) DO UPDATE SET
             version = excluded.version,
@@ -175,6 +188,7 @@ export class IndexDatabase {
             confidence = excluded.confidence,
             stub_title = excluded.stub_title,
             aliases_json = excluded.aliases_json,
+            tags_json = excluded.tags_json,
             relations_json = excluded.relations_json,
             source_json = excluded.source_json,
             attachments_json = excluded.attachments_json,
@@ -205,6 +219,7 @@ export class IndexDatabase {
           confidence: frontmatter.confidence,
           stub_title: frontmatter.stub_title,
           aliases_json: JSON.stringify(frontmatter.aliases),
+          tags_json: JSON.stringify(frontmatter.tags ?? []),
           relations_json: JSON.stringify(frontmatter.relations),
           source_json: JSON.stringify(frontmatter.source),
           attachments_json: JSON.stringify(frontmatter.attachments),
@@ -221,6 +236,13 @@ export class IndexDatabase {
         for (const rel of frontmatter.relations) insert.run(frontmatter.id, rel.target_id);
       }
 
+      this.db.prepare('DELETE FROM entry_tags WHERE entry_id = ?').run(frontmatter.id);
+      const tags = frontmatter.tags ?? [];
+      if (tags.length) {
+        const insertTag = this.db.prepare('INSERT OR IGNORE INTO entry_tags (entry_id, tag) VALUES (?, ?)');
+        for (const tag of tags) insertTag.run(frontmatter.id, tag);
+      }
+
       // Deleted/deprecated entries are purged from FTS5 (INV-08)
       if (frontmatter.stage !== 'deleted' && frontmatter.stage !== 'deprecated') {
         this.db
@@ -231,7 +253,7 @@ export class IndexDatabase {
           .run(
             frontmatter.id,
             tokenizeForFtsIndex(frontmatter.stub_title),
-            tokenizeForFtsIndex(frontmatter.aliases.join(' ')),
+            tokenizeForFtsIndex([...frontmatter.aliases, ...tags].join(' ')),
             tokenizeForFtsIndex(frontmatter.domain),
             isL2 ? '' : tokenizeForFtsIndex(safeBody ?? ''),
           );

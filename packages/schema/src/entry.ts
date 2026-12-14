@@ -65,6 +65,14 @@ export type L3PointerExt = z.infer<typeof L3PointerExtSchema>;
 
 const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 
+export const TagSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .transform((t) => t.replace(/^#+/, '').trim().toLowerCase())
+  .refine((t) => t.length > 0 && t.length <= 32, 'tag must be 1-32 non-empty characters');
+
 const EntryFrontmatterBaseSchema = z.object({
   id: z.string().ulid(),
   version: z.number().int().min(1),
@@ -93,6 +101,11 @@ const EntryFrontmatterBaseSchema = z.object({
   }),
   confidence: z.enum(['verified', 'inferred', 'tentative']).default('verified'),
   aliases: z.array(z.string().min(1)).default([]),
+  tags: z
+    .array(TagSchema)
+    .max(5)
+    .optional()
+    .transform((arr) => (arr ? Array.from(new Set(arr)) : undefined)),
   relations: z
     .array(
       z.object({
