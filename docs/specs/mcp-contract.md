@@ -1,6 +1,6 @@
 # 六工具 MCP 契约与调用纪律
 
-> **所属模块**：`@fkb/schema`、`@fkb/core`、`@fkb/server` | **当前状态**：6 工具 Zod 契约、错误码、`FkbCoreEngine` 内核实现与 `SKILL.canonical.md` 已落地；HTTP `/mcp` 挂载待 Step 3 实现
+> **所属模块**：`@fkb/schema`、`@fkb/core`、`@fkb/server` | **当前状态**：Step 1–3 已全部落地（6 工具 Zod 契约、`FkbCoreEngine`、`POST /mcp` Streamable HTTP 与 `SKILL.canonical.md` 编译均含集成测试）
 
 MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格固定以下 **6 个工具**，严禁新增第 7 个工具。所有写工具支持 `idempotency_key`；更新既有条目必须带 `base_version` 乐观锁。
 

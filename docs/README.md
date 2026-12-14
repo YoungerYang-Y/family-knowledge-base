@@ -46,6 +46,7 @@
 - [roadmap.md](./plans/roadmap.md) — Step 1–4 实施里程碑、dry-run 转正四项硬指标、待定决策台账
 - [step-1-foundation.md](./plans/step-1-foundation.md) — Step 1 底座（已完成）
 - [step-2-core.md](./plans/step-2-core.md) — Step 2 核心引擎与 10 条安全不变量（已完成）
+- [step-3-server.md](./plans/step-3-server.md) — Step 3 服务组装、管理面与运维 CLI（已完成）
 - [v1.1-resilience-patches.md](./plans/v1.1-resilience-patches.md) — v1.1 韧性补丁（P1–P8）落点与状态追踪
 
 ### 运维与接入手册（`runbooks/`）

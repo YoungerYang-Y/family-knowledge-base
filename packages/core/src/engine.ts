@@ -780,7 +780,7 @@ export class FkbCoreEngine {
             proposer_user_id: ctx.user.user_id,
             proposer_client_id: ctx.client.client_id,
             exception_type: 'SENSITIVITY_FUSE',
-            target_entry_id: null,
+            target_entry_id: captureId,
             base_version: null,
             old_summary_line: null,
             new_summary_line: `[L2 熔断捕获] ${input.domain} (${input.kind})`,

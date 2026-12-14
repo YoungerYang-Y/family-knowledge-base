@@ -1,26 +1,174 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { FkbCoreEngine } from '@fkb/core';
+import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
+import { FkbError } from '@fkb/schema';
+import { CasAttachmentStore, IndexDatabase, rebuildIndex, resolveDataPaths } from '@fkb/storage';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
+import { createAdminApp } from './admin-app.js';
+import { ingestAttachment } from './attachments.js';
+import { authenticateBearer, SlidingWindowLimiter } from './auth-gateway.js';
+import { handleMcpHttpRequest } from './mcp-handler.js';
+import { createWebhookNotifier, runPatrolOnce, type WebhookProvider } from './patrol.js';
 
-export function createApp(): Hono {
+export interface PublicAppOptions {
+  engine: FkbCoreEngine;
+  casStore?: CasAttachmentStore;
+  limiter?: SlidingWindowLimiter;
+}
+
+export function createPublicApp(opts: PublicAppOptions): Hono {
+  const { engine } = opts;
+  const casStore = opts.casStore ?? new CasAttachmentStore(engine.paths.casSha256Dir);
+  const limiter = opts.limiter ?? new SlidingWindowLimiter();
   const app = new Hono();
 
   app.get('/health', (c) => {
     return c.json({ status: 'ok', service: 'fkb-server' });
   });
 
+  app.post('/mcp', async (c) => {
+    let session;
+    try {
+      session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
+    } catch (err) {
+      const payload =
+        err instanceof FkbError
+          ? err.toPayload()
+          : { code: 'ERR_UNAUTHORIZED', message: 'Unauthorized' };
+      return c.json(payload, 401);
+    }
+
+    if (!limiter.checkRpm(session.ctx.client.client_id, session.rateLimitRpm)) {
+      return c.json(
+        { code: 'ERR_QUOTA_EXCEEDED', message: 'Rate limit exceeded (RPM)' },
+        429,
+      );
+    }
+
+    return handleMcpHttpRequest(c.req.raw, {
+      engine,
+      ctx: session.ctx,
+      limiter,
+      dailyWriteQuota: session.dailyWriteQuota,
+    });
+  });
+
+  app.post('/api/attachments', async (c) => {
+    let session;
+    try {
+      session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
+    } catch (err) {
+      const payload =
+        err instanceof FkbError
+          ? err.toPayload()
+          : { code: 'ERR_UNAUTHORIZED', message: 'Unauthorized' };
+      return c.json(payload, 401);
+    }
+
+    if (!limiter.checkRpm(session.ctx.client.client_id, session.rateLimitRpm)) {
+      return c.json({ code: 'ERR_QUOTA_EXCEEDED', message: 'Rate limit exceeded (RPM)' }, 429);
+    }
+
+    try {
+      const form = await c.req.parseBody();
+      const file = form['file'];
+      if (!(file instanceof File)) {
+        throw new FkbError('ERR_INVALID_ARGUMENT', 'Missing multipart field "file"');
+      }
+      const content = Buffer.from(await file.arrayBuffer());
+      const stored = ingestAttachment(casStore, {
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        content,
+      });
+      return c.json(stored, 201);
+    } catch (err) {
+      if (err instanceof FkbError) {
+        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+        return c.json(err.toPayload(), status);
+      }
+      return c.json({ code: 'ERR_INVALID_ARGUMENT', message: 'Failed to process attachment' }, 400);
+    }
+  });
+
   return app;
+}
+
+export function createApp(): Hono {
+  const app = new Hono();
+  app.get('/health', (c) => c.json({ status: 'ok', service: 'fkb-server' }));
+  return app;
+}
+
+export function bootProductionServer(): void {
+  const dataDir = process.env['FKB_DATA_DIR'] ?? '/var/lib/fkb';
+  const paths = resolveDataPaths(dataDir);
+  const vaultConfig = JSON.parse(readFileSync(paths.vaultConfigFile, 'utf8')) as VaultConfigFile;
+  const keyring = new VaultKeyring(vaultConfig); // Starts in LOCKED state by design (INV-02)
+  const engine = new FkbCoreEngine({
+    dataDir: paths.root,
+    keyring,
+    idempotencyHmacKey: process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
+  });
+
+  // Startup reconciliation check (architecture.md Section 6.3)
+  const headSha = engine.gitRepo.getHeadSha();
+  const lastReconciled = engine.controlDb.getState('last_reconciled_git_head');
+  if (headSha && headSha !== lastReconciled) {
+    engine.indexDb.close();
+    rebuildIndex(paths.root);
+    engine.indexDb = new IndexDatabase(paths.indexDbFile);
+  }
+
+  const publicApp = createPublicApp({ engine });
+  const adminApp = createAdminApp({
+    engine,
+    totpSecret: process.env['FKB_ADMIN_TOTP_SECRET'],
+  });
+
+  const publicPort = Number(process.env['FKB_PORT'] ?? 8787);
+  const publicHost = process.env['FKB_HOST'] ?? '127.0.0.1';
+  const adminPort = Number(process.env['FKB_ADMIN_PORT'] ?? 8788);
+  const adminHost = process.env['FKB_ADMIN_HOST'] ?? '127.0.0.1';
+
+  const publicServer = serve({ fetch: publicApp.fetch, port: publicPort, hostname: publicHost }, () => {
+    console.log(`fkb-server (public) listening on http://${publicHost}:${publicPort}`);
+  });
+  const adminServer = serve({ fetch: adminApp.fetch, port: adminPort, hostname: adminHost }, () => {
+    console.log(`fkb-server (admin) listening on http://${adminHost}:${adminPort}`);
+  });
+
+  const webhookUrl = process.env['FKB_WEBHOOK_URL'];
+  const webhookProvider = (process.env['FKB_WEBHOOK_PROVIDER'] ?? 'feishu') as WebhookProvider;
+  const notifier = webhookUrl
+    ? createWebhookNotifier({ url: webhookUrl, provider: webhookProvider })
+    : undefined;
+
+  const patrolTimer = setInterval(() => {
+    void runPatrolOnce(engine, notifier).catch((err) => {
+      console.error('Patrol check failed:', err instanceof Error ? err.message : String(err));
+    });
+  }, 60 * 60 * 1000);
+  patrolTimer.unref();
+
+  const shutdown = (): void => {
+    clearInterval(patrolTimer);
+    keyring.lock();
+    publicServer.close();
+    adminServer.close();
+    engine.close();
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 const isMainModule =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1]!)).href;
 
 if (isMainModule) {
-  const port = Number(process.env['FKB_PORT'] ?? 8787);
-  const host = process.env['FKB_HOST'] ?? '127.0.0.1';
-  const app = createApp();
-  serve({ fetch: app.fetch, port, hostname: host }, () => {
-    console.log(`fkb-server listening on http://${host}:${port}`);
-  });
+  bootProductionServer();
 }

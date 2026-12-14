@@ -11,7 +11,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "clean": "pnpm -r exec rm -rf dist tsconfig.tsbuildinfo",
-    "fkb:reconcile": "node apps/server/dist/cli/reconcile.js"
+    "fkb:reconcile": "node apps/server/dist/cli/reconcile.js",
+    "fkb:init-vault": "node apps/server/dist/cli/init-vault.js",
+    "fkb:bootstrap": "node apps/server/dist/cli/bootstrap.js",
+    "fkb:compile-skill": "node apps/server/dist/cli/compile-skill.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
