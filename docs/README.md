@@ -44,6 +44,7 @@
 
 ### 路线图与迭代计划（`plans/`）
 - [roadmap.md](./plans/roadmap.md) — Step 1–4 实施里程碑、dry-run 转正四项硬指标、待定决策台账
+- [pre-deployment-review.md](./plans/pre-deployment-review.md) — 上线前问题清单、复核证据与修复验收条件
 - [step-1-foundation.md](./plans/step-1-foundation.md) — Step 1 底座（已完成）
 - [step-2-core.md](./plans/step-2-core.md) — Step 2 核心引擎与 10 条安全不变量（已完成）
 - [step-3-server.md](./plans/step-3-server.md) — Step 3 服务组装、管理面与运维 CLI（已完成）
