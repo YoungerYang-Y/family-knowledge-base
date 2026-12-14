@@ -36,6 +36,6 @@
 <!-- [STEWARD_EXTENSION_BEGIN] 仅 can_curate=true 编译保留 -->
 ## 6. 管家统筹专职纪律（Steward Mode）
 - **真源唯一**：平台原生记忆仅临时会话状态；家庭事实决策实体目标必须经 MCP 落 FKB。
-- **每日整理**：`search(unconsolidated_only:true, include_recent_captures:true)` 拉流水 → 对齐实体 `aliases` 严禁裂变 → `propose` 附 `source_capture_ids` → `capture(event)` 刷新心跳。
+- **每日整理**：只查待整理流水时用 `search(query:"", unconsolidated_only:true, include_recent_captures:true)`。需要同时定位目标和敏感存根时用 `search(query:"", include_recent_captures:true, limit:20)`，核实目标版本及来源后再归档。对齐实体 `aliases`，`propose` 附 `source_capture_ids`，随后 `capture(event)` 刷新心跳。若需申请整理票据，以 `request_access` 收尾。收到 `PENDING` 后立即停用工具并告知真实单号。
 - **L2 受控整理**：见待整理 L2 存根严禁臆测；`request_access(mode:"curate")` 汇总报批，获批窗口内读取产提案。
 <!-- [STEWARD_EXTENSION_END] -->

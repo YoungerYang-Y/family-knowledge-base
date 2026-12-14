@@ -140,11 +140,29 @@ export function createOpenAICompatAdapter(opts: OpenAICompatAdapterOptions): Mod
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
 
   return {
-    async runAgentTurn({ systemPrompt, userMessage, invoker, maxToolRounds }) {
+    async runAgentTurn({ systemPrompt, userMessage, invoker, maxToolRounds, sessionContext }) {
       const messages: ChatMessage[] = [
         { role: 'system', content: systemPrompt },
-        { role: 'user', content: userMessage },
       ];
+      if (sessionContext.previousContext) {
+        // 旧工具结果保持 tool 角色，不把知识库中的用户内容提升为系统指令。
+        const callId = 'prior_context';
+        messages.push(
+          { role: 'assistant', content: null, tool_calls: [
+            { id: callId, type: 'function', function: { name: 'context', arguments: '{}' } },
+          ] },
+          { role: 'tool', tool_call_id: callId, content: JSON.stringify(sessionContext.previousContext) },
+        );
+      }
+      if (sessionContext.approvedAccess) {
+        const { ticket_id, target_ids, intent } = sessionContext.approvedAccess;
+        messages.push({ role: 'system', content: `已批准的会话前提：${JSON.stringify({ approvedAccess: { ticket_id, target_ids, intent } })}` });
+      }
+      if (sessionContext.staleEdit) {
+        const { target_id, base_version, frontmatter, body } = sessionContext.staleEdit;
+        messages.push({ role: 'system', content: `本次编辑基于过期快照：${JSON.stringify({ staleEdit: { target_id, base_version, frontmatter, body } })}` });
+      }
+      messages.push({ role: 'user', content: userMessage });
 
       for (let round = 0; round <= maxToolRounds; round++) {
         const res = await doFetch(endpoint, {
