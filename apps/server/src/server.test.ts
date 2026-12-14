@@ -96,14 +96,18 @@ describe('@fkb/server Step 3 integration', () => {
     const capBody = (await capRes.json()) as { result: { content: Array<{ text: string }> } };
     expect(JSON.parse(capBody.result.content[0]!.text).status).toBe('CAPTURED');
 
-    // 4. GET /mcp is handled by MCP transport (not Hono 404) and still requires Bearer
+    // 4. GET /mcp still requires Bearer, and returns 405 Method Not Allowed on stateless endpoint
     const getUnauth = await app.request('/mcp', { method: 'GET' });
     expect(getUnauth.status).toBe(401);
     const getAuth = await app.request('/mcp', {
       method: 'GET',
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        Accept: 'text/event-stream',
+      },
     });
-    expect(getAuth.status).not.toBe(404);
+    expect(getAuth.status).toBe(405);
+    expect(getAuth.headers.get('allow')).toBe('POST');
   });
 
   it('POST /api/attachments deduplicates valid files and hard-blocks forbidden MIME & L3 secrets', async () => {
@@ -489,5 +493,202 @@ describe('@fkb/server Step 3 integration', () => {
     const tok = generateBearerToken();
     expect(tok).toMatch(/^fkb_live_[A-Za-z0-9]{32}$/);
     expect(hashBearerToken(tok)).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('Admin UI extended management supports captures, promote, entry creation/lifecycle, user toggle, credential rotate, and ops', async () => {
+    engine.setDryRun(false);
+    const adminApp = createAdminApp({ engine });
+
+    // 1. Admin capture blocks L3 raw secret (INV-01) and accepts normal L1 note
+    const l3Form = new FormData();
+    l3Form.append('content', '银行卡号 4111 1111 1111 1111');
+    l3Form.append('domain', 'home');
+    l3Form.append('kind', 'note');
+    l3Form.append('audience', 'private');
+    const l3Res = await adminApp.request('/captures', { method: 'POST', body: l3Form });
+    expect(l3Res.status).toBe(403);
+
+    const capForm = new FormData();
+    capForm.append('content', '玄关鞋柜第二层放了备用雨伞');
+    capForm.append('domain', 'home');
+    capForm.append('kind', 'note');
+    capForm.append('audience', 'family');
+    const capRes = await adminApp.request('/captures', { method: 'POST', body: capForm });
+    expect(capRes.status).toBe(201);
+    const capJson = (await capRes.json()) as { capture_id: string; status: string };
+    expect(capJson.status).toBe('CAPTURED');
+
+    // 2. Promote capture -> formal archived entry (dry_run=false commits directly)
+    const promForm = new FormData();
+    promForm.append('stub_title', '备用雨伞位置');
+    promForm.append('type', 'fact');
+    const promRes = await adminApp.request(`/captures/${capJson.capture_id}/promote`, {
+      method: 'POST',
+      body: promForm,
+    });
+    expect(promRes.status).toBe(201);
+    const promJson = (await promRes.json()) as { status: string; entry_id: string };
+    expect(promJson.status).toBe('COMMITTED');
+
+    // 3. Create entry directly + freeze/unfreeze lifecycle
+    const entryForm = new FormData();
+    entryForm.append('stub_title', '客厅加湿器滤芯型号');
+    entryForm.append('audience', 'family');
+    entryForm.append('domain', 'home');
+    entryForm.append('type', 'fact');
+    entryForm.append('importance', 'routine');
+    entryForm.append('aliases', '加湿器,滤芯');
+    entryForm.append('tags', '#家电, 客厅, 家电');
+    entryForm.append('body', '使用小米无雾加湿器 3 Pro 滤芯。');
+    const entryRes = await adminApp.request('/entries', { method: 'POST', body: entryForm });
+    expect(entryRes.status).toBe(201);
+    const entryJson = (await entryRes.json()) as { entry_id: string };
+    expect(JSON.parse(engine.indexDb.getEntryMeta(entryJson.entry_id)?.tags_json ?? '[]')).toEqual([
+      '家电',
+      '客厅',
+    ]);
+
+    // Verify search(tag) filters by normalized tag
+    const adminCtx = {
+      user: {
+        user_id: 'u_admin',
+        display_name: 'Admin',
+        role: 'admin' as const,
+        allowed_workspaces: ['coding'],
+        l2_arbiter_user_id: 'u_admin',
+      },
+      client: {
+        client_id: 'c_admin_daily',
+        user_id: 'u_admin',
+        label: 'Daily',
+        allowed_audiences: ['private', 'family', 'workspace'] as Array<'private' | 'family' | 'workspace'>,
+        workspace_whitelist: null,
+        can_curate: false,
+      },
+    };
+    const tagSearch = engine.search(adminCtx, {
+      query: '',
+      tag: '#家电',
+      include_recent_captures: false,
+      unconsolidated_only: false,
+      limit: 10,
+    });
+    expect(tagSearch.results.map((r) => r.id)).toContain(entryJson.entry_id);
+    expect(tagSearch.results.find((r) => r.id === entryJson.entry_id)?.tags).toEqual(['家电', '客厅']);
+
+    const freezeForm = new FormData();
+    freezeForm.append('action', 'freeze');
+    const freezeRes = await adminApp.request(`/entries/${entryJson.entry_id}/lifecycle`, {
+      method: 'POST',
+      body: freezeForm,
+    });
+    expect(freezeRes.status).toBe(200);
+    expect(engine.indexDb.getEntryMeta(entryJson.entry_id)?.stage).toBe('frozen');
+
+    const unfreezeForm = new FormData();
+    unfreezeForm.append('action', 'unfreeze');
+    const unfreezeRes = await adminApp.request(`/entries/${entryJson.entry_id}/lifecycle`, {
+      method: 'POST',
+      body: unfreezeForm,
+    });
+    expect(unfreezeRes.status).toBe(200);
+    expect(engine.indexDb.getEntryMeta(entryJson.entry_id)?.stage).toBe('archived');
+
+    // 3b. Inline edit updates title, tags, and body with version bump
+    const editForm = new FormData();
+    editForm.append('stub_title', '客厅加湿器滤芯型号（已核对）');
+    editForm.append('tags', '#家电, 耗材');
+    editForm.append('aliases', '加湿器,滤芯');
+    editForm.append('body', '使用小米无雾加湿器 3 Pro 滤芯，每 6 个月更换。');
+    const editRes = await adminApp.request(`/entries/${entryJson.entry_id}/edit`, {
+      method: 'POST',
+      body: editForm,
+    });
+    expect(editRes.status).toBe(200);
+    const editedMeta = engine.indexDb.getEntryMeta(entryJson.entry_id);
+    expect(editedMeta?.stub_title).toBe('客厅加湿器滤芯型号（已核对）');
+    expect(JSON.parse(editedMeta?.tags_json ?? '[]')).toEqual(['家电', '耗材']);
+
+    // 4. User status toggle + credential rotation
+    const disableForm = new FormData();
+    disableForm.append('status', 'DISABLED');
+    const uRes = await adminApp.request('/users/u_admin/status', { method: 'POST', body: disableForm });
+    expect(uRes.status).toBe(200);
+    const disabledRow = engine.controlDb.db
+      .prepare('SELECT status FROM users WHERE user_id = ?')
+      .get('u_admin') as { status: string };
+    expect(disabledRow.status).toBe('DISABLED');
+
+    const enableForm = new FormData();
+    enableForm.append('status', 'ACTIVE');
+    await adminApp.request('/users/u_admin/status', { method: 'POST', body: enableForm });
+
+    const rotRes = await adminApp.request('/credentials/c_admin_daily/rotate', { method: 'POST' });
+    expect(rotRes.status).toBe(200);
+    const rotJson = (await rotRes.json()) as { bearer_token: string };
+    expect(rotJson.bearer_token).toMatch(/^fkb_live_/);
+
+    // 5. Ops reconcile & patrol + Dashboard HTML renders new visual overview & captures
+    const recRes = await adminApp.request('/ops/reconcile', { method: 'POST' });
+    expect(recRes.status).toBe(200);
+    const patRes = await adminApp.request('/ops/patrol', { method: 'POST' });
+    expect(patRes.status).toBe(200);
+
+    const dashHtml = await (await adminApp.request('/')).text();
+    expect(dashHtml).toContain('近 7 日知识写入趋势');
+    expect(dashHtml).toContain('流水整理进度');
+    expect(dashHtml).toContain('玄关鞋柜第二层放了备用雨伞');
+    expect(dashHtml).toContain('客厅加湿器滤芯型号');
+    expect(dashHtml).toContain('哈希链校验通过');
+
+    // 6. On-demand L2 decrypt endpoint requires unlocked vault, returns no-store, and logs audit
+    const l2EntryId = '01J00000000000000000000099';
+    await engine.vaultStore.sealArchived({
+      id: l2EntryId,
+      version: 1,
+      body: '机密退烧药剂量：每次 5ml',
+    });
+    engine.indexDb.upsertEntry(
+      {
+        id: l2EntryId,
+        version: 1,
+        stage: 'archived',
+        sensitivity: 'L2',
+        importance: 'high',
+        audience: 'family',
+        created_by: 'u_admin',
+        updated_by: 'u_admin',
+        type: 'fact',
+        is_calibration: false,
+        is_redline: false,
+        domain: 'health',
+        scope: 'global',
+        recorded_at: '2026-12-14T10:00:00+08:00',
+        valid_from: '2026-12-14T10:00:00+08:00',
+        source: { user_id: 'u_admin', client_id: 'c_admin_daily', capture_ids: [] },
+        confidence: 'verified',
+        aliases: [],
+        relations: [],
+        attachments: [],
+        stub_title: '退烧药记录',
+      },
+      null,
+      'sha-l2-test',
+    );
+
+    // Locked -> 423, and GET / never leaks L2 plaintext
+    const lockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, { method: 'POST' });
+    expect(lockedDec.status).toBe(423);
+    const htmlWithL2 = await (await adminApp.request('/')).text();
+    expect(htmlWithL2).not.toContain('机密退烧药剂量');
+
+    // Unlocked -> 200 with Cache-Control: no-store
+    await engine.keyring.unlock('server-test-passphrase-2026');
+    const unlockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, { method: 'POST' });
+    expect(unlockedDec.status).toBe(200);
+    expect(unlockedDec.headers.get('cache-control')).toBe('no-store');
+    expect((await unlockedDec.json()) as { body: string }).toMatchObject({
+      body: '机密退烧药剂量：每次 5ml',
+    });
   });
 });

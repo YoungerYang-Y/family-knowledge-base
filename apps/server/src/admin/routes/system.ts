@@ -1,0 +1,274 @@
+import type { FkbCoreEngine } from '@fkb/core';
+import type { Audience } from '@fkb/schema';
+import { rebuildIndex, type ClientCredentialRow } from '@fkb/storage';
+import type { Hono } from 'hono';
+import { generateBearerToken, hashBearerToken } from '../../auth-gateway.js';
+import { runMaintenancePatrol } from '../../patrol.js';
+import type { AdminAttemptGuard } from '../../totp.js';
+import {
+  clampInt,
+  getClientIp,
+  parseCommaList,
+  respondError,
+  respondOrRedirect,
+} from '../helpers.js';
+
+/** 挂载密钥环、成员与凭证、批次回滚及运维路由 */
+export function registerSystemRoutes(
+  app: Hono,
+  engine: FkbCoreEngine,
+  guard: AdminAttemptGuard,
+): void {
+  app.post('/vault/unlock', async (c) => {
+    const ip = getClientIp(c.req.raw);
+    if (guard.isBanned(ip)) {
+      return respondError(
+        c,
+        { error: 'IP temporarily banned due to failed attempts' },
+        '失败次数过多，IP 已临时封禁',
+        429,
+      );
+    }
+    const body = await c.req.parseBody();
+    const passphrase = typeof body['passphrase'] === 'string' ? body['passphrase'] : '';
+    try {
+      await engine.keyring.unlock(passphrase);
+      guard.recordSuccess(ip);
+      return respondOrRedirect(c, { status: 'UNLOCKED' }, 'L2 密钥环已解锁');
+    } catch {
+      guard.recordFailure(ip);
+      return respondError(c, { error: 'Invalid master passphrase' }, '主口令错误，无法解锁 L2 密钥环', 401);
+    }
+  });
+
+  app.post('/vault/lock', (c) => {
+    engine.keyring.lock();
+    return respondOrRedirect(c, { status: 'LOCKED' }, 'L2 密钥环已锁定并清零内存');
+  });
+
+  app.post('/dry-run', async (c) => {
+    const body = await c.req.parseBody();
+    const enabled = body['enabled'] === 'true';
+    engine.setDryRun(enabled);
+    return respondOrRedirect(
+      c,
+      { auto_archive_dry_run: enabled },
+      `auto_archive_dry_run 已切换为 ${enabled}`,
+    );
+  });
+
+  app.post('/users', async (c) => {
+    const isJson = (c.req.header('content-type') ?? '').includes('application/json');
+    let userId: string;
+    let displayName: string;
+    let role: 'admin' | 'member';
+    let allowedWorkspaces: string[];
+    let arbiterId: string;
+
+    if (isJson) {
+      const b = await c.req.json<{
+        user_id: string;
+        display_name: string;
+        role: 'admin' | 'member';
+        allowed_workspaces?: string[];
+        l2_arbiter_user_id: string;
+      }>();
+      userId = b.user_id;
+      displayName = b.display_name;
+      role = b.role;
+      allowedWorkspaces = b.allowed_workspaces ?? [];
+      arbiterId = b.l2_arbiter_user_id;
+    } else {
+      const b = await c.req.parseBody();
+      userId = String(b['user_id'] ?? '').trim();
+      displayName = String(b['display_name'] ?? '').trim();
+      role = b['role'] === 'admin' ? 'admin' : 'member';
+      allowedWorkspaces = parseCommaList(b['allowed_workspaces']);
+      arbiterId = String(b['l2_arbiter_user_id'] ?? 'u_admin').trim();
+    }
+
+    engine.controlDb.upsertUser({
+      user_id: userId,
+      display_name: displayName,
+      role,
+      allowed_workspaces_json: JSON.stringify(allowedWorkspaces),
+      l2_arbiter_user_id: arbiterId,
+      status: 'ACTIVE',
+      created_at: new Date().toISOString(),
+    });
+
+    return respondOrRedirect(
+      c,
+      { status: 'SAVED', user_id: userId },
+      `成员 ${userId} (${displayName}) 已保存`,
+      201,
+    );
+  });
+
+  app.post('/users/:userId/status', async (c) => {
+    const userId = c.req.param('userId');
+    const body = await c.req.parseBody();
+    const nextStatus = body['status'] === 'DISABLED' ? 'DISABLED' : 'ACTIVE';
+    const user = engine.controlDb.db
+      .prepare('SELECT user_id FROM users WHERE user_id = ?')
+      .get(userId) as { user_id: string } | undefined;
+    if (!user) {
+      return respondError(c, { error: 'User not found' }, '成员不存在', 404);
+    }
+    engine.controlDb.db
+      .prepare('UPDATE users SET status = ? WHERE user_id = ?')
+      .run(nextStatus, userId);
+    return respondOrRedirect(
+      c,
+      { user_id: userId, status: nextStatus },
+      `成员 ${userId} 状态已切换为 ${nextStatus}`,
+    );
+  });
+
+  app.post('/credentials', async (c) => {
+    const isJson = (c.req.header('content-type') ?? '').includes('application/json');
+    let clientId: string;
+    let userId: string;
+    let label: string;
+    let allowedAudiences: Audience[];
+    let workspaceWhitelist: string[] | null;
+    let canCurate: boolean;
+    let rateLimitRpm = 60;
+    let dailyWriteQuota = 300;
+
+    if (isJson) {
+      const body = await c.req.json<{
+        client_id: string;
+        user_id: string;
+        label: string;
+        allowed_audiences: Audience[];
+        workspace_whitelist?: string[] | null;
+        can_curate?: boolean;
+        rate_limit_rpm?: number;
+        daily_write_quota?: number;
+      }>();
+      clientId = body.client_id;
+      userId = body.user_id;
+      label = body.label;
+      allowedAudiences = body.allowed_audiences;
+      workspaceWhitelist = body.workspace_whitelist ?? null;
+      canCurate = Boolean(body.can_curate);
+      rateLimitRpm = body.rate_limit_rpm ?? 60;
+      dailyWriteQuota = body.daily_write_quota ?? 300;
+    } else {
+      const b = await c.req.parseBody({ all: true });
+      const pickFirst = (v: unknown): string => (Array.isArray(v) ? String(v[0] ?? '') : String(v ?? ''));
+      const pickList = (v: unknown): string[] => {
+        const items = Array.isArray(v) ? v : v !== undefined ? [v] : [];
+        return items
+          .flatMap((item) => String(item).split(','))
+          .map((s) => s.trim())
+          .filter(Boolean);
+      };
+      clientId = pickFirst(b['client_id']).trim();
+      userId = pickFirst(b['user_id']).trim();
+      label = pickFirst(b['label']).trim();
+      const validAudiences = new Set<Audience>(['private', 'family', 'workspace']);
+      allowedAudiences = pickList(b['allowed_audiences']).filter((a): a is Audience =>
+        validAudiences.has(a as Audience),
+      );
+      if (allowedAudiences.length === 0) {
+        return respondError(
+          c,
+          { error: 'At least one allowed audience is required' },
+          '请至少勾选一个允许访问的空间',
+          400,
+        );
+      }
+      const wlList = pickList(b['workspace_whitelist']);
+      workspaceWhitelist = wlList.length > 0 ? wlList : null;
+      canCurate = pickFirst(b['can_curate']) === 'true';
+      rateLimitRpm = clampInt(pickFirst(b['rate_limit_rpm']), 60, 1, 600);
+      dailyWriteQuota = clampInt(pickFirst(b['daily_write_quota']), 300, 1, 10000);
+    }
+
+    const rawToken = generateBearerToken();
+    engine.controlDb.upsertClientCredential({
+      client_id: clientId,
+      user_id: userId,
+      label,
+      auth_type: 'bearer',
+      secret_hash: hashBearerToken(rawToken),
+      allowed_audiences_json: JSON.stringify(allowedAudiences),
+      workspace_whitelist_json: workspaceWhitelist === null ? null : JSON.stringify(workspaceWhitelist),
+      can_curate: canCurate ? 1 : 0,
+      rate_limit_rpm: rateLimitRpm,
+      daily_write_quota: dailyWriteQuota,
+      revoked_at: null,
+      created_at: new Date().toISOString(),
+    });
+    return respondOrRedirect(
+      c,
+      { client_id: clientId, bearer_token: rawToken },
+      `凭证 ${clientId} 已签发`,
+      201,
+      { minted: rawToken, minted_client: clientId },
+    );
+  });
+
+  app.post('/credentials/:clientId/rotate', (c) => {
+    const clientId = c.req.param('clientId');
+    const existing = engine.controlDb.db
+      .prepare('SELECT * FROM client_credentials WHERE client_id = ?')
+      .get(clientId) as ClientCredentialRow | undefined;
+    if (!existing) {
+      return respondError(c, { error: 'Credential not found' }, '凭证不存在', 404);
+    }
+    const rawToken = generateBearerToken();
+    engine.controlDb.db
+      .prepare('UPDATE client_credentials SET secret_hash = ?, revoked_at = NULL WHERE client_id = ?')
+      .run(hashBearerToken(rawToken), clientId);
+    return respondOrRedirect(
+      c,
+      { client_id: clientId, bearer_token: rawToken },
+      `凭证 ${clientId} 已轮换并重新启用`,
+      200,
+      { minted: rawToken, minted_client: clientId },
+    );
+  });
+
+  app.post('/credentials/:clientId/revoke', (c) => {
+    const clientId = c.req.param('clientId');
+    engine.controlDb.db
+      .prepare('UPDATE client_credentials SET revoked_at = ? WHERE client_id = ?')
+      .run(new Date().toISOString(), clientId);
+    return respondOrRedirect(
+      c,
+      { status: 'REVOKED', client_id: clientId },
+      `凭证 ${clientId} 已吊销`,
+    );
+  });
+
+  app.post('/batches/:batchId/rollback', (c) => {
+    const batchId = c.req.param('batchId');
+    const result = engine.rollbackBatch(batchId);
+    return respondOrRedirect(
+      c,
+      { status: 'ROLLED_BACK', batch_id: batchId, ...result },
+      `批次 ${batchId} 已逆序回滚（${result.revertedShas.length} 个提交）`,
+    );
+  });
+
+  app.post('/ops/reconcile', (c) => {
+    const res = rebuildIndex(engine.paths.root);
+    return respondOrRedirect(
+      c,
+      { status: 'RECONCILED', ...res },
+      `索引重建完成：归档 ${res.entriesIndexed} 条，流水 ${res.capturesIndexed} 条`,
+    );
+  });
+
+  app.post('/ops/patrol', async (c) => {
+    const res = await runMaintenancePatrol(engine);
+    const msg =
+      res.alerts.length === 0
+        ? `巡检完成：无异常告警（压实分片 ${res.compactedMonths.length} 个）`
+        : `巡检发现 ${res.alerts.length} 条告警：${res.alerts.map((a) => a.title).join('；')}`;
+    return respondOrRedirect(c, { status: 'PATROL_DONE', ...res }, msg);
+  });
+}
