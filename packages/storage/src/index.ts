@@ -1,3 +1,4 @@
+export { ulid as generateUlid } from 'ulid';
 export * from './cas-store.js';
 export * from './control-db.js';
 export * from './fts-segmenter.js';

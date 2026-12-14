@@ -5,8 +5,8 @@
 | 阶段 | 核心交付 | 完成标志 |
 |---|---|---|
 | **Step 1：底座**（已完成） | `schema` 六工具契约与错误码；`crypto` 密钥环与 L3 检测；`storage` 双 SQLite DDL、Git 原子提交、JSONL 月分片压实、CAS 附件、中文预分词与 `reconcile` | 底座单元测试全绿，支持删除 `index.sqlite` 无损重建 |
-| **Step 2：内核与不变量**（下一步） | `core` 完整规则引擎、RBAC+凭证求值、L2 熔断与 `SessionEchoCache`、实体动态切片、三层召回、批次配额与回滚；`eval` 10 条不变量测试 | 接入网络前 **INV-01 ~ INV-10 100% 全绿** |
-| **Step 3：服务组装与部署** | `apps/server` 挂载 `/mcp`、Bearer 网关、`/api/attachments`、Hono SSR Admin UI、守护巡检与 Webhook；Caddy/systemd/Restic 上线并开启 `dry_run=true` | 生产环境稳定运行，上线当天完成 P1 创世导入与 P8 逃生包冷备 |
+| **Step 2：内核与不变量**（已完成） | `core` 完整规则引擎、RBAC+凭证求值、L2 熔断与 `SessionEchoCache`、实体动态切片、三层召回、批次配额与回滚；`eval` 10 条不变量测试 | 接入网络前 **INV-01 ~ INV-10 100% 全绿** |
+| **Step 3：服务组装与部署**（下一步） | `apps/server` 挂载 `/mcp`、Bearer 网关、`/api/attachments`、Hono SSR Admin UI、守护巡检与 Webhook；Caddy/systemd/Restic 上线并开启 `dry_run=true` | 生产环境稳定运行，上线当天完成 P1 创世导入与 P8 逃生包冷备 |
 | **Step 4：种子、20 题与转正** | `packages/eval` 15 归档 + 2 流水种子集、20 题跨模型回归运行器（Q01–Q20）、各端 Skill 编译脚本；连续 14 天 `dry_run` 观察 | 满足转正四项硬指标后将 `auto_archive_dry_run` 切为 `false` |
 
 ## 2. Dry-Run 转正四项硬指标（满 14 天全满足）

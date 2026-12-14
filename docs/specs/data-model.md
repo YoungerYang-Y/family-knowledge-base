@@ -1,6 +1,6 @@
 # 内容模型、生命周期与治理规则
 
-> **所属模块**：`@fkb/schema`、`@fkb/core` | **当前状态**：`EntryFrontmatterSchema` 已落地；确定性规则引擎待 Step 2 实现
+> **所属模块**：`@fkb/schema`、`@fkb/core` | **当前状态**：Step 2 已全部落地（`EntryFrontmatterSchema`、L2 熔断检测与确定性规则引擎均含单测）
 
 ## 1. 核心维度与 Frontmatter 契约
 

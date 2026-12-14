@@ -1,6 +1,6 @@
 # 安全不变量与纵深防线
 
-> **所属模块**：`@fkb/crypto`、`@fkb/core`、`@fkb/eval` | **当前状态**：`VaultKeyring`、`detectL3Violation`（含 P2）与 `canAccessSpace` 已落地；10 条全链路不变量测试待 Step 2 实现
+> **所属模块**：`@fkb/crypto`、`@fkb/core`、`@fkb/eval` | **当前状态**：Step 2 已全部落地，**INV-01 ~ INV-10 自动化测试 100% 全绿**
 
 ## 1. 十条硬不变量（INV-01 ~ INV-10）
 
