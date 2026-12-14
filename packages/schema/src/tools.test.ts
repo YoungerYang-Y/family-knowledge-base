@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest';
+import { FkbError, FkbErrorCodeEnum } from './errors.js';
+import {
+  CaptureInputSchema,
+  ContextInputSchema,
+  GetInputSchema,
+  MCP_TOOL_NAMES,
+  ProposeInputSchema,
+  RequestAccessInputSchema,
+  SearchInputSchema,
+} from './tools.js';
+
+const validFrontmatter = {
+  id: '01J00000000000000000000004',
+  version: 2,
+  stage: 'archived' as const,
+  sensitivity: 'L1' as const,
+  importance: 'routine' as const,
+  audience: 'family' as const,
+  created_by: 'u_admin',
+  updated_by: 'u_admin',
+  type: 'fact' as const,
+  domain: 'home',
+  recorded_at: '2026-12-13T10:00:00+08:00',
+  valid_from: '2026-12-13T10:00:00+08:00',
+  source: { user_id: 'u_admin', client_id: 'c_admin_daily' },
+  stub_title: '扫地机器人型号',
+};
+
+describe('MCP 6-tool contracts & errors', () => {
+  it('enforces exactly 6 MCP tool names', () => {
+    expect(MCP_TOOL_NAMES).toHaveLength(6);
+    expect(MCP_TOOL_NAMES).toEqual([
+      'context',
+      'search',
+      'get',
+      'capture',
+      'propose',
+      'request_access',
+    ]);
+  });
+
+  it('validates context, search, get, capture, and request_access inputs', () => {
+    expect(ContextInputSchema.parse({})).toEqual({ include_domain_pack: false });
+    expect(SearchInputSchema.parse({ query: '定制柜' }).limit).toBe(10);
+    expect(SearchInputSchema.safeParse({ query: 'x', limit: 21 }).success).toBe(false);
+
+    expect(
+      GetInputSchema.safeParse({ ids: ['01J00000000000000000000001'] }).success,
+    ).toBe(true);
+    expect(GetInputSchema.safeParse({ ids: [] }).success).toBe(false);
+
+    expect(
+      CaptureInputSchema.parse({
+        content: '电工已通电',
+        domain: 'home',
+        idempotency_key: 'sess-001',
+      }).kind,
+    ).toBe('note');
+
+    expect(
+      RequestAccessInputSchema.safeParse({
+        mode: 'consume',
+        target_ids: ['01J00000000000000000000011'],
+        intent: '查询布洛芬剂量',
+        idempotency_key: 'req-001',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('requires target_id and base_version for non-create propose actions and caps change_summary', () => {
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'create',
+        frontmatter: validFrontmatter,
+        body: 'Roborock G20S',
+        change_summary: '归档扫地机器人型号',
+        idempotency_key: 'prop-1',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'supersede',
+        frontmatter: validFrontmatter,
+        body: 'Roborock G20S',
+        change_summary: '更新型号',
+        idempotency_key: 'prop-2',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'create',
+        frontmatter: validFrontmatter,
+        body: 'Roborock G20S',
+        change_summary: '超长摘要'.repeat(25),
+        idempotency_key: 'prop-3',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('constructs structured FkbError payloads', () => {
+    const err = new FkbError('ERR_L3_RAW_FORBIDDEN', 'L3 raw secret detected', {
+      rule: 'BANK_CARD_PAN',
+    });
+    expect(FkbErrorCodeEnum.parse(err.code)).toBe('ERR_L3_RAW_FORBIDDEN');
+    expect(err.toPayload()).toEqual({
+      code: 'ERR_L3_RAW_FORBIDDEN',
+      message: 'L3 raw secret detected',
+      details: { rule: 'BANK_CARD_PAN' },
+    });
+  });
+});

@@ -1,6 +1,6 @@
 # 存储层 Schema 与物理文件格式规范
 
-> **所属模块**：`@fkb/storage` | **当前状态**：`fts-segmenter` 已落地；双 SQLite / Git / JSONL / CAS 待 Step 1 实现
+> **所属模块**：`@fkb/storage` | **当前状态**：Step 1 已全部落地（双 SQLite / Git 事务 / `vault_l2` / 月分片 JSONL 与哈希链审计 / CAS / `fts-segmenter` / `rebuildIndex` 及 CLI）
 
 本规范定义 `/var/lib/fkb` 下双 SQLite 数据库的精确 DDL，以及 Git Markdown、`age` 密文文件、月分片 JSONL 与 CAS 附件的落盘格式契约。
 

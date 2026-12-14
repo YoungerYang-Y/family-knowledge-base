@@ -84,4 +84,14 @@ describe('EntryFrontmatterSchema', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('rejects path-traversal characters in owner_id and actor fields', () => {
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        audience: 'private',
+        owner_id: '../family',
+      }).success,
+    ).toBe(false);
+  });
 });

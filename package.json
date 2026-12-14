@@ -10,7 +10,8 @@
     "typecheck": "pnpm build && tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "pnpm -r exec rm -rf dist tsconfig.tsbuildinfo"
+    "clean": "pnpm -r exec rm -rf dist tsconfig.tsbuildinfo",
+    "fkb:reconcile": "node apps/server/dist/cli/reconcile.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -63,6 +63,8 @@ export const L3PointerExtSchema = z.object({
 });
 export type L3PointerExt = z.infer<typeof L3PointerExtSchema>;
 
+const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+
 const EntryFrontmatterBaseSchema = z.object({
   id: z.string().ulid(),
   version: z.number().int().min(1),
@@ -71,9 +73,9 @@ const EntryFrontmatterBaseSchema = z.object({
   sensitivity: SensitivityEnum,
   importance: ImportanceEnum,
   audience: AudienceEnum,
-  owner_id: z.string().min(1).optional(),
-  created_by: z.string().min(1),
-  updated_by: z.string().min(1),
+  owner_id: SafeActorIdSchema.optional(),
+  created_by: SafeActorIdSchema,
+  updated_by: SafeActorIdSchema,
   type: EntryTypeEnum,
   is_calibration: z.boolean().default(false),
   is_redline: z.boolean().default(false),
@@ -84,8 +86,8 @@ const EntryFrontmatterBaseSchema = z.object({
   valid_from: z.string().datetime({ offset: true }),
   valid_until: z.string().datetime({ offset: true }).optional(),
   source: z.object({
-    user_id: z.string().min(1),
-    client_id: z.string().min(1),
+    user_id: SafeActorIdSchema,
+    client_id: SafeActorIdSchema,
     capture_ids: z.array(z.string().ulid()).default([]),
     session_ref: z.string().optional(),
   }),
@@ -135,6 +137,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   }
 
   // Discriminated ext validation by sensitivity × type
+  // Note: L2 Git stubs omit ext (sealed in vault_l2), so ext is optional when sensitivity === 'L2'.
   if (data.sensitivity === 'L3_POINTER') {
     const parsed = L3PointerExtSchema.safeParse(data.ext);
     if (!parsed.success) {
@@ -142,7 +145,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
         ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
       }
     }
-  } else if (data.type === 'goal') {
+  } else if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     const parsed = GoalExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
@@ -154,7 +157,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   if (data.sensitivity === 'L3_POINTER') {
     return { ...data, ext: L3PointerExtSchema.parse(data.ext) };
   }
-  if (data.type === 'goal') {
+  if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     return { ...data, ext: GoalExtSchema.parse(data.ext) };
   }
   return data;
