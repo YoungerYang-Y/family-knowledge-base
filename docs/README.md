@@ -47,6 +47,7 @@
 - [step-1-foundation.md](./plans/step-1-foundation.md) — Step 1 底座（已完成）
 - [step-2-core.md](./plans/step-2-core.md) — Step 2 核心引擎与 10 条安全不变量（已完成）
 - [step-3-server.md](./plans/step-3-server.md) — Step 3 服务组装、管理面与运维 CLI（已完成）
+- [step-4-eval.md](./plans/step-4-eval.md) — Step 4 15+2 种子归档集与 Q01–Q20 跨模型回归运行器（已完成）
 - [v1.1-resilience-patches.md](./plans/v1.1-resilience-patches.md) — v1.1 韧性补丁（P1–P8）落点与状态追踪
 
 ### 运维与接入手册（`runbooks/`）
