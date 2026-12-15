@@ -22,6 +22,7 @@ import {
 import { rowToFrontmatter } from './archive.js';
 import { canAccessSpace, type AuthContext } from './authz.js';
 import { evaluateObservationAtRead } from './observations.js';
+import { matchesRecentText, normalizeTerm, searchQueries } from './search-query.js';
 import { SessionEchoCache } from './session-echo.js';
 import {
   createTimelineCache,
@@ -37,6 +38,7 @@ import {
 import { wrapAuthoredData, wrapUntrustedData } from './untrusted.js';
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+const MAX_ONE_HOP_RESULTS = 8;
 
 function parseOrThrow<T>(
   schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false; error: { issues: Array<{ message: string }> } } },
@@ -623,7 +625,7 @@ export function searchEntries(
   now: Date,
 ): SearchOutput {
   const input = parseOrThrow(SearchInputSchema, rawInput);
-  const queryLower = input.query.trim().toLowerCase();
+  const queries = searchQueries(input.query);
   const asOfIso = input.as_of ?? now.toISOString();
   const asOfMs = Date.parse(asOfIso);
   const occurredAfterMs =
@@ -631,9 +633,6 @@ export function searchEntries(
   const occurredBeforeMs =
     input.occurred_before !== undefined ? Date.parse(input.occurred_before) : undefined;
   const hasEventFilter = occurredAfterMs !== undefined || occurredBeforeMs !== undefined;
-  const normalizedFilterTag = input.tag
-    ? input.tag.replace(/^#+/, '').trim().toLowerCase()
-    : undefined;
 
   const matchesEventWindow = (occurredAt?: string | null): boolean => {
     if (!hasEventFilter) return true;
@@ -648,15 +647,23 @@ export function searchEntries(
   const matchesMetadataFilters = (fm: EntryFrontmatter): boolean => {
     if (input.domain && fm.domain !== input.domain) return false;
     if (input.types && !input.types.includes(fm.type)) return false;
-    if (normalizedFilterTag && !(fm.tags ?? []).includes(normalizedFilterTag)) return false;
+    if (input.tag && !(fm.tags ?? []).includes(input.tag)) return false;
     return matchesEventWindow(fm.occurred_at);
   };
 
   const candidates: InternalSearchCandidate[] = [];
 
-  if (!input.unconsolidated_only) {
-    const scope = searchScope(ctx);
-    const match = buildSafeFtsMatchQuery(input.query);
+  // 各轮共用同一时间轴与可见集合。归档独立回退，最后才合并流水和会话回显。
+  const scope = searchScope(ctx);
+  const allMeta = input.unconsolidated_only ? [] : indexDb.db
+    .prepare(`SELECT m.* FROM entries_meta m WHERE ${scope.sql} ORDER BY m.id`)
+    .all(...scope.params) as EntryMetaRow[];
+  const visibleMeta = allMeta.filter((row) => formatVisibleSpaceFilter(ctx, row));
+  const timelineCache = createTimelineCache(indexDb, !input.unconsolidated_only, allMeta);
+  for (const [round, queryLower] of queries.entries()) {
+    if (input.unconsolidated_only || candidates.length > 0) break;
+    const matchesAlias = (alias: string) => normalizeTerm(alias) === queryLower;
+    const match = buildSafeFtsMatchQuery(queryLower);
 
     const ftsRankById = new Map<string, number>();
     if (match) {
@@ -673,20 +680,11 @@ export function searchEntries(
 
     const histRankByKey = new Map<string, number>();
     if (match) {
-      for (const hit of indexDb.searchHistoryFts(input.query)) {
+      for (const hit of indexDb.searchHistoryFts(queryLower)) {
         histRankByKey.set(`${hit.entry_id}:${hit.version}`, hit.rank);
       }
     }
 
-    const allMeta = indexDb.db
-      .prepare(`SELECT m.* FROM entries_meta m WHERE ${scope.sql}`)
-      .all(...scope.params) as EntryMetaRow[];
-
-    const visibleMeta = allMeta.filter((row) => formatVisibleSpaceFilter(ctx, row));
-    const timelineCache = createTimelineCache(indexDb, true, allMeta);
-
-    // Also inspect visible entries outside domain/tag/type filters ONLY when checking predecessor chains?
-    // No: predecessors must also pass space filter; if an entry matches old terms, we resolve its successor.
     const visibleSupersededById = (supersededById?: string): string | undefined => {
       if (!supersededById) return undefined;
       const target = getCachedEntryMeta(indexDb, supersededById, timelineCache);
@@ -779,7 +777,7 @@ export function searchEntries(
               if (queryLower.length > 0) {
                 const ftsHit = ftsRankById.get(row.id) ?? histRankByKey.get(`${row.id}:${eff.version}`);
                 const aliasHit =
-                  fm.aliases.some((a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase())) ||
+                  fm.aliases.some(matchesAlias) ||
                   (fm.tags ?? []).some((t) => t.toLowerCase() === queryLower);
                 if (ftsHit !== undefined || aliasHit) {
                   for (const srcId of [
@@ -806,11 +804,7 @@ export function searchEntries(
 
           effectiveEntries.set(row.id, eff);
           if (matchesMetadataFilters(fm)) {
-            const exactAliasHit =
-              queryLower.length > 0 &&
-              fm.aliases.some(
-                (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-              );
+            const exactAliasHit = queryLower.length > 0 && fm.aliases.some(matchesAlias);
             const exactTagHit =
               queryLower.length > 0 && (fm.tags ?? []).some((t) => t.toLowerCase() === queryLower);
             const ftsRank =
@@ -834,7 +828,10 @@ export function searchEntries(
               const score = (baseScore + aliasBonus) * decay;
 
               directMatchedIds.add(row.id);
-              if (fm.type === 'entity' && queryLower.length > 0) {
+              // 只对完整别名、标题或全文仅含实体名称的记录展开。段落提及与问句回退均不扩展。
+              if (round === 0 && fm.type === 'entity' && queryLower.length > 0 &&
+                  (exactAliasHit || normalizeTerm(fm.stub_title) === queryLower ||
+                    (eff.bodyPlain && normalizeTerm(eff.bodyPlain) === queryLower))) {
                 matchedEntityIds.add(row.id);
               }
 
@@ -860,9 +857,7 @@ export function searchEntries(
             const matchedPriorSameId = timeline.some((rev) => {
               if (rev.validity !== 'superseded') return false;
               const hRank = histRankByKey.get(`${row.id}:${rev.version}`);
-              const hAlias = rev.frontmatter.aliases.some(
-                (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-              );
+              const hAlias = rev.frontmatter.aliases.some(matchesAlias);
               return hRank !== undefined || hAlias;
             });
             if (matchedPriorSameId && !guidedTargets.has(row.id)) {
@@ -877,9 +872,7 @@ export function searchEntries(
           const matchedSuperseded = timeline.some((rev) => {
             if (rev.validity !== 'superseded') return false;
             const hRank = histRankByKey.get(`${row.id}:${rev.version}`) ?? ftsRankById.get(row.id);
-            const hAlias = rev.frontmatter.aliases.some(
-              (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-            );
+            const hAlias = rev.frontmatter.aliases.some(matchesAlias);
             return hRank !== undefined || hAlias;
           });
           if (matchedSuperseded) {
@@ -935,7 +928,9 @@ export function searchEntries(
             if (matchedEntityIds.has(target_id)) neighbors.add(source);
           }
         }
+        let hopCount = 0;
         for (const neighbor of visibleMeta) {
+          if (hopCount >= MAX_ONE_HOP_RESULTS) break;
           if (!neighbors.has(neighbor.id)) continue;
           if (directMatchedIds.has(neighbor.id)) continue;
           const eff = effectiveEntries.get(neighbor.id);
@@ -950,6 +945,7 @@ export function searchEntries(
           }
 
           const baseScore = 0.55;
+          hopCount++;
           const decay = eff.frontmatter.stage === 'frozen' ? 0.6 : 1.0;
           const score = baseScore * decay;
           directMatchedIds.add(neighbor.id);
@@ -993,11 +989,7 @@ export function searchEntries(
             obsStatus = obsEval.status;
           }
 
-          const exactAliasHit =
-            queryLower.length > 0 &&
-            fm.aliases.some(
-              (a) => a.toLowerCase() === queryLower || queryLower.includes(a.toLowerCase()),
-            );
+          const exactAliasHit = queryLower.length > 0 && fm.aliases.some(matchesAlias);
           const exactTagHit =
             queryLower.length > 0 && (fm.tags ?? []).some((t) => t.toLowerCase() === queryLower);
           const ftsRank =
@@ -1061,15 +1053,7 @@ export function searchEntries(
       }
       if (input.domain && cap.domain !== input.domain) continue;
       if (!matchesEventWindow(cap.occurred_at)) continue;
-      if (
-        queryLower.length > 0 &&
-        !cap.content_l1.toLowerCase().includes(queryLower) &&
-        !cap.domain.toLowerCase().includes(queryLower)
-      ) {
-        const terms = queryLower.split(/\s+/).filter((t) => t.length > 0);
-        const anyTermHit = terms.some((t) => cap.content_l1.toLowerCase().includes(t));
-        if (!anyTermHit) continue;
-      }
+      if (!matchesRecentText(queries, cap.content_l1, cap.domain)) continue;
 
       candidates.push({
         item: {
@@ -1114,13 +1098,7 @@ export function searchEntries(
         ) {
           continue;
         }
-        if (
-          queryLower.length > 0 &&
-          !echo.content.toLowerCase().includes(queryLower) &&
-          !echo.domain.toLowerCase().includes(queryLower)
-        ) {
-          continue;
-        }
+        if (!matchesRecentText(queries, echo.content, echo.domain)) continue;
         candidates.push({
           item: {
             id: echo.capture_id,

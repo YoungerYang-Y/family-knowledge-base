@@ -171,7 +171,7 @@ export const TagSchema = z
   .trim()
   .min(1)
   .max(32)
-  .transform((t) => t.replace(/^#+/, '').trim().toLowerCase())
+  .transform((t) => t.replace(/^(?:#\s*)+/, '').trim().toLowerCase())
   .refine((t) => t.length > 0 && t.length <= 32, 'tag must be 1-32 non-empty characters');
 
 const EntryFrontmatterBaseSchema = z.object({

@@ -12,7 +12,7 @@
 - **阶段（`stage`）**：`archived`、`frozen`（v1.1 P4 冷冻退热地图，红线禁冻）、`superseded`、`deprecated`、`deleted`。
 - **类型（`type`）**：`fact`、`preference`、`decision`、`ledger`、`goal`、`project`、`entity`、`procedure`。
 - **知识性质与发言主体（v1.2）**：可选 `knowledge_kind`（`assertion`、`reference`、`suggestion`、`observation`）与 `speaker_id`。旧条目缺省保留未知，不批量推断；禁止把 `suggestion`/`reference`/`observation` 标为 `decision`，禁止客户端自填确认、执行状态、衍生或作废时间戳等服务端治理字段。
-- **领域与主题标签（`domain` / `tags`）**：`domain` 保持单选，承担工作区权限隔离与域包加载边界；`tags` 为可选轻量主题标签数组（默认 `[]`，最多 5 个，自动去重、剥离前导 `#` 并规范化小写），用于跨领域横向主题聚合与检索，不进入热地图。
+- **领域与主题标签（`domain` / `tags`）**：`domain` 保持单选，承担工作区权限隔离与域包加载边界。`tags` 为可选轻量主题标签数组（最多 5 个，自动去重），用于横向主题聚合与检索，不进入热地图。写入和检索过滤统一去除前导 `#` 及其间空白，转为小写，重复校验不会再次改变标签值。
 - **双时间轴与事件时间**：`recorded_at`（记录时刻）、可选 `occurred_at`（事件发生时刻，未知留空不用 `recorded_at` 替代）、`valid_from` / `valid_until`（左闭右开有效区间，结束时间严格晚于开始时间）及服务端写入的 `deprecated_at`（`deprecated_at < valid_from` 区分生效前取消排期与生效后作废），统一采用带时区的 ISO 8601 字符串并按实际时刻比较。
 - **观察证据与关系类型（v1.3/v1.4）**：`relations[].rel` 支持 `belongs_to`、`blocks`、`relates_to`、`derived_from`、`contradicts`。`knowledge_kind="observation"` 仅限 `can_curate=true` 提交至单一 L1 空间，必须附带匹配当前有效版本与内容摘要的 `evidence[]`（`supports`/`contradicts`，禁正反双报、禁观察互证），服务端固定 `confidence="inferred"`、记录 `derived_by`/`derived_at` 与 `verified_sources`，按原始来源传递闭包计算 `proof_count`。
 - **结构化扩展（`ext`）**：按 `sensitivity × type` 判别校验：

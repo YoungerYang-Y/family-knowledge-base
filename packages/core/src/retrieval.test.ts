@@ -37,6 +37,108 @@ function add(overrides: Partial<EntryFrontmatter> = {}, body = 'needle'): EntryF
 beforeEach(() => { db = new IndexDatabase(':memory:'); echo = new SessionEchoCache(); serial = 0; });
 afterEach(() => { echo.clear(); db.close(); });
 
+describe('中文问句和高关联度实体', () => {
+  const lookup = (query: string, extra: Partial<SearchInput> = {}) =>
+    searchEntries(db, echo, ctx, { ...searchInput, query, trace: true, ...extra }, NOW);
+
+  function seedHub() {
+    const hub = add({ type: 'entity', aliases: ['FKB'], stub_title: '家庭知识库' }, '项目索引');
+    const relations: EntryFrontmatter['relations'] = [{ target_id: hub.id, rel: 'belongs_to' }];
+    for (let i = 0; i < 115; i++) add({ relations }, `无关资料 ${i}`);
+    const targets = [
+      add({ relations, type: 'project', stub_title: 'FKB 项目简介' }),
+      add({ relations, type: 'preference', stub_title: 'FKB 工程约束 Node 22' }),
+      add({ relations, type: 'procedure', stub_title: 'Node 模块说明' }),
+      add({ relations, stub_title: 'TypeScript', tags: ['typescript'] }),
+      add({ relations, type: 'goal', stub_title: 'FKB 目标', ext: { horizon: 'mid', status: 'active' } }),
+    ];
+    return { hub, targets };
+  }
+
+  it('不把英文标识符里的别名片段当作实体，单独查询全角别名仍能有限展开', () => {
+    const { hub } = seedHub();
+    for (const query of ['NonexistentFkbFixture20261215qyz', 'OtherFKB', 'FKB2']) {
+      expect(lookup(query).total).toBe(0);
+      expect(lookup(query, { include_history: true }).total).toBe(0);
+    }
+    const full = lookup('ＦＫＢ');
+    expect(full.results.some(x => x.id === hub.id)).toBe(true);
+    const hops = full.results.filter(x => x.trace?.matched_by.includes('entity_one_hop'));
+    expect(hops.length).toBeGreaterThan(0);
+    expect(hops.length).toBeLessThanOrEqual(8);
+    expect(full.total).toBeLessThanOrEqual(12);
+    expect(lookup('FKB 不存在的术语').total).toBe(0);
+  });
+
+  it('问句命中目标，复合查询不会把实体的无关邻居塞入候选', () => {
+    const { targets } = seedHub();
+    const queries = [
+      ['FKB 项目是做什么的？', 'FKB 项目'],
+      ['FKB 对 Node 和服务端有哪些约束？', 'FKB Node'],
+      ['Node 模块应该如何组织？', 'Node 模块'],
+      ['TypeScript 的编码规范是什么？', 'TypeScript'],
+      ['FKB 当前的目标是什么？', 'FKB 目标'],
+    ];
+    for (const [i, questions] of queries.entries()) {
+      for (const query of questions) {
+        const hit = lookup(query);
+        expect(hit.results[0]?.id, query).toBe(targets[i]!.id);
+        expect(hit.total, query).toBeLessThanOrEqual(2);
+        expect(hit.results.some(x => x.snippet.includes('无关资料'))).toBe(false);
+      }
+    }
+  });
+
+  it('问句回退只在可见范围内选择，保留过滤条件，不退化为空查询', () => {
+    const target = add({ tags: ['分词'] }, '白卡纸放在楼梯柜');
+    add({ audience: 'private', owner_id: 'other' }, '新买的白卡纸放在哪里');
+    const question = '新买的白卡纸放在哪里？';
+    expect(lookup(question).results[0]?.id).toBe(target.id);
+    expect(lookup(question, { tag: '其他' }).total).toBe(0);
+    expect(lookup(question, { types: ['project'] }).total).toBe(0);
+    expect(lookup('是什么？').total).toBe(0);
+    expect(lookup('???').total).toBe(0);
+    expect(lookup('').results[0]?.id).toBe(target.id);
+  });
+
+  it('流水的部分词命中不能截断归档问句回退，三路都兼容全角文本', () => {
+    const target = add({ stub_title: 'FKB 工程约束 Node 22' });
+    const item = {
+      user_id: 'reader', client_id: 'client', audience: 'family' as const,
+      domain: 'home', recorded_at: NOW.toISOString(),
+    };
+    const captureId = '01J00000000000000000000901';
+    const echoId = '01J00000000000000000000902';
+    db.upsertCaptureRecent({ ...item, id: captureId, owner_id: null, kind: 'note', content_l1: 'FKB 项目说明 Ｖｕｅ' });
+    echo.put({ ...item, capture_id: echoId, content: 'Ｖｕｅ 临时回显' }, NOW.getTime());
+    const opts = { include_recent_captures: true };
+    expect(lookup('FKB 对 Node 和服务端有哪些约束？', opts).results.map(x => x.id)).toEqual([target.id]);
+    expect(lookup('Vue', opts).results.map(x => x.id)).toEqual([echoId, captureId]);
+    expect(lookup('Ｖｕｅ', { unconsolidated_only: true }).results.map(x => x.id)).toEqual([captureId]);
+  });
+
+  it('不会用包含单个常用字的无关流水代替问句的主题', () => {
+    db.upsertCaptureRecent({
+      id: '01J00000000000000000000903', user_id: 'reader', client_id: 'client', audience: 'family',
+      owner_id: null, domain: 'home', kind: 'note', content_l1: '新买的吐司', recorded_at: NOW.toISOString(),
+    });
+    expect(lookup('新买的白卡纸放在哪里？', { include_recent_captures: true }).total).toBe(0);
+  });
+
+  it('保留中文问句的主题词，避免把否定和未知技术名称丢掉', () => {
+    const paper = add({ stub_title: '纸模材料' }, '白卡纸');
+    const wall = add({ stub_title: '电视墙冬衣柜' }, '定稿');
+    const budget = add({ stub_title: '定制预算' });
+    const fkb = add({ type: 'entity', aliases: ['FKB'] }, 'FKB Node');
+    expect(lookup('娃做纸模用什么纸？').results[0]?.id).toBe(paper.id);
+    expect(lookup('家里电视墙高柜最终定的高度上限和电视尺寸是多少？').results[0]?.id).toBe(wall.id);
+    expect(lookup('我们家的装修预算是多少？').results[0]?.id).toBe(budget.id);
+    for (const query of ['FKB 的 NonexistentTool 是什么？', 'FKB 不支持 Node 吗？']) {
+      expect(lookup(query).results.map(x => x.id)).not.toContain(fkb.id);
+    }
+  });
+});
+
 describe('检索在召回前执行过滤', () => {
   it.each(['domain', 'type', 'private', 'workspace', 'stage'] as const)('超过50条 %s 干扰项不会挤掉可见目标', (kind) => {
     for (let i = 0; i < 60; i++) {

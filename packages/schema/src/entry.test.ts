@@ -25,6 +25,12 @@ describe('EntryFrontmatterSchema', () => {
     expect(parsed.confidence).toBe('verified');
   });
 
+  it('keeps tag normalization stable when MCP and core validate the same entry', () => {
+    const parsed = EntryFrontmatterSchema.parse({ ...baseEntry, tags: ['# #周末', '周末', '## HOME'] });
+    expect(parsed.tags).toEqual(['周末', 'home']);
+    expect(EntryFrontmatterSchema.parse(parsed)).toEqual(parsed);
+  });
+
   it('requires owner_id only when audience is private', () => {
     expect(
       EntryFrontmatterSchema.safeParse({ ...baseEntry, audience: 'private' }).success,

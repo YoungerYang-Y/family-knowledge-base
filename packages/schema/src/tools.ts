@@ -192,7 +192,7 @@ export const SearchInputSchema = z
   .object({
     query: z.string().max(500),
     domain: DomainSchema.optional(),
-    tag: z.string().trim().min(1).max(32).optional(),
+    tag: TagSchema.optional(),
     types: z.array(EntryTypeEnum).max(8).optional(),
     include_recent_captures: z.boolean().default(false),
     unconsolidated_only: z.boolean().default(false),
