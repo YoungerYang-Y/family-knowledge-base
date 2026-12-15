@@ -27,6 +27,8 @@ export interface ProposalRoutingInput {
   stewardBatchCount: number;
   /** Number of auto-commits by this client in the last 24h (for steward quota P5). */
   steward24hCount: number;
+  /** True when an observation proposal includes counter-evidence or conflicts with a confirmed record. */
+  hasObservationConflict?: boolean;
 }
 
 export type ProposalRouteDecision =
@@ -58,14 +60,24 @@ export function assertValidCodingScope(frontmatter: EntryFrontmatter): void {
  * Strict priority order:
  * 1. L2 involved (new or existing) -> SENSITIVITY_FUSE
  * 2. Destructive (deprecate / merge_entity) -> DESTRUCTIVE
- * 3. Cross-member modification of decision or high/critical fact -> CONFLICT
+ * 3. Cross-member modification of decision/high fact OR contested observation -> CONFLICT
  * 4. importance !== 'routine' or is_calibration -> HIGH_IMPORTANCE
- * 5. Steward quota exceeded (batch >= 8 or 24h >= 12) -> QUOTA_CIRCUIT_BREAK (P5)
- * 6. dry_run === true -> DRY_RUN_AUTO
- * 7. Otherwise -> AUTO_COMMIT
+ * 5. Decision creation/modification/supersession -> DECISION_CONFIRM (v1.2)
+ * 6. Steward quota exceeded (batch >= 8 or 24h >= 12) -> QUOTA_CIRCUIT_BREAK (P5)
+ * 7. dry_run === true -> DRY_RUN_AUTO
+ * 8. Otherwise -> AUTO_COMMIT
  */
 export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRouteDecision {
-  const { ctx, action, frontmatter, existing, dryRun, stewardBatchCount, steward24hCount } = input;
+  const {
+    ctx,
+    action,
+    frontmatter,
+    existing,
+    dryRun,
+    stewardBatchCount,
+    steward24hCount,
+    hasObservationConflict,
+  } = input;
 
   // P4: Redline entries can never be frozen
   if (action === 'freeze' && (frontmatter.is_redline || existing?.is_redline)) {
@@ -93,7 +105,17 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
     };
   }
 
-  // 3. Cross-member modification of decision or high/critical fact -> CONFLICT
+  // 3. Cross-member modification of decision or high/critical fact, or contested observation -> CONFLICT
+  if (
+    frontmatter.knowledge_kind === 'observation' &&
+    (hasObservationConflict || frontmatter.evidence?.some((e) => e.role === 'contradicts'))
+  ) {
+    return {
+      kind: 'QUEUE',
+      exceptionType: 'CONFLICT',
+      reason: 'Observation with counter-evidence or confirmed-record conflict requires confirmation',
+    };
+  }
   if (existing && existing.updated_by !== ctx.user.user_id) {
     const isDecisionOrHighFact =
       existing.type === 'decision' ||
@@ -124,7 +146,16 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
     };
   }
 
-  // 5. Steward quota circuit breaker (P5)
+  // 5. All decision creation, modification, or supersession -> DECISION_CONFIRM (v1.2)
+  if (frontmatter.type === 'decision' || existing?.type === 'decision') {
+    return {
+      kind: 'QUEUE',
+      exceptionType: 'DECISION_CONFIRM',
+      reason: 'All decision changes require explicit human confirmation',
+    };
+  }
+
+  // 6. Steward quota circuit breaker (P5)
   if (ctx.client.can_curate) {
     if (stewardBatchCount >= STEWARD_MAX_PER_BATCH || steward24hCount >= STEWARD_MAX_PER_24H) {
       return {

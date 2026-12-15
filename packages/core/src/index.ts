@@ -1,6 +1,10 @@
 export * from './authz.js';
+export { rowToFrontmatter, rowToFrontmatterFromIndex } from './archive.js';
 export * from './engine.js';
 export * from './l2-detector.js';
+export * from './observations.js';
+export * from './retrieval.js';
 export * from './rules-engine.js';
 export * from './session-echo.js';
+export * from './temporal.js';
 export * from './untrusted.js';
