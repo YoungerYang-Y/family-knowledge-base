@@ -117,7 +117,7 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
 
     const proposalsRaw = engine.controlDb.listPendingProposals().filter(canSeeProposal);
     const proposalPreviews = await Promise.all(
-      proposalsRaw.map((p) => renderProposalPreview(engine, p, viewerCtx)),
+      proposalsRaw.map((p) => renderProposalPreview(engine, p, viewerCtx, timelineCache)),
     );
     // 解密预览存在异步间隔，输出摘要和计数前再次核实来源仍可读。
     const proposals = proposalsRaw
@@ -125,7 +125,7 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
       .filter(({ row }) => canSeeProposal(row));
 
     const resolvedProposals = engine.controlDb
-      .listResolvedProposals()
+      .listResolvedProposals(500)
       .filter(canSeeProposal)
       .slice(0, 200);
 

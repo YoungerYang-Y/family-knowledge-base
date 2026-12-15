@@ -8,7 +8,7 @@ import { CasAttachmentStore, rebuildIndex, resolveDataPaths } from '@fkb/storage
 import { serve } from '@hono/node-server';
 import { Hono, type Context } from 'hono';
 import { createAdminApp } from './admin-app.js';
-import { ingestAttachment } from './attachments.js';
+import { ingestAttachment, parseBoundedAttachmentUpload } from './attachments.js';
 import {
   authenticateBearer,
   SlidingWindowLimiter,
@@ -76,21 +76,15 @@ export function createPublicApp(opts: PublicAppOptions): Hono {
     if (!auth.ok) return auth.response;
 
     try {
-      const form = await c.req.parseBody();
-      const file = form['file'];
-      if (!(file instanceof File)) {
-        throw new FkbError('ERR_INVALID_ARGUMENT', 'Missing multipart field "file"');
-      }
-      const content = Buffer.from(await file.arrayBuffer());
-      const stored = ingestAttachment(casStore, {
-        filename: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        content,
-      });
+      const upload = await parseBoundedAttachmentUpload(c.req.raw);
+      const stored = ingestAttachment(casStore, upload);
       return c.json(stored, 201);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+        const isTooLarge = Boolean(
+          err.details && typeof err.details === 'object' && (err.details as { tooLarge?: boolean }).tooLarge,
+        );
+        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : isTooLarge ? 413 : 400;
         return c.json(err.toPayload(), status);
       }
       return c.json({ code: 'ERR_INVALID_ARGUMENT', message: 'Failed to process attachment' }, 400);

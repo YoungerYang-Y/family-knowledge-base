@@ -3,6 +3,62 @@ import { FkbError } from '@fkb/schema';
 import type { CasAttachmentStore, CasStoreResult } from '@fkb/storage';
 
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_ATTACHMENT_MULTIPART_BYTES = MAX_ATTACHMENT_BYTES + 256 * 1024; // 20 MB + multipart boundary overhead
+
+/**
+ * 流式读取并校验 multipart 附件请求体上限，防止超大请求在进入 20MB 业务校验前撑爆 2C2G 堆内存。
+ */
+export async function parseBoundedAttachmentUpload(
+  rawRequest: Request,
+  maxMultipartBytes = MAX_ATTACHMENT_MULTIPART_BYTES,
+): Promise<AttachmentUploadInput> {
+  const rawContentLength = rawRequest.headers.get('content-length');
+  if (rawContentLength !== null) {
+    const parsedLength = Number(rawContentLength.trim());
+    if (Number.isFinite(parsedLength) && parsedLength > maxMultipartBytes) {
+      await rawRequest.body?.cancel().catch(() => {});
+      throw new FkbError('ERR_INVALID_ARGUMENT', 'Attachment exceeds 20MB limit', { tooLarge: true });
+    }
+  }
+
+  if (!rawRequest.body) {
+    throw new FkbError('ERR_INVALID_ARGUMENT', 'Missing multipart field "file"');
+  }
+
+  const reader = rawRequest.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxMultipartBytes) {
+        await reader.cancel().catch(() => {});
+        throw new FkbError('ERR_INVALID_ARGUMENT', 'Attachment exceeds 20MB limit', { tooLarge: true });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bodyBuf = Buffer.concat(chunks, totalBytes);
+  const contentType = rawRequest.headers.get('content-type');
+  const form = await new Response(bodyBuf, {
+    headers: contentType ? { 'content-type': contentType } : {},
+  }).formData();
+  const file = form.get('file');
+  if (!(file instanceof File)) {
+    throw new FkbError('ERR_INVALID_ARGUMENT', 'Missing multipart field "file"');
+  }
+  return {
+    filename: file.name,
+    mimeType: file.type || 'application/octet-stream',
+    content: Buffer.from(await file.arrayBuffer()),
+  };
+}
 
 const ALLOWED_MIME_TO_EXT: Readonly<Record<string, string>> = {
   'image/png': 'png',

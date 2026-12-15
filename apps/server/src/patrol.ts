@@ -13,9 +13,19 @@ export interface Notifier {
   send(event: AlertEvent): Promise<void>;
 }
 
+export const IDEMPOTENCY_RETENTION_DAYS = 30;
+export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
+
+export interface WebhookDeliveryFailure {
+  code: AlertEvent['code'];
+  error: string;
+}
+
 export interface MaintenancePatrolResult {
   alerts: AlertEvent[];
   compactedMonths: string[];
+  prunedIdempotencyCount: number;
+  webhookFailures: WebhookDeliveryFailure[];
 }
 
 export function formatWebhookPayload(provider: WebhookProvider, event: AlertEvent): Record<string, unknown> {
@@ -34,8 +44,10 @@ export function createWebhookNotifier(opts: {
   url: string;
   provider: WebhookProvider;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }): Notifier {
   const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
   return {
     async send(event: AlertEvent): Promise<void> {
       const payload = formatWebhookPayload(opts.provider, event);
@@ -43,6 +55,7 @@ export function createWebhookNotifier(opts: {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
         throw new Error(`Webhook delivery failed with HTTP ${res.status}`);
@@ -177,13 +190,25 @@ export async function runMaintenancePatrol(
   // 4. Monthly capture tombstone compaction (>= 12 months, all consolidated)
   const compactedMonths = compactEligibleCaptureMonths(engine, now, alerts);
 
+  // 5. Prune idempotency_store entries older than 30 days to keep control.sqlite & backups bounded
+  const idemCutoffIso = new Date(nowMs - IDEMPOTENCY_RETENTION_DAYS * DAY_MS).toISOString();
+  const prunedIdempotencyCount = engine.controlDb.pruneExpiredIdempotency(idemCutoffIso);
+
+  const webhookFailures: WebhookDeliveryFailure[] = [];
   if (notifier) {
     for (const alert of alerts) {
-      await notifier.send(alert);
+      try {
+        await notifier.send(alert);
+      } catch (err) {
+        webhookFailures.push({
+          code: alert.code,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
-  return { alerts, compactedMonths };
+  return { alerts, compactedMonths, prunedIdempotencyCount, webhookFailures };
 }
 
 export async function runPatrolOnce(

@@ -111,7 +111,7 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 
 ### 6.1 公网接入端口（默认 `127.0.0.1:8787`，经 Caddy 反代暴露 HTTPS）
 - `POST /mcp`：MCP Streamable HTTP 单一入口；强制 Bearer 常量时间鉴权（SHA-256 比对）与按 `client_id` 的 RPM / 日写配额滑动窗口限流。
-- `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；强制大小上限（≤ 20MB）、MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
+- `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；在解析 multipart 前执行 `Content-Length` 与流式字节数硬限流（≤ 20MB + 256KB 头部余量，超限即时中断流并返回 `413`），校验 MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
 - `GET /health`：最小存活探针（不含敏感状态）。
 
 MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构，完整保留必填项、字段限制与嵌套结构；`search`、`get`、`propose` 的顶层交叉校验仍在核心入口执行。`propose` 的 SDK 适配对象保留原始治理字段直至核心拒绝，避免提前剥除字段后误写；标签归一化可重复执行，已有调用参数与重新发现工具的客户端使用相同校验路径。
@@ -126,13 +126,13 @@ MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构�
 
 所有看板列表、摘要及统计先执行会话空间投影；观察还须复用 MCP 的 `evaluateObservationAtRead`，来源链删除、升为 L2 或失权时整条隐藏。待审和历史提案对新观察及 Diff 旧目标执行相同检查，不保留派生摘要或计数。无法从可信信息确定空间的旧密文提案对所有身份默认隐藏，指派裁决人或兼容模式均不豁免。
 
-匿名登录页可显示动态码输入框，但不按全局配置将其标为必填；服务端按最终身份统一校验，个人 TOTP 优先，仅管理员回落到全局 TOTP。管理面会话签名密钥持久化于 `config/admin-session.key`（权限 `0600`，服务重启后既有会话保持有效），并叠加用户角色、口令哈希与 TOTP 密钥指纹参与 HMAC 计算（单用户凭据变更仅使该用户旧会话失效）；管理面所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）对浏览器 `Origin` 与 `Sec-Fetch-Site` 强制同源校验，拦截跨站与本机跨端口 CSRF。普通成员会话的首屏统计跳过全局 CAS 目录扫描与月度审计链重算，避免泄露全局运维计数。成员录入的用户与裁决人 ID 复用 `SafeActorIdSchema`（1–64 位字母、数字、下划线或连字符）；存量含点号 ID 仍可登录并使用经过签名的会话。
+匿名登录页可显示动态码输入框，但不按全局配置将其标为必填；服务端按最终身份统一校验，个人 TOTP 优先，仅管理员回落到全局 TOTP。管理面会话签名密钥持久化于 `config/admin-session.key`（权限 `0600`，服务重启后既有会话保持有效），并叠加用户角色、口令哈希与 TOTP 密钥指纹参与 HMAC 计算（单用户凭据变更仅使该用户旧会话失效）；管理面所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）对浏览器 `Origin` 与 `Sec-Fetch-Site` 强制同源校验，拦截跨站与本机跨端口 CSRF。普通成员会话的首屏统计跳过全局 CAS 目录扫描与月度审计链重算，避免泄露全局运维计数；管理面批准/拒绝 L2 票据与解锁/锁定 L2 主密钥环均写入不可篡改月度审计哈希链（绝不记录任何口令内容）。成员录入的用户与裁决人 ID 复用 `SafeActorIdSchema`（1–64 位字母、数字、下划线或连字符）；存量含点号 ID 仍可登录并使用经过签名的会话。
 
 ### 6.3 进程内/定时守护巡检
 
 - 启动时先按[归档恢复协议](./storage-schema.md)处理未完成的发布，再重建索引。遇到无法归属的提交或脏归档时停止启动，保留现场。
 - 在线备份需要单写进程及 Linux `/proc`。备份任务与服务通过本地请求 ID 和 `SIGUSR2` 协调，服务在同一同步操作中生成控制库快照和独立文件副本。完成目录为 `state/backup/ready/`。复制期间请求与巡检会暂停，Restic 上传期间可继续写入。失败或存在未恢复的发布时禁止上传。详见[恢复手册](../runbooks/backup-and-restore.md)。
-- **告警巡检**：`last_steward_sync_at` > 48h 失联、`proposals_queue` `PENDING` > 15 条或最老 > 7 天、`L3_POINTER` 进入 `expires_at - alert_days_before` 窗口 → 触发境内 Webhook（飞书/企微/Bark 模板），只催办不自动批驳。
+- **告警巡检**：`last_steward_sync_at` > 48h 失联、`proposals_queue` `PENDING` > 15 条或最老 > 7 天、`L3_POINTER` 进入 `expires_at - alert_days_before` 窗口 → 触发境内 Webhook（飞书/企微/Bark 模板，内置 5 秒超时与单条推送异常隔离），只催办不自动批驳；巡检同时清理 `idempotency_store` 中超过 30 天的历史幂等记录。
 - **月度流水压实**：每小时巡检满 12 个月的 `captures-YYYY-MM.jsonl`，逐条按分片 ID 查询索引，只有全部 `consolidated=1` 才压实为 `.tombstone.jsonl`；仍有待整理记录则保留。任一 ID 缺行时保留原文件，记录 `CAPTURE_COMPACTION_BLOCKED` 审计并触发同名 Webhook 告警，停服重建后再处理。
 - **启动对账**：在打开引擎索引、监听 HTTP 或启动巡检前，始终从 Git 归档和活跃 L1 流水构建临时索引，成功后原子替换 `index.sqlite` 并更新 `last_reconciled_git_head`。HEAD 未变、无 Git 提交、索引缺失或部分缺行均走同一路径。发现归档重复 ID 时以 `ERR_DUPLICATE_ENTRY_ID` 拒绝启动、清理临时库，保留原索引与对账标记，禁止按路径顺序覆盖。
 - **幂等密钥**：生产入口将可选 `FKB_IDEMPOTENCY_HMAC_KEY` 原值交给引擎；未配置时读取 `config/idempotency.key`。仅在无历史幂等记录时允许独占创建随机 32 字节十六进制密钥文件（`0600`），后续启动复用。控制库已有记录但密钥缺失时拒绝启动（`ERR_IDEMPOTENCY_KEY_MISSING`）；非法文件或空环境值为 `ERR_IDEMPOTENCY_KEY_INVALID`，与已有校验值不匹配为 `ERR_IDEMPOTENCY_KEY_MISMATCH`。恢复必须配对还原控制库和原密钥，不能用新密钥替换。

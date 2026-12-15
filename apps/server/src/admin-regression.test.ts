@@ -8,7 +8,10 @@ import { computeEntryContentHash } from '@fkb/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAdminApp } from './admin-app.js';
 import { hashAdminPassphrase } from './admin/routes/auth.js';
+import { generateBearerToken, hashBearerToken } from './auth-gateway.js';
 import { initVaultDataDir } from './cli/init-vault.js';
+import { createPublicApp } from './index.js';
+import { createWebhookNotifier, runMaintenancePatrol } from './patrol.js';
 import { generateTotpCode, generateTotpSecret } from './totp.js';
 
 describe('管理端权限与身份回归', () => {
@@ -340,5 +343,165 @@ describe('管理端权限与身份回归', () => {
       await app.request('/?tab=governance', { headers: { Cookie: adminCookie } })
     ).text();
     expect(adminHtml).toContain('完整 (1 条)');
+  });
+
+  it('POST /api/attachments 对超限 Content-Length 与超大 chunked 流中途截断并返回 413', async () => {
+    const token = generateBearerToken();
+    engine.controlDb.upsertUser({
+      user_id: 'u_admin',
+      display_name: '管理员',
+      role: 'admin',
+      allowed_workspaces_json: '["coding"]',
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+    });
+    engine.controlDb.upsertClientCredential({
+      client_id: 'c_attach_test',
+      user_id: 'u_admin',
+      label: 'Attach Test',
+      auth_type: 'bearer',
+      secret_hash: hashBearerToken(token),
+      allowed_audiences_json: JSON.stringify(['family', 'private']),
+      workspace_whitelist_json: null,
+      can_curate: 0,
+      rate_limit_rpm: 60,
+      daily_write_quota: 300,
+      revoked_at: null,
+      created_at: engine.currentTime().toISOString(),
+    });
+    const pubApp = createPublicApp({ engine });
+
+    // 1. Oversized Content-Length rejected at byte 0 with 413
+    const clRes = await pubApp.request('/api/attachments', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'multipart/form-data; boundary=----fkb',
+        'Content-Length': String(30 * 1024 * 1024),
+      },
+      body: 'tiny',
+    });
+    expect(clRes.status).toBe(413);
+
+    // 2. Oversized chunked ReadableStream without Content-Length cancels mid-stream with 413
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const chunkSize = 1024 * 1024; // 1 MB per chunk
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        if (chunksPulled > 50) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const streamReq = new Request('http://localhost/api/attachments', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'multipart/form-data; boundary=----fkb',
+      },
+      body: hugeStream,
+      // @ts-expect-error Node fetch Request duplex option for ReadableStream body
+      duplex: 'half',
+    });
+    const streamRes = await pubApp.request(streamReq);
+    expect(streamRes.status).toBe(413);
+    expect(streamCancelled).toBe(true);
+    expect(chunksPulled).toBeLessThan(25);
+  });
+
+  it('巡检清理 30 天过期幂等记录、隔离 Webhook 推送异常并为 Webhook 请求注入超时信号', async () => {
+    engine.controlDb.putIdempotency({
+      idem_key: 'idem-old-31d',
+      client_id: 'c_admin_daily',
+      tool_name: 'capture',
+      req_hash: 'old-hash',
+      response_json: '{"status":"CAPTURED"}',
+      created_at: '2026-11-10T00:00:00.000Z',
+    });
+    engine.controlDb.putIdempotency({
+      idem_key: 'idem-recent-1d',
+      client_id: 'c_admin_daily',
+      tool_name: 'capture',
+      req_hash: 'new-hash',
+      response_json: '{"status":"CAPTURED"}',
+      created_at: '2026-12-13T10:00:00.000Z',
+    });
+    // Trigger STEWARD_OFFLINE alert (>48h old)
+    engine.controlDb.setState('last_steward_sync_at', '2026-12-10T00:00:00.000Z');
+
+    let capturedSignal: AbortSignal | null | undefined;
+    const failingWebhook = createWebhookNotifier({
+      url: 'https://hooks.example.test/fkb',
+      provider: 'feishu',
+      timeoutMs: 2_500,
+      fetchImpl: async (_url, init) => {
+        capturedSignal = init?.signal;
+        return new Response('bad gateway', { status: 502 });
+      },
+    });
+
+    const patrolRes = await runMaintenancePatrol(engine, failingWebhook, new Date('2026-12-14T10:00:00Z'));
+    expect(patrolRes.prunedIdempotencyCount).toBe(1);
+    expect(engine.controlDb.getIdempotency('idem-old-31d', 'c_admin_daily')).toBeNull();
+    expect(engine.controlDb.getIdempotency('idem-recent-1d', 'c_admin_daily')).not.toBeNull();
+    expect(patrolRes.alerts.some((a) => a.code === 'STEWARD_OFFLINE')).toBe(true);
+    expect(patrolRes.webhookFailures).toHaveLength(1);
+    expect(patrolRes.webhookFailures[0]!.code).toBe('STEWARD_OFFLINE');
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('管理面密钥环解锁/锁定与票据批准/拒绝均写入审计哈希链且零口令残留', async () => {
+    const app = createAdminApp({ engine });
+    const badForm = new FormData();
+    badForm.append('passphrase', 'WRONG_SECRET_PASSPHRASE_999');
+    expect((await app.request('/vault/unlock', { method: 'POST', body: badForm })).status).toBe(401);
+
+    const okForm = new FormData();
+    okForm.append('passphrase', 'admin-regression-pass-2026');
+    expect((await app.request('/vault/unlock', { method: 'POST', body: okForm })).status).toBe(200);
+    expect((await app.request('/vault/lock', { method: 'POST' })).status).toBe(200);
+
+    engine.controlDb.insertAccessTicket({
+      ticket_id: 't_audit_approve',
+      user_id: 'u_admin',
+      client_id: 'c_admin_daily',
+      mode: 'consume',
+      target_ids_json: JSON.stringify(['01J00000000000000000000991']),
+      intent: '审计批准测试',
+      arbiter_user_id: 'u_admin',
+      created_at: engine.currentTime().toISOString(),
+    });
+    engine.controlDb.insertAccessTicket({
+      ticket_id: 't_audit_deny',
+      user_id: 'u_admin',
+      client_id: 'c_admin_daily',
+      mode: 'consume',
+      target_ids_json: JSON.stringify(['01J00000000000000000000992']),
+      intent: '审计拒绝测试',
+      arbiter_user_id: 'u_admin',
+      created_at: engine.currentTime().toISOString(),
+    });
+
+    expect((await app.request('/tickets/t_audit_approve/approve', { method: 'POST', body: new FormData() })).status).toBe(200);
+    expect((await app.request('/tickets/t_audit_deny/deny', { method: 'POST' })).status).toBe(200);
+
+    const ym = engine.currentTime().toISOString().slice(0, 7);
+    expect(engine.auditStore.verifyMonthChain(ym)).toEqual({ valid: true, count: 5 });
+    const rawAudit = readFileSync(join(engine.paths.auditDir, `audit-${ym}.jsonl`), 'utf8');
+    expect(rawAudit).toContain('"action":"VAULT_UNLOCK_FAILED"');
+    expect(rawAudit).toContain('"action":"VAULT_UNLOCKED"');
+    expect(rawAudit).toContain('"action":"VAULT_LOCKED"');
+    expect(rawAudit).toContain('"action":"TICKET_APPROVED"');
+    expect(rawAudit).toContain('"action":"TICKET_DENIED"');
+    expect(rawAudit).not.toContain('WRONG_SECRET_PASSPHRASE_999');
+    expect(rawAudit).not.toContain('admin-regression-pass-2026');
   });
 });

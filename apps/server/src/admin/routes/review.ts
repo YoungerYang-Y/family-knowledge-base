@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import type { AuthContext, FkbCoreEngine } from '@fkb/core';
+import { getCachedEntryMeta, type AuthContext, type FkbCoreEngine, type TimelineCache } from '@fkb/core';
 import {
   FkbError,
   type ExecutionStatus,
@@ -25,8 +25,9 @@ export async function renderProposalPreview(
   engine: FkbCoreEngine,
   p: ProposalQueueRow,
   viewerCtx: AuthContext,
+  timelineCache?: TimelineCache,
 ): Promise<string> {
-  if (!canReadAdminProposalContent(engine, viewerCtx, p)) return '';
+  if (!canReadAdminProposalContent(engine, viewerCtx, p, timelineCache)) return '';
   const preClass =
     'fkb-code-block mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-xs leading-relaxed fkb-scroll-thin';
   const isSealed = p.payload_ref.endsWith('.sealed') && existsSync(p.payload_ref);
@@ -50,7 +51,9 @@ export async function renderProposalPreview(
     const metaBar = fm
       ? `<div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">${fm.stub_title ? `<span class="font-medium text-ink">${escapeHtml(fm.stub_title)}</span>` : ''}${fm.audience ? `<span class="rounded bg-surface-subtle px-1.5 py-0.5">${escapeHtml(fm.audience)}</span>` : ''}${fm.domain ? `<span>${escapeHtml(fm.domain)}</span>` : ''}${fm.type ? `<span>· ${escapeHtml(fm.type)}</span>` : ''}${Array.isArray(fm.tags) && fm.tags.length ? fm.tags.map((t) => `<span class="rounded-full bg-brand-soft px-2 py-0.5 text-brand-ink">#${escapeHtml(t)}</span>`).join('') : ''}</div>`
       : '';
-    const oldMeta = p.target_entry_id ? engine.indexDb.getEntryMeta(p.target_entry_id) : null;
+    const oldMeta = p.target_entry_id
+      ? getCachedEntryMeta(engine.indexDb, p.target_entry_id, timelineCache)
+      : null;
     if (oldMeta?.body_plain) {
       return `${metaBar}<div class="mt-2 grid gap-3 md:grid-cols-2"><div><div class="text-xs font-semibold text-ink-secondary">旧正文</div><pre class="${preClass}">${escapeHtml(oldMeta.body_plain)}</pre></div><div><div class="fkb-text-ok text-xs font-semibold">新正文</div><pre class="${preClass}">${escapeHtml(newBody)}</pre></div></div>`;
     }
@@ -198,7 +201,24 @@ export function registerReviewRoutes(
     if (!check.ok) {
       return respondError(c, { error: check.error }, check.error, check.status);
     }
+    const parseTicketTargetIds = (rawJson: string, fallbackId: string): string[] => {
+      try {
+        const parsed = JSON.parse(rawJson);
+        return Array.isArray(parsed) ? parsed.map(String) : [fallbackId];
+      } catch {
+        return [fallbackId];
+      }
+    };
+
     engine.approveTicket(ticketId, ttlMinutes, maxReads);
+    engine.auditStore.append({
+      timestamp: engine.currentTime().toISOString(),
+      actor_user_id: sessionUser?.user_id ?? 'admin-ui',
+      actor_client_id: 'admin-console',
+      action: 'TICKET_APPROVED',
+      target_ids: parseTicketTargetIds(ticket.target_ids_json, ticketId),
+      result: `APPROVED:${ticketId}:ttl=${ttlMinutes}m:reads=${maxReads}`,
+    });
     return respondOrRedirect(
       c,
       { status: 'APPROVED', ticket_id: ticketId, ttl_minutes: ttlMinutes, max_reads: maxReads },
@@ -217,6 +237,21 @@ export function registerReviewRoutes(
       return respondError(c, { error: 'Ticket not found or not pending' }, '票据不存在或非待审批状态', 404);
     }
     engine.controlDb.denyAccessTicket(ticketId);
+    let targetIds: string[];
+    try {
+      const parsed = JSON.parse(ticket.target_ids_json);
+      targetIds = Array.isArray(parsed) ? parsed.map(String) : [ticketId];
+    } catch {
+      targetIds = [ticketId];
+    }
+    engine.auditStore.append({
+      timestamp: engine.currentTime().toISOString(),
+      actor_user_id: sessionUser?.user_id ?? 'admin-ui',
+      actor_client_id: 'admin-console',
+      action: 'TICKET_DENIED',
+      target_ids: targetIds,
+      result: `DENIED:${ticketId}`,
+    });
     return respondOrRedirect(
       c,
       { status: 'DENIED', ticket_id: ticketId },

@@ -33,6 +33,7 @@ export function registerSystemRoutes(
   app.post('/vault/unlock', async (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
+    const actorUserId = authTools.getSessionUser(c)?.user_id ?? 'admin-ui';
     const ip = getClientIp(c.req.raw);
     if (guard.isBanned(ip)) {
       return respondError(
@@ -47,9 +48,25 @@ export function registerSystemRoutes(
     try {
       await engine.keyring.unlock(passphrase);
       guard.recordSuccess(ip);
+      engine.auditStore.append({
+        timestamp: engine.currentTime().toISOString(),
+        actor_user_id: actorUserId,
+        actor_client_id: 'admin-console',
+        action: 'VAULT_UNLOCKED',
+        target_ids: [],
+        result: 'UNLOCKED',
+      });
       return respondOrRedirect(c, { status: 'UNLOCKED' }, 'L2 密钥环已解锁');
     } catch {
       guard.recordFailure(ip);
+      engine.auditStore.append({
+        timestamp: engine.currentTime().toISOString(),
+        actor_user_id: actorUserId,
+        actor_client_id: 'admin-console',
+        action: 'VAULT_UNLOCK_FAILED',
+        target_ids: [],
+        result: 'INVALID_PASSPHRASE',
+      });
       return respondError(c, { error: 'Invalid master passphrase' }, '主口令错误，无法解锁 L2 密钥环', 401);
     }
   });
@@ -57,7 +74,16 @@ export function registerSystemRoutes(
   app.post('/vault/lock', (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
+    const actorUserId = authTools.getSessionUser(c)?.user_id ?? 'admin-ui';
     engine.keyring.lock();
+    engine.auditStore.append({
+      timestamp: engine.currentTime().toISOString(),
+      actor_user_id: actorUserId,
+      actor_client_id: 'admin-console',
+      action: 'VAULT_LOCKED',
+      target_ids: [],
+      result: 'LOCKED',
+    });
     return respondOrRedirect(c, { status: 'LOCKED' }, 'L2 密钥环已锁定并清零内存');
   });
 
@@ -311,10 +337,12 @@ export function registerSystemRoutes(
     if (denied) return denied;
     const res = await runMaintenancePatrol(engine);
     statsCache?.invalidate();
+    const failSuffix =
+      res.webhookFailures.length > 0 ? `；Webhook 推送失败 ${res.webhookFailures.length} 条` : '';
     const msg =
       res.alerts.length === 0
-        ? `巡检完成：无异常告警（压实分片 ${res.compactedMonths.length} 个）`
-        : `巡检发现 ${res.alerts.length} 条告警：${res.alerts.map((a) => a.title).join('；')}`;
+        ? `巡检完成：无异常告警（压实分片 ${res.compactedMonths.length} 个，清理过期幂等 ${res.prunedIdempotencyCount} 条）`
+        : `巡检发现 ${res.alerts.length} 条告警：${res.alerts.map((a) => a.title).join('；')}${failSuffix}`;
     return respondOrRedirect(c, { status: 'PATROL_DONE', ...res }, msg);
   });
 }
