@@ -44,6 +44,25 @@ describe('@fkb/server Step 3 integration', () => {
     rmSync(sandboxDir, { recursive: true, force: true });
   });
 
+  it('索引停用时 MCP 鉴权后返回 503，重建后同一服务恢复可用', async () => {
+    const app = createPublicApp({ engine });
+    const list = () => app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    engine.indexDb.close();
+    expect((await app.request('/mcp')).status).toBe(401);
+    const unavailable = await list();
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({ code: 'ERR_INDEX_RECOVERY_REQUIRED' });
+    engine.reconcileIndex();
+    expect((await list()).status).toBe(200);
+  });
+
   it('enforces Bearer auth, RPM limit, and exposes strictly 6 MCP tools over POST /mcp', async () => {
     const limiter = new SlidingWindowLimiter();
     const app = createPublicApp({ engine, limiter });

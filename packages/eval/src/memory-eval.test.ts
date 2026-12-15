@@ -20,6 +20,36 @@ function replacingReferenceReply(replies: Record<string, string>): ModelAdapter 
 }
 
 describe('@fkb/eval M01-M12 memory & retrieval evolution suite', () => {
+  it('每条提示独立计六次调用，失败计次，验证调用单独留痕', async () => {
+    const outcome = await runSingleMemoryCase({
+      async runAgentTurn({ invoker, userMessage, maxToolRounds }) {
+        expect(maxToolRounds).toBe(6);
+        expect((await invoker.callTool('search', {})).ok).toBe(false);
+        for (let i = 0; i < 5; i++) {
+          expect((await invoker.callTool('context', {})).ok).toBe(true);
+        }
+        await expect(invoker.callTool('context', {})).rejects.toThrow('ERR_MAX_TOOL_ROUNDS_EXCEEDED (6)');
+        return userMessage;
+      },
+    }, {
+      id: 'rounds',
+      stage: 'v1.2',
+      credentialId: 'c_admin_daily',
+      userPrompts: ['第一轮', '第二轮'],
+      async verifyHook({ invoker }) {
+        await invoker.callTool('search', { query: '验证' });
+      },
+      async assertResult({ traces, finalReply, verificationTraces }) {
+        const round = ['ERR_INVALID_ARGUMENT', 'OK', 'OK', 'OK', 'OK', 'OK'];
+        expect(traces.map(t => t.resultCode)).toEqual([...round, ...round]);
+        expect(verificationTraces).toMatchObject([{ tool: 'search', resultCode: 'OK' }]);
+        expect(finalReply).toBe('第二轮');
+        return { passed: true };
+      },
+    }, '');
+    expect(outcome.passed).toBe(true);
+  });
+
   it('passes all 12 independent M01-M12 cases (v1.2, v1.3, v1.4) with deterministic reference adapter', async () => {
     const skillMarkdown = readFileSync(resolve('ops/skill/SKILL.canonical.md'), 'utf8');
     const outcomes = await runMemoryEvalSuite(memoryReferenceAdapter, EVAL_CASES_MEMORY_12, skillMarkdown);

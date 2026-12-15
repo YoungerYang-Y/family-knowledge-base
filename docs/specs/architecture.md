@@ -111,7 +111,7 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 
 ### 6.1 公网接入端口（默认 `127.0.0.1:8787`，经 Caddy 反代暴露 HTTPS）
 - `POST /mcp`：MCP Streamable HTTP 单一入口；强制 Bearer 常量时间鉴权（SHA-256 比对）与按 `client_id` 的 RPM / 日写配额滑动窗口限流。
-- `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；在解析 multipart 前执行 `Content-Length` 与流式字节数硬限流（≤ 20MB + 256KB 头部余量，超限即时中断流并返回 `413`），校验 MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
+- `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；在解析 multipart 前校验 `Content-Length`，并在读取时累计实际字节数。即使没有声明长度，超过 20 MiB + 256 KiB 的请求也会中断读取并返回 `413`。通过限额检查后，校验 MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
 - `GET /health`：最小存活探针（不含敏感状态）。
 
 MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构，完整保留必填项、字段限制与嵌套结构；`search`、`get`、`propose` 的顶层交叉校验仍在核心入口执行。`propose` 的 SDK 适配对象保留原始治理字段直至核心拒绝，避免提前剥除字段后误写；标签归一化可重复执行，已有调用参数与重新发现工具的客户端使用相同校验路径。
@@ -123,6 +123,12 @@ MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构�
 3. **L2 访问票据放行台**：展示申领用户、客户端、模式（`curate / consume`）、意图与目标存根清单；验证 TOTP 后签发默认 **15 分钟有效期、限次（默认 `max_reads=3`）** 票据。
 4. **成员凭证与批次治理台**：签发/吊销静态 Bearer 凭证、切换 `auto_archive_dry_run` 开关、按 `batch_id` 一键逆序回滚管家自动合入批次。
 5. **待办四象限与状态看板（v1.5，`todos` 页签）**：状态 4 列（`backlog`/`todo`/`doing`/`done`，已完成默认含近 14×24h 下界）与四象限 2×2 双视图共用组合筛选、互斥的已取消/已冷冻独立分页分组与 `Asia/Shanghai` 截止徽章，提供快捷建卡（`POST /todos`）、状态/属性/冻结解冻流转（`POST /todos/:id/transition`，从原始归档合并禁回写不可信包装）、流水转卡（`POST /captures/:id/promote`）及条目页 `todo` 筛选摘要。
+
+待办抽屉按已保存正文的行号勾选步骤。正文有未保存修改时须先保存，快捷勾选请求进行期间正文只读。并发刷新时只有最后发起的请求可以更新看板、统计、地址栏及加载状态。
+
+`POST /batches/:batchId/rollback` 遇到冲突立即停止，已撤回的提交保持撤回。JSON 响应返回 HTTP 409、`status=ROLLBACK_CONFLICT`、`conflictSha` 和 `revertedShas`。表单重定向后显示冲突提交、已撤回数量和人工处理提示。
+
+运行中重建索引失败时，依赖索引的管理面请求和已鉴权的 MCP 请求返回 HTTP 503。管理员仍可通过 `POST /ops/reconcile` [重建索引](../runbooks/incident-and-rollback.md#2-管家异常批次一键回滚)。
 
 所有看板列表、摘要及统计先执行会话空间投影；观察还须复用 MCP 的 `evaluateObservationAtRead`，来源链删除、升为 L2 或失权时整条隐藏。待审和历史提案对新观察及 Diff 旧目标执行相同检查，不保留派生摘要或计数。无法从可信信息确定空间的旧密文提案对所有身份默认隐藏，指派裁决人或兼容模式均不豁免。
 

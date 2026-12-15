@@ -116,13 +116,6 @@ function boundHeatMap(output: ContextOutput): ContextOutput {
   return bounded;
 }
 
-function formatVisibleSpaceFilter(
-  ctx: AuthContext,
-  row: { audience: string; owner_id: string | null; domain: string },
-): boolean {
-  return canAccessRowSpace(ctx, row);
-}
-
 function buildQuestionPack(
   indexDb: IndexDatabase,
   controlDb: ControlDatabase | undefined,
@@ -164,7 +157,7 @@ function buildQuestionPack(
     for (const cid of fm.source.capture_ids) ids.add(cid);
     for (const ev of fm.evidence ?? []) {
       const src = getCachedEntryMeta(indexDb, ev.entry_id, timelineCache);
-      if (src && src.stage !== 'deleted' && formatVisibleSpaceFilter(ctx, src)) {
+      if (src && src.stage !== 'deleted' && canAccessRowSpace(ctx, src)) {
         ids.add(ev.entry_id);
       }
     }
@@ -375,7 +368,7 @@ export function buildContext(
 
   const rows = indexDb.listNonDeletedEntries('id_asc');
 
-  const visibleRows = rows.filter((r) => formatVisibleSpaceFilter(ctx, r));
+  const visibleRows = rows.filter((r) => canAccessRowSpace(ctx, r));
   const timelineCache = createTimelineCache(indexDb, true, rows);
 
   const activeEntries: Array<{ row: EntryMetaRow; rev: ResolvedRevision }> = [];

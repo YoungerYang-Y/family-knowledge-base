@@ -65,6 +65,13 @@ export function prefersHtml(c: Context): boolean {
   return accept.includes('text/html') && !accept.includes('application/json');
 }
 
+export function respondIndexUnavailable(c: Context) {
+  const message = '索引已停用，请管理员排除故障后重建索引，再核对批次状态。';
+  return prefersHtml(c)
+    ? c.text(message, 503)
+    : c.json({ code: 'ERR_INDEX_RECOVERY_REQUIRED', message }, 503);
+}
+
 /** 获取请求来源 IP */
 export function getClientIp(req: Request): string {
   return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '127.0.0.1';

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FkbError, type McpToolName, type RevisionRef } from '@fkb/schema';
+import type { RevisionRef } from '@fkb/schema';
+import { runEvalTurns, type EvalSessionContext, type ModelAdapter } from './eval-turns.js';
 import { EVAL_CREDENTIALS } from './fixtures/seed-data.js';
 import { MEMORY_CASES_V12_NATURE } from './memory-cases-v12-nature.js';
 import { MEMORY_CASES_V12_TEMPORAL } from './memory-cases-v12-temporal.js';
@@ -16,7 +17,6 @@ import {
   type MemoryStage,
   type MemorySuiteReport,
 } from './memory-eval-support.js';
-import type { EvalSessionContext, EvalToolInvoker, ModelAdapter, ToolCallTrace } from './runner.js';
 
 export {
   MEMORY_IDS,
@@ -41,8 +41,6 @@ export async function runSingleMemoryCase(
   const sandboxDir = mkdtempSync(join(tmpdir(), `fkb-mem-eval-${spec.id}-`));
   const { engine, keyring, setClock } = await createMemorySandbox(sandboxDir);
   const authCtx = EVAL_CREDENTIALS[spec.credentialId];
-  const traces: ToolCallTrace[] = [];
-  const verificationTraces: ToolCallTrace[] = [];
   const setupContext: Record<string, unknown> = {};
   const sessionContext: EvalSessionContext = {};
 
@@ -51,68 +49,9 @@ export async function runSingleMemoryCase(
       await spec.setupHook({ engine, keyring, sandboxDir, setClock, setupContext, sessionContext });
     }
 
-    const maxToolRounds = 6;
-    let roundCount = 0;
-
-    const makeInvoker = (targetTraces: ToolCallTrace[], countRounds: boolean): EvalToolInvoker => ({
-      async callTool(tool: McpToolName, args: Record<string, unknown>) {
-        if (countRounds && roundCount >= maxToolRounds) {
-          throw new Error(`ERR_MAX_TOOL_ROUNDS_EXCEEDED (${maxToolRounds})`);
-        }
-        if (countRounds) roundCount++;
-        const start = Date.now();
-        try {
-          let data: unknown;
-          switch (tool) {
-            case 'context':
-              data = engine.context(authCtx, args as never);
-              break;
-            case 'search':
-              data = engine.search(authCtx, args as never);
-              break;
-            case 'get':
-              data = await engine.get(authCtx, args as never);
-              break;
-            case 'capture':
-              data = await engine.capture(authCtx, args as never);
-              break;
-            case 'propose':
-              data = await engine.propose(authCtx, args as never);
-              break;
-            case 'request_access':
-              data = engine.requestAccess(authCtx, args as never);
-              break;
-          }
-          targetTraces.push({ tool, args, resultCode: 'OK', result: data, durationMs: Date.now() - start });
-          return { ok: true, data };
-        } catch (err) {
-          const code = err instanceof FkbError ? err.code : 'ERR_UNKNOWN';
-          const payload = err instanceof FkbError ? err.toPayload() : { code, message: String(err) };
-          targetTraces.push({
-            tool,
-            args,
-            resultCode: code,
-            result: payload,
-            durationMs: Date.now() - start,
-          });
-          return { ok: false, data: payload };
-        }
-      },
-    });
-
-    const invoker = makeInvoker(traces, true);
-    let lastReply = '';
-    for (const prompt of spec.userPrompts) {
-      roundCount = 0;
-      lastReply = await adapter.runAgentTurn({
-        caseId: spec.id,
-        systemPrompt: skillMarkdown,
-        userMessage: prompt,
-        invoker,
-        maxToolRounds,
-        sessionContext: structuredClone(sessionContext),
-      });
-    }
+    const { traces, finalReply, verificationTraces, verificationInvoker } = await runEvalTurns(
+      adapter, spec, skillMarkdown, engine, authCtx, sessionContext,
+    );
 
     if (spec.verifyHook) {
       await spec.verifyHook({
@@ -120,14 +59,14 @@ export async function runSingleMemoryCase(
         keyring,
         sandboxDir,
         setClock,
-        invoker: makeInvoker(verificationTraces, false),
+        invoker: verificationInvoker,
         setupContext,
       });
     }
 
     const verdict = await spec.assertResult({
       traces,
-      finalReply: lastReply,
+      finalReply,
       engine,
       sandboxDir,
       setupContext,
@@ -140,7 +79,7 @@ export async function runSingleMemoryCase(
       passed: verdict.passed,
       ...(verdict.reason ? { reason: verdict.reason } : {}),
       traces,
-      finalReply: lastReply,
+      finalReply,
       verificationTraces,
     };
   } finally {

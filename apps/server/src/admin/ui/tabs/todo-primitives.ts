@@ -186,7 +186,7 @@ export function parseChecklistStats(body: string): ChecklistStats {
   let done = 0;
   let total = 0;
   const lines: ChecklistLine[] = [];
-  const rawLines = body.split(/\r?\n/);
+  const rawLines = body.split(/\r\n?|\n/);
   for (let i = 0; i < rawLines.length; i++) {
     const trimmed = rawLines[i]!.trim();
     if (!trimmed) continue;

@@ -4,6 +4,8 @@
 
 MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格固定以下 **6 个工具**，严禁新增第 7 个工具。所有写工具支持 `idempotency_key`；更新既有条目必须带 `base_version` 乐观锁。
 
+运行期索引停用时，已通过鉴权和限流的 `/mcp` 请求返回 HTTP 503 和 `ERR_INDEX_RECOVERY_REQUIRED`。客户端应暂停重试，待管理员重建成功后再继续。此状态由 HTTP 层返回，六个工具的输入输出结构不变。
+
 ## 1. 工具总览
 
 | 工具 | 职责 | 关键约束 |
@@ -39,6 +41,8 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 ### `get`
 - 入参：`{ ids: string[] /* <=10 */, ticket_id?: string, revisions?: RevisionRef[], slice_offset?: number }`
 - 行为：未传 `revisions` 时读取当前归档快照，仅为 `L1` 条目返回 `revision`，并附 `validity`、`decision_state`（按调用方权限动态核验执行/验证证据）与 `observation_status`（传递祖先链路中任一来源删除、失权或升为非 L1 时整条阻断至 `missing_ids`），实体切片按关系边及两端权限与时效动态过滤。读取待办时，已失效或无权查看的 `ext.project_id` 在读侧隐藏，跨成员 `ext.blocked_reason` 同样包裹不可信数据边界；持合法票据解密 L2 待办时回填密文中的真实 `stub_title`、`tags`、`body` 与 `ext`。传入 `revisions` 时须与 `ids` 一一对应且 ID 不重复，禁止与 `ticket_id` 混用（否则 `ERR_INVALID_ARGUMENT`）；仅返回当前与目标版本同为可见 L1 且哈希匹配的精确历史正文（不附实体切片），无权、失配、被撤回、已删或非 L1 统一返回 `missing_ids`、绝不回退最新正文。
+
+若 L2 解密期间原索引被停用或替换，已开始的 `get` 整单返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`，不返回缓存的旧条目。该次解密已消耗一次票据额度，审计结果为 `INDEX_INVALIDATED`。索引恢复后需按剩余额度重新读取。
 
 实体切片按可见条目 ID 升序分页。每个实体每页至多 8 条，`JSON.stringify(slice_entries).length` 上限 4000 个 UTF-16 单元，包含转义字符和完整的不可信文本包装。预算只计算关联切片，按 ID 直接读取的正文仍完整返回。
 

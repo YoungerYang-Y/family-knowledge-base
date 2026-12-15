@@ -408,7 +408,6 @@ describe('管理端权限与身份回归', () => {
         'Content-Type': 'multipart/form-data; boundary=----fkb',
       },
       body: hugeStream,
-      // @ts-expect-error Node fetch Request duplex option for ReadableStream body
       duplex: 'half',
     });
     const streamRes = await pubApp.request(streamReq);

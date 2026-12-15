@@ -35,13 +35,6 @@ import { parseSchemaOrThrow } from './validation.js';
 
 const MAX_ONE_HOP_RESULTS = 8;
 
-function formatVisibleSpaceFilter(
-  ctx: AuthContext,
-  row: { audience: string; owner_id: string | null; domain: string },
-): boolean {
-  return canAccessRowSpace(ctx, row);
-}
-
 /**
  * Space-only SQL filter (P1-02): never pre-filters by current domain/tag/type in SQL so
  * `as_of` and `include_history` can match historical revisions whose metadata later changed.
@@ -162,7 +155,7 @@ export function searchEntries(
       .all(...scope.params) as EntryMetaRow[];
     timelineCache = createTimelineCache(indexDb, true, allMeta);
   }
-  const visibleMeta = allMeta.filter((row) => formatVisibleSpaceFilter(ctx, row));
+  const visibleMeta = allMeta.filter((row) => canAccessRowSpace(ctx, row));
 
   const { matchesMetadataFilters, buildTodoMetaView, buildCandidateSortKey } =
     createSearchMetadataInspector({
@@ -208,7 +201,7 @@ export function searchEntries(
       if (!supersededById) return undefined;
       const target = getCachedEntryMeta(indexDb, supersededById, timelineCache);
       if (!target || target.stage === 'deleted') return undefined;
-      return formatVisibleSpaceFilter(ctx, target) ? supersededById : undefined;
+      return canAccessRowSpace(ctx, target) ? supersededById : undefined;
     };
 
     const buildArchivedItem = (
@@ -235,7 +228,7 @@ export function searchEntries(
         .map((rel) => rel.target_id)
         .filter((tid) => {
           const t = getCachedEntryMeta(indexDb, tid, timelineCache);
-          return !t || (t.stage !== 'deleted' && formatVisibleSpaceFilter(ctx, t));
+          return !t || (t.stage !== 'deleted' && canAccessRowSpace(ctx, t));
         });
 
       const todoMeta = buildTodoMetaView(row, fm);
@@ -269,6 +262,47 @@ export function searchEntries(
       };
     };
 
+    // 所有归档候选按原始分排序，只在输出时将结果和诊断分数一起舍入。
+    const addArchivedCandidate = (
+      row: EntryMetaRow,
+      rev: ResolvedRevision,
+      obsStatus: SearchOutput['results'][number]['observation_status'],
+      match:
+        | { ftsRank: number | undefined; exactAliasHit: boolean; exactTagHit: boolean }
+        | { channel: MatchedByChannel; baseScore: number },
+    ) => {
+      const matchedBy: MatchedByChannel[] = [];
+      let ftsRank: number | undefined;
+      let baseScore: number;
+      let aliasBonus = 0;
+      if ('channel' in match) {
+        matchedBy.push(match.channel);
+        baseScore = match.baseScore;
+      } else {
+        ftsRank = match.ftsRank;
+        if (ftsRank !== undefined) matchedBy.push('fts_bm25');
+        if (match.exactAliasHit) matchedBy.push('alias_exact');
+        if (match.exactTagHit) matchedBy.push('tag_exact');
+        if (!matchedBy.length) matchedBy.push('filter_scan');
+        baseScore = ftsRank !== undefined ? 1 + -ftsRank / (1 + Math.abs(ftsRank)) : 0.4;
+        aliasBonus = match.exactAliasHit || match.exactTagHit ? 0.5 : 0;
+      }
+      const decay = rev.validity !== 'effective' ? 0.25 : rev.frontmatter.stage === 'frozen' ? 0.6 : 1;
+      const score = (baseScore + aliasBonus) * decay;
+      candidates.push({
+        item: buildArchivedItem(row, rev, score, obsStatus),
+        todoSortKey: buildCandidateSortKey(row, rev),
+        trace: {
+          matched_by: matchedBy,
+          fts_rank: ftsRank ?? null,
+          base_score: Number(baseScore.toFixed(6)),
+          alias_bonus: aliasBonus,
+          hop_bonus: 0,
+          stage_decay: decay,
+        },
+      });
+    };
+
     if (!input.include_history) {
       const directMatchedIds = new Set<string>();
       const matchedEntityIds = new Set<string>();
@@ -285,7 +319,7 @@ export function searchEntries(
         if (eff) {
           const fm = eff.frontmatter;
           if (
-            !formatVisibleSpaceFilter(ctx, {
+            !canAccessRowSpace(ctx, {
               audience: fm.audience,
               owner_id: fm.owner_id ?? null,
               domain: fm.domain,
@@ -310,7 +344,7 @@ export function searchEntries(
                     ...obsEval.status.active_contradict_ids,
                   ]) {
                     const srcMeta = getCachedEntryMeta(indexDb, srcId, timelineCache);
-                    if (!srcMeta || srcMeta.stage === 'deleted' || !formatVisibleSpaceFilter(ctx, srcMeta)) continue;
+                    if (!srcMeta || srcMeta.stage === 'deleted' || !canAccessRowSpace(ctx, srcMeta)) continue;
                     const srcEff = getEffectiveVersionAt(indexDb, srcMeta, asOfMs, timelineCache);
                     if (srcEff && !guidedTargets.has(srcMeta.id)) {
                       guidedTargets.set(srcMeta.id, {
@@ -340,18 +374,6 @@ export function searchEntries(
                   : histRankByKey.get(`${row.id}:${eff.version}`);
 
             if (queryLower.length === 0 || ftsRank !== undefined || exactAliasHit || exactTagHit) {
-              const matchedBy: MatchedByChannel[] = [];
-              if (ftsRank !== undefined) matchedBy.push('fts_bm25');
-              if (exactAliasHit) matchedBy.push('alias_exact');
-              if (exactTagHit) matchedBy.push('tag_exact');
-              if (matchedBy.length === 0) matchedBy.push('filter_scan');
-
-              const baseScore =
-                ftsRank !== undefined ? 1 + -ftsRank / (1 + Math.abs(ftsRank)) : 0.4;
-              const aliasBonus = exactAliasHit || exactTagHit ? 0.5 : 0;
-              const decay = fm.stage === 'frozen' ? 0.6 : 1.0;
-              const score = (baseScore + aliasBonus) * decay;
-
               directMatchedIds.add(row.id);
               // 只对完整别名、标题或全文仅含实体名称的记录展开。段落提及与问句回退均不扩展。
               if (
@@ -365,20 +387,7 @@ export function searchEntries(
                 matchedEntityIds.add(row.id);
               }
 
-              candidates.push({
-                item: buildArchivedItem(row, eff, score, obsStatus),
-                rawScore: score,
-                todoSortKey: buildCandidateSortKey(row, eff),
-                trace: {
-                  matched_by: matchedBy,
-                  fts_rank: ftsRank ?? null,
-                  base_score: Number(baseScore.toFixed(6)),
-                  alias_bonus: aliasBonus,
-                  hop_bonus: 0,
-                  stage_decay: decay,
-                  final_score: Number(score.toFixed(4)),
-                },
-              });
+              addArchivedCandidate(row, eff, obsStatus, { ftsRank, exactAliasHit, exactTagHit });
               continue;
             }
           }
@@ -422,7 +431,7 @@ export function searchEntries(
       // Add guided successor & observation fallback candidates
       for (const [id, { meta, rev, channel }] of guidedTargets.entries()) {
         if (directMatchedIds.has(id)) continue;
-        if (!formatVisibleSpaceFilter(ctx, meta)) continue;
+        if (!canAccessRowSpace(ctx, meta)) continue;
         if (!matchesMetadataFilters(meta, rev.frontmatter)) continue;
         let obsStatus: SearchOutput['results'][number]['observation_status'];
         if (rev.frontmatter.knowledge_kind === 'observation') {
@@ -430,24 +439,8 @@ export function searchEntries(
           if (obsEval.blocked || obsEval.exitsDefaultAnswer) continue;
           obsStatus = obsEval.status;
         }
-        const baseScore = 0.65;
-        const decay = rev.frontmatter.stage === 'frozen' ? 0.6 : 1.0;
-        const score = baseScore * decay;
         directMatchedIds.add(id);
-        candidates.push({
-          item: buildArchivedItem(meta, rev, score, obsStatus),
-          rawScore: score,
-          todoSortKey: buildCandidateSortKey(meta, rev),
-          trace: {
-            matched_by: [channel],
-            fts_rank: null,
-            base_score: baseScore,
-            alias_bonus: 0,
-            hop_bonus: 0,
-            stage_decay: decay,
-            final_score: Number(score.toFixed(4)),
-          },
-        });
+        addArchivedCandidate(meta, rev, obsStatus, { channel, baseScore: 0.65 });
       }
 
       // 复用已核权的有效修订。当前关系表既会漏掉旧边，也可能把未来关系带入过去。
@@ -476,25 +469,9 @@ export function searchEntries(
             obsStatus = obsEval.status;
           }
 
-          const baseScore = 0.55;
           hopCount++;
-          const decay = eff.frontmatter.stage === 'frozen' ? 0.6 : 1.0;
-          const score = baseScore * decay;
           directMatchedIds.add(neighbor.id);
-          candidates.push({
-            item: buildArchivedItem(neighbor, eff, score, obsStatus),
-            rawScore: score,
-            todoSortKey: buildCandidateSortKey(neighbor, eff),
-            trace: {
-              matched_by: ['entity_one_hop'],
-              fts_rank: null,
-              base_score: baseScore,
-              alias_bonus: 0,
-              hop_bonus: 0,
-              stage_decay: decay,
-              final_score: Number(score.toFixed(4)),
-            },
-          });
+          addArchivedCandidate(neighbor, eff, obsStatus, { channel: 'entity_one_hop', baseScore: 0.55 });
         }
       }
     } else {
@@ -505,7 +482,7 @@ export function searchEntries(
           const fm = rev.frontmatter;
           if (fm.stage === 'deprecated' || rev.validity === 'canceled') continue;
           if (
-            !formatVisibleSpaceFilter(ctx, {
+            !canAccessRowSpace(ctx, {
               audience: fm.audience,
               owner_id: fm.owner_id ?? null,
               domain: fm.domain,
@@ -535,33 +512,7 @@ export function searchEntries(
             continue;
           }
 
-          const matchedBy: MatchedByChannel[] = [];
-          if (ftsRank !== undefined) matchedBy.push('fts_bm25');
-          if (exactAliasHit) matchedBy.push('alias_exact');
-          if (exactTagHit) matchedBy.push('tag_exact');
-          if (matchedBy.length === 0) matchedBy.push('filter_scan');
-
-          const baseScore =
-            ftsRank !== undefined ? 1 + -ftsRank / (1 + Math.abs(ftsRank)) : 0.4;
-          const aliasBonus = exactAliasHit || exactTagHit ? 0.5 : 0;
-          const decay =
-            rev.validity === 'effective' ? (fm.stage === 'frozen' ? 0.6 : 1.0) : 0.25;
-          const score = (baseScore + aliasBonus) * decay;
-
-          candidates.push({
-            item: buildArchivedItem(row, rev, score, obsStatus),
-            rawScore: score,
-            todoSortKey: buildCandidateSortKey(row, rev),
-            trace: {
-              matched_by: matchedBy,
-              fts_rank: ftsRank ?? null,
-              base_score: Number(baseScore.toFixed(6)),
-              alias_bonus: aliasBonus,
-              hop_bonus: 0,
-              stage_decay: decay,
-              final_score: Number(score.toFixed(4)),
-            },
-          });
+          addArchivedCandidate(row, rev, obsStatus, { ftsRank, exactAliasHit, exactTagHit });
         }
       }
     }
@@ -581,33 +532,24 @@ export function searchEntries(
       hasEventFilter,
       ...(occurredAfterMs !== undefined ? { occurredAfterMs } : {}),
       ...(occurredBeforeMs !== undefined ? { occurredBeforeMs } : {}),
-      nowMs: now.getTime(),
+      nowMs,
     }),
   );
 
-  if (useTodoBoardSort) {
-    candidates.sort((a, b) => {
-      if (a.todoSortKey && b.todoSortKey) {
-        return compareTodoBoardKeys(a.todoSortKey, b.todoSortKey);
-      }
-      return (
-        b.rawScore - a.rawScore ||
-        a.item.id.localeCompare(b.item.id) ||
-        (b.item.version ?? 0) - (a.item.version ?? 0)
-      );
-    });
-  } else {
-    candidates.sort(
-      (a, b) =>
-        b.rawScore - a.rawScore ||
-        a.item.id.localeCompare(b.item.id) ||
-        (b.item.version ?? 0) - (a.item.version ?? 0),
+  candidates.sort((a, b) => {
+    if (useTodoBoardSort && a.todoSortKey && b.todoSortKey) {
+      return compareTodoBoardKeys(a.todoSortKey, b.todoSortKey);
+    }
+    return (
+      b.item.score - a.item.score ||
+      a.item.id.localeCompare(b.item.id) ||
+      (b.item.version ?? 0) - (a.item.version ?? 0)
     );
-  }
+  });
 
   const total = candidates.length;
   const sliced = candidates.slice(0, input.limit).map((cand) => {
-    const rounded = Number(cand.rawScore.toFixed(4));
+    const rounded = Number(cand.item.score.toFixed(4));
     return {
       ...cand.item,
       score: rounded,

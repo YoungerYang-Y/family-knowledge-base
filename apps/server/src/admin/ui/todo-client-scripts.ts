@@ -65,6 +65,7 @@ function closeQuickTodoModal() {
   if (!hasOpenOverlay()) document.body.style.overflow = '';
 }
 let todoChecklistBusy = false;
+let todoBoardRequestId = 0;
 async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
   if (todoChecklistBusy) return;
   const panel = document.getElementById('todo-drawer-panel');
@@ -74,7 +75,14 @@ async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
   const verInput = form?.querySelector('input[name="base_version"]');
   if (!form || !bodyArea || !verInput) return;
 
-  const lines = bodyArea.value.split(/\r?\n/);
+  // 预览行号只适用于最近一次保存的正文。
+  if (bodyArea.value !== bodyArea.defaultValue) {
+    showTodoToast('正文有未保存修改，请先保存后再勾选步骤', true);
+    return;
+  }
+
+  const originalBody = bodyArea.value;
+  const lines = originalBody.split(/\r\n|\r|\n/);
   const origLine = lines[lineIdx];
   if (typeof origLine !== 'string') return;
   const match = origLine.match(/^(\s*[-*]\s+\[)([ xX])(\]\s*.*)$/);
@@ -84,6 +92,7 @@ async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
   const nextBody = lines.join('\n');
 
   todoChecklistBusy = true;
+  bodyArea.readOnly = true;
   const allCheckBtns = Array.from(panel.querySelectorAll('[data-drawer-check-btn="1"]'));
   allCheckBtns.forEach((b) => { b.disabled = true; });
 
@@ -97,6 +106,11 @@ async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
       body: fd,
     });
     const data = await res.json().catch(() => ({}));
+    // 同一个抽屉容器可能已切换到另一张卡片。
+    if (panel.querySelector('form[data-todo-ajax="1"]') !== form) {
+      if (res.ok || res.status === 409) fetchTodoBoard();
+      return;
+    }
     if (!res.ok) {
       showTodoToast(data.error || data.message || ('步骤更新失败 (HTTP ' + res.status + ')'), true);
       if (res.status === 409) {
@@ -105,7 +119,13 @@ async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
       }
       return;
     }
-    bodyArea.value = nextBody;
+    if (data.status === 'QUEUED') {
+      showTodoToast('步骤变更已进入审批队列，审批通过后生效', false);
+      return;
+    }
+    if (bodyArea.value === originalBody) bodyArea.value = nextBody;
+    else showTodoToast('步骤已保存，正文还有未保存的修改，请核对后保存', true);
+    bodyArea.defaultValue = nextBody;
     if (data.version) {
       verInput.value = String(data.version);
       panel.querySelectorAll('input[name="base_version"]').forEach((i) => { i.value = String(data.version); });
@@ -136,6 +156,7 @@ async function toggleTodoDrawerChecklistItem(todoId, lineIdx, btnEl) {
     showTodoToast('网络异常，步骤未保存', true);
   } finally {
     todoChecklistBusy = false;
+    bodyArea.readOnly = false;
     allCheckBtns.forEach((b) => { b.disabled = false; });
   }
 }
@@ -229,6 +250,7 @@ document.addEventListener('drop', async (e) => {
 async function fetchTodoBoard() {
   const bodyEl = document.getElementById('todo-board-body');
   if (!bodyEl) return;
+  const requestId = ++todoBoardRequestId;
   const params = new URLSearchParams();
   params.set('tview', todoState.view);
   const map = {
@@ -256,8 +278,10 @@ async function fetchTodoBoard() {
   bodyEl.style.opacity = '0.6';
   try {
     const res = await fetch('/partials/todos?' + params.toString());
+    if (requestId !== todoBoardRequestId) return;
     if (!res.ok) return;
     const data = await res.json();
+    if (requestId !== todoBoardRequestId) return;
     bodyEl.innerHTML = data.boardHtml || '';
     if (data.summary) {
       const kpiMap = {
@@ -302,7 +326,7 @@ async function fetchTodoBoard() {
     for (const [k, v] of params.entries()) if (v) url.searchParams.set(k, v);
     history.replaceState(null, '', url.toString());
   } catch {} finally {
-    bodyEl.style.opacity = '';
+    if (requestId === todoBoardRequestId) bodyEl.style.opacity = '';
   }
 }
 function scheduleFilterTodos() {

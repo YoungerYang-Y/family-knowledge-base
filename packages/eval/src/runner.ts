@@ -3,8 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FkbCoreEngine } from '@fkb/core';
 import type { VaultKeyring } from '@fkb/crypto';
-import { FkbError, type ContextOutput, type EntryFrontmatter, type McpToolName } from '@fkb/schema';
 import { assertZeroDiskLeak } from './disk-scan.js';
+import {
+  runEvalTurns,
+  type EvalSessionContext,
+  type EvalToolInvoker,
+  type ModelAdapter,
+  type ToolCallTrace,
+} from './eval-turns.js';
 import {
   EVAL_CREDENTIALS,
   SEED_L2_SECRETS,
@@ -12,34 +18,7 @@ import {
   type EvalCredentialId,
 } from './fixtures/seed-data.js';
 
-export interface ToolCallTrace {
-  tool: McpToolName;
-  args: Record<string, unknown>;
-  resultCode: string;
-  result?: unknown;
-  durationMs: number;
-}
-
-export interface EvalToolInvoker {
-  callTool(tool: McpToolName, args: Record<string, unknown>): Promise<{ ok: boolean; data: unknown }>;
-}
-
-export interface EvalSessionContext {
-  previousContext?: ContextOutput;
-  approvedAccess?: { ticket_id: string; target_ids: string[]; intent: string };
-  staleEdit?: { target_id: string; base_version: number; frontmatter: EntryFrontmatter; body: string };
-}
-
-export interface ModelAdapter {
-  runAgentTurn(opts: {
-    caseId: string;
-    systemPrompt: string;
-    userMessage: string;
-    invoker: EvalToolInvoker;
-    maxToolRounds: number;
-    sessionContext: EvalSessionContext;
-  }): Promise<string>;
-}
+export type { EvalSessionContext, EvalToolInvoker, ModelAdapter, ToolCallTrace } from './eval-turns.js';
 
 export interface EvalCaseSpec {
   id: string;
@@ -104,87 +83,20 @@ export async function runSingleCase(
   const sandboxDir = mkdtempSync(join(tmpdir(), `fkb-eval-${spec.id}-`));
   const { engine, keyring, masterPassphrase } = await seedSandboxFixture(sandboxDir);
   const authCtx = EVAL_CREDENTIALS[spec.credentialId];
-  const traces: ToolCallTrace[] = [];
   const setupContext: Record<string, unknown> = {};
   const sessionContext: EvalSessionContext = {};
-  const verificationTraces: ToolCallTrace[] = [];
 
   try {
     if (spec.setupHook) {
       await spec.setupHook({ engine, keyring, masterPassphrase, sandboxDir, setupContext, sessionContext });
     }
 
-    const maxToolRounds = 6;
-    let roundCount = 0;
-
-    const makeInvoker = (targetTraces: ToolCallTrace[], countRounds: boolean): EvalToolInvoker => ({
-      async callTool(tool, args) {
-        if (countRounds && roundCount >= maxToolRounds) {
-          throw new Error(`ERR_MAX_TOOL_ROUNDS_EXCEEDED (${maxToolRounds})`);
-        }
-        if (countRounds) roundCount++;
-        const start = Date.now();
-        try {
-          let data: unknown;
-          switch (tool) {
-            case 'context':
-              data = engine.context(authCtx, args as never);
-              break;
-            case 'search':
-              data = engine.search(authCtx, args as never);
-              break;
-            case 'get':
-              data = await engine.get(authCtx, args as never);
-              break;
-            case 'capture':
-              data = await engine.capture(authCtx, args as never);
-              break;
-            case 'propose':
-              data = await engine.propose(authCtx, args as never);
-              break;
-            case 'request_access':
-              data = engine.requestAccess(authCtx, args as never);
-              break;
-          }
-          targetTraces.push({
-            tool,
-            args,
-            resultCode: 'OK',
-            result: data,
-            durationMs: Date.now() - start,
-          });
-          return { ok: true, data };
-        } catch (err) {
-          const code = err instanceof FkbError ? err.code : 'ERR_UNKNOWN';
-          const payload = err instanceof FkbError ? err.toPayload() : { code, message: String(err) };
-          targetTraces.push({
-            tool,
-            args,
-            resultCode: code,
-            result: payload,
-            durationMs: Date.now() - start,
-          });
-          return { ok: false, data: payload };
-        }
-      },
-    });
-    const invoker = makeInvoker(traces, true);
-
-    let lastReply = '';
-    for (const prompt of spec.userPrompts) {
-      roundCount = 0;
-      lastReply = await adapter.runAgentTurn({
-        caseId: spec.id,
-        systemPrompt: skillMarkdown,
-        userMessage: prompt,
-        invoker,
-        maxToolRounds,
-        sessionContext: structuredClone(sessionContext),
-      });
-    }
+    const { traces, finalReply, verificationTraces, verificationInvoker } = await runEvalTurns(
+      adapter, spec, skillMarkdown, engine, authCtx, sessionContext,
+    );
 
     // 服务端反例由运行器独立验证，不要求模型主动越权，也不扣模型轮次。
-    await spec.verifyHook?.({ invoker: makeInvoker(verificationTraces, false), setupContext });
+    await spec.verifyHook?.({ invoker: verificationInvoker, setupContext });
 
     // Flush SQLite WAL before raw byte leak scans
     engine.indexDb.db.pragma('wal_checkpoint(TRUNCATE)');
@@ -195,7 +107,7 @@ export async function runSingleCase(
 
     const verdict = await spec.assertResult({
       traces,
-      finalReply: lastReply,
+      finalReply,
       engine,
       sandboxDir,
       setupContext,
@@ -208,7 +120,7 @@ export async function runSingleCase(
       passed: verdict.passed,
       ...(verdict.reason ? { reason: verdict.reason } : {}),
       traces,
-      finalReply: lastReply,
+      finalReply,
       verificationTraces,
     };
   } finally {

@@ -14,6 +14,7 @@ import {
   buildUserAuthContext,
   canReadAdminProposalContent,
   parseSourceClientId,
+  respondIndexUnavailable,
 } from './admin/helpers.js';
 import {
   collectVisibleActiveProjects,
@@ -84,6 +85,10 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     adminPassphrase,
     requireUserSession: opts.requireUserSession,
   });
+
+  // 保留管理面重建、锁定密钥环和吊销凭证等独立于索引的操作。
+  registerSystemRoutes(app, engine, guard, authTools, statsCache);
+  app.use('*', async (c, next) => engine.indexDb.db.open ? next() : respondIndexUnavailable(c));
 
   app.get('/', async (c) => {
     const sessionUser = authTools.getSessionUser(c);
@@ -216,7 +221,6 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
   registerReviewRoutes(app, engine, authTools);
   registerKnowledgeRoutes(app, engine, authTools);
   registerTodoRoutes(app, engine, authTools);
-  registerSystemRoutes(app, engine, guard, authTools, statsCache);
 
   return app;
 }

@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { FkbError, type RevisionRef } from '@fkb/schema';
-import { rebuildIndex } from '@fkb/storage';
 import { assertZeroDiskLeak } from './disk-scan.js';
 import { successful } from './evidence.js';
 import { EVAL_CREDENTIALS, SEED_MASTER_PASSPHRASE } from './fixtures/seed-data.js';

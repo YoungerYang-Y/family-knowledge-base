@@ -244,7 +244,8 @@ export function renderDrawerTemplateHtml(
 
               <div class="space-y-1.5">
                 <label class="block text-xs font-medium text-ink-secondary">备注与 Markdown 清单</label>
-                <textarea name="body" rows="4" placeholder="- [ ] 步骤一&#10;- [ ] 步骤二…" class="${TEXTAREA} font-mono text-xs leading-relaxed">${escapeHtml(card.body_plain)}</textarea>
+                <textarea name="body" rows="4" placeholder="- [ ] 步骤一&#10;- [ ] 步骤二…" class="${TEXTAREA} font-mono text-xs leading-relaxed">
+${escapeHtml(card.body_plain)}</textarea>
               </div>
 
               <div class="flex items-center justify-end gap-2 pt-1">

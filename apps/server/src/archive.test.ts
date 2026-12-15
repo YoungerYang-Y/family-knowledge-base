@@ -301,6 +301,117 @@ it('派生库已提交但控制库最终提交失败时停用索引，恢复后�
   expect(existsSync(marker)).toBe(false);
 });
 
+it('批次回滚后重建失败不复用旧索引，重试成功前不追加流水', async () => {
+  const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
+  const original = entry();
+  await engine.propose(steward, input(original, { batch_id: 'broken-rebuild' }));
+  const search = () => engine.search(ctx, {
+    query: 'v1', limit: 10, include_recent_captures: false, unconsolidated_only: false,
+  });
+  expect(search().total).toBe(1);
+  const blocker = `${engine.paths.indexDbFile}.rebuilding.${process.pid}`;
+  mkdirSync(blocker);
+  expect(() => engine.rollbackBatch('broken-rebuild')).toThrow(/EISDIR|EPERM/);
+  expect(engine.gitRepo.listEntryFiles()).toEqual([]);
+  expect(engine.controlDb.listBatchCommits('broken-rebuild')[0]?.reverted_at).toBe(now);
+  expect(engine.indexDb.db.open).toBe(false);
+  expect(search).toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+  expect(() => engine.context(ctx)).toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+  await expect(engine.get(ctx, { ids: [original.id] })).rejects.toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+  await expect(engine.propose(ctx, input(entry()))).rejects.toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+  expect(() => engine.reconcileIndex()).toThrow(/EISDIR|EPERM/);
+  expect(engine.indexDb.db.open).toBe(false);
+  const capture = { kind: 'note' as const, domain: 'home', content: '临时流水', idempotency_key: generateUlid() };
+  await expect(engine.capture(ctx, capture)).rejects.toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+  expect(engine.captureStore.readAllActiveCaptures()).toEqual([]);
+  expect(() => engine.rollbackBatch('broken-rebuild')).toThrow('ERR_INDEX_RECOVERY_REQUIRED');
+
+  rmSync(blocker, { recursive: true });
+  expect(engine.reconcileIndex().entriesIndexed).toBe(0);
+  expect(search().total).toBe(0);
+  expect((await engine.capture(ctx, capture)).status).toBe('CAPTURED');
+  expect(engine.captureStore.readAllActiveCaptures()).toHaveLength(1);
+});
+
+it.each([false, true])('解密过程中批次被撤回，不返回读取开始时缓存的旧条目，重建失败=%s', async (fail) => {
+  await keyring.unlock('testing-passphrase-2026');
+  const sealed = entry({ sensitivity: 'L2' });
+  await engine.approveProposal(await queue(input(sealed)));
+  const { ticket_id } = engine.requestAccess(ctx, {
+    mode: 'consume', target_ids: [sealed.id], intent: '混合读取', idempotency_key: generateUlid(),
+  });
+  engine.approveTicket(ticket_id);
+  const removed = entry();
+  await engine.propose({ ...ctx, client: { ...ctx.client, can_curate: true } },
+    input(removed, { batch_id: 'during-read' }));
+  const pending = engine.get(ctx, { ids: [removed.id, sealed.id], ticket_id });
+  if (fail) {
+    mkdirSync(`${engine.paths.indexDbFile}.rebuilding.${process.pid}`);
+    expect(() => engine.rollbackBatch('during-read')).toThrow(/EISDIR|EPERM/);
+  } else {
+    expect(engine.rollbackBatch('during-read').revertedShas).toHaveLength(1);
+  }
+  await expect(pending).rejects.toMatchObject({
+    code: 'ERR_OPTIMISTIC_LOCK_CONFLICT', message: expect.stringContaining(fail ? '索引已停用' : '索引已重建'),
+  });
+  expect(engine.controlDb.getAccessTicket(ticket_id)?.used_reads).toBe(1);
+  const audit = readFileSync(join(engine.paths.auditDir, 'audit-2026-12.jsonl'), 'utf8');
+  expect(JSON.parse(audit.trimEnd().split('\n').at(-1)!)).toMatchObject({
+    action: 'TICKET_CONSUME', result: `INDEX_INVALIDATED:${ticket_id}`,
+  });
+});
+
+it('管理面重建失败明确返回 503，保留重建入口并在成功后恢复访问', async () => {
+  const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
+  await engine.propose(steward, input(entry(), { batch_id: 'recovery' }));
+  const admin = createAdminApp({ engine });
+  const post = (path: string) => admin.request(path, { method: 'POST' });
+  const blocker = `${engine.paths.indexDbFile}.rebuilding.${process.pid}`;
+  mkdirSync(blocker);
+  const rollback = await post('/batches/recovery/rollback');
+  expect(rollback.status).toBe(503);
+  expect(await rollback.json()).toMatchObject({ code: 'ERR_INDEX_RECOVERY_REQUIRED' });
+  expect((await admin.request('/')).status).toBe(503);
+  expect((await post('/ops/reconcile')).status).toBe(503);
+  expect((await post('/batches/recovery/rollback')).status).toBe(503);
+  rmSync(blocker, { recursive: true });
+  expect((await post('/ops/reconcile')).status).toBe(200);
+  expect((await admin.request('/')).status).toBe(200);
+});
+
+it('批次先撤回一条再遇冲突时 API 返回 409，表单提示冲突提交和已撤回数量', async () => {
+  const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
+  const conflict = entry(), removable = entry();
+  await engine.propose(steward, input(conflict, { batch_id: 'partial' }));
+  const conflictSha = engine.gitRepo.getHeadSha()!;
+  await engine.propose(steward, input(removable, { batch_id: 'partial' }));
+  const removedSha = engine.gitRepo.getHeadSha()!;
+  await engine.propose(ctx, update(conflict));
+  const admin = createAdminApp({ engine });
+  const path = '/batches/partial/rollback?tab=governance';
+  const api = await admin.request(path, { method: 'POST' });
+  expect(api.status).toBe(409);
+  expect(await api.json()).toMatchObject({
+    status: 'ROLLBACK_CONFLICT', batch_id: 'partial', conflictSha, revertedShas: [removedSha],
+  });
+  expect(engine.indexDb.getEntryMeta(conflict.id)?.version).toBe(2);
+  expect(engine.indexDb.getEntryMeta(removable.id)).toBeNull();
+  expect(engine.controlDb.listBatchCommits('partial').map(row => row.reverted_at)).toEqual([now, null]);
+
+  const html = await admin.request(path, { method: 'POST', headers: { Accept: 'text/html' } });
+  expect(html.status).toBe(303);
+  const params = new URL(html.headers.get('location')!, 'http://localhost').searchParams;
+  expect(params.get('tab')).toBe('governance');
+  expect(params.has('msg')).toBe(false);
+  expect(params.get('err')).toContain(conflictSha);
+  expect(params.get('err')).toMatch(/已撤回 0 个提交.*人工处理/);
+
+  await engine.propose(steward, input(entry(), { batch_id: 'clean' }));
+  const ok = await admin.request('/batches/clean/rollback', { method: 'POST' });
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ status: 'ROLLED_BACK', batch_id: 'clean' });
+});
+
 it('控制库已提交但恢复文件未清理，重建保留已确认版本和原回执', async () => {
   const p = input(entry());
   const saved = await engine.propose(ctx, p);

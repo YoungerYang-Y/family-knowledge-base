@@ -116,6 +116,10 @@ export class FkbCoreEngine {
     return this.now();
   }
 
+  private assertIndexAvailable(): void {
+    if (!this.indexDb.db.open) throw new Error('ERR_INDEX_RECOVERY_REQUIRED');
+  }
+
   get dryRun(): boolean {
     const val = this.controlDb.getState('auto_archive_dry_run');
     return val === null ? true : val === 'true';
@@ -222,18 +226,21 @@ export class FkbCoreEngine {
   /* ============================ 1. context ============================ */
 
   context(ctx: AuthContext, rawInput: ContextInput = { include_domain_pack: false }): ContextOutput {
+    this.assertIndexAvailable();
     return buildContext(this.indexDb, ctx, rawInput, this.now(), this.controlDb);
   }
 
   /* ============================ 2. search ============================= */
 
   search(ctx: AuthContext, rawInput: SearchInput): SearchOutput {
+    this.assertIndexAvailable();
     return searchEntries(this.indexDb, this.sessionEcho, ctx, rawInput, this.now());
   }
 
   /* ============================== 3. get ============================== */
 
   async get(ctx: AuthContext, rawInput: GetInput): Promise<GetOutput> {
+    this.assertIndexAvailable();
     return executeGetEntries(this, ctx, rawInput, this.now());
   }
 
@@ -252,6 +259,8 @@ export class FkbCoreEngine {
       );
     }
 
+    // 索引不可用时不能先追加 JSONL，否则失败重试会产生多条流水。
+    this.assertIndexAvailable();
     // INV-09: Coalesced async idempotency (prevents concurrent L2 duplicate writes)
     return this.runIdempotent<CaptureOutput>(
       ctx.client.client_id,
@@ -373,6 +382,7 @@ export class FkbCoreEngine {
 
   async propose(ctx: AuthContext, rawInput: ProposeInput): Promise<ProposeOutput> {
     const input = validateProposeInput(rawInput);
+    this.assertIndexAvailable();
     // INV-09: Coalesced async idempotency
     return this.runIdempotent<ProposeOutput>(
       ctx.client.client_id,
@@ -386,6 +396,7 @@ export class FkbCoreEngine {
   /* ======================== 6. request_access ========================= */
 
   requestAccess(ctx: AuthContext, rawInput: RequestAccessInput): RequestAccessOutput {
+    this.assertIndexAvailable();
     const input = parseSchemaOrThrow(RequestAccessInputSchema, rawInput);
 
     if (input.mode === 'curate' && !ctx.client.can_curate) {
@@ -498,17 +509,12 @@ export class FkbCoreEngine {
     this.controlDb.approveAccessTicket(ticketId, expiresAt, maxReads);
   }
 
-  /**
-   * Safely rebuilds index.sqlite from Git/JSONL and reopens the live engine handle so subsequent
-   * queries and writes never stay bound to an unlinked inode.
-   */
+  /** 重建失败时旧库可能已与 Git 分叉，只有重建成功才重新提供读写。 */
   reconcileIndex(): RebuildIndexResult {
-    this.indexDb.close();
-    try {
-      return rebuildIndex(this.paths.root);
-    } finally {
-      this.indexDb = new IndexDatabase(this.paths.indexDbFile);
-    }
+    if (this.indexDb.db.open) this.indexDb.close();
+    const result = rebuildIndex(this.paths.root);
+    this.indexDb = new IndexDatabase(this.paths.indexDbFile);
+    return result;
   }
 
   /**

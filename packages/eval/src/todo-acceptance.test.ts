@@ -21,7 +21,6 @@ import {
 } from '@fkb/schema';
 import {
   generateUlid,
-  IndexDatabase,
   L2_TODO_STUB_TITLE_PLACEHOLDER,
   parseEntryMarkdown,
   rebuildIndex,

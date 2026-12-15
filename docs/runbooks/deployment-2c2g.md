@@ -7,6 +7,8 @@
 - Node 运行限制：`NODE_OPTIONS=--max-old-space-size=768`（常态 RSS ~150MB）。
 - 禁止在生产机引入重量级 C++ 编译或本地 embedding 模型。
 
+在构建机上运行 `pnpm typecheck`，可同时检查服务端和测试代码的 Node 类型。运行 `pnpm test` 时，附件上传回归用例会验证声明长度超限和分块上传途中超限两种情况，后者还会检查请求流是否提前取消。
+
 ## 2. 进程守护（systemd）
 
 服务模板见 [ops/systemd/fkb-server.service](../../ops/systemd/fkb-server.service)：

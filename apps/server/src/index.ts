@@ -62,6 +62,9 @@ export function createPublicApp(opts: PublicAppOptions): Hono {
   app.all('/mcp', async (c) => {
     const auth = authenticatePublicRequest(c);
     if (!auth.ok) return auth.response;
+    if (!engine.indexDb.db.open) {
+      return c.json({ code: 'ERR_INDEX_RECOVERY_REQUIRED', message: '索引暂不可用，请等待管理员重建。' }, 503);
+    }
 
     return handleMcpHttpRequest(c.req.raw, {
       engine,

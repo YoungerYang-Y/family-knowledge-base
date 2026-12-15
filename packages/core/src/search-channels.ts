@@ -20,8 +20,7 @@ import { wrapUntrustedData } from './untrusted.js';
 
 export interface InternalSearchCandidate {
   item: SearchOutput['results'][number];
-  rawScore: number;
-  trace: SearchItemTrace;
+  trace: Omit<SearchItemTrace, 'final_score'>;
   todoSortKey?: TodoBoardSortKey;
 }
 
@@ -226,7 +225,6 @@ export function collectEphemeralSearchCandidates(
         tags: [],
         related_entity_ids: [],
       },
-      rawScore: 0.7,
       trace: {
         matched_by: ['recent_capture'],
         fts_rank: null,
@@ -234,7 +232,6 @@ export function collectEphemeralSearchCandidates(
         alias_bonus: 0,
         hop_bonus: 0,
         stage_decay: 1,
-        final_score: 0.7,
       },
     });
   }
@@ -269,7 +266,6 @@ export function collectEphemeralSearchCandidates(
           tags: [],
           related_entity_ids: [],
         },
-        rawScore: 0.75,
         trace: {
           matched_by: ['session_echo'],
           fts_rank: null,
@@ -277,7 +273,6 @@ export function collectEphemeralSearchCandidates(
           alias_bonus: 0,
           hop_bonus: 0,
           stage_decay: 1,
-          final_score: 0.75,
         },
       });
     }

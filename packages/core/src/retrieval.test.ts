@@ -213,6 +213,13 @@ describe('相关性排序', () => {
     expect(
       searchEntries(db, echo, ctx, { ...searchInput, include_history: true }, NOW).results.map((r) => r.id),
     ).toEqual([alias.id, archived.id, frozen.id, superseded.id]);
+    const traced = searchEntries(db, echo, ctx, { ...searchInput, include_history: true, trace: true }, NOW);
+    expect(traced.results.map(r => r.trace?.stage_decay)).toEqual([1, 1, 0.6, 0.25]);
+    expect(traced.results[0]?.trace).toMatchObject({
+      matched_by: ['fts_bm25', 'alias_exact'],
+      alias_bonus: 0.5,
+    });
+    for (const item of traced.results) expect(item.trace?.final_score).toBe(item.score);
   });
 });
 

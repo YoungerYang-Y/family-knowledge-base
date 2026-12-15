@@ -264,11 +264,14 @@ export function saveDeclarativeDomainPackRule(
  * Reverts an auto-committed steward batch in reverse chronological order and rebuilds index (INV-08, P5).
  */
 export function rollbackAutoCommitBatch(host: GovernanceHost, batchId: string): RevertBatchResult {
+  if (!host.indexDb.db.open) throw new Error('ERR_INDEX_RECOVERY_REQUIRED');
   const rows = host.controlDb
     .listBatchCommits(batchId)
     .filter((r) => r.reverted_at === null);
   const shas = rows.map((r) => r.commit_sha);
   const result = host.gitRepo.revertCommits(shas);
+  // Git 已变更，此后即使批次标记或重建失败也不能继续使用旧索引。
+  if (result.revertedShas.length > 0) host.indexDb.close();
   const nowIso = host.currentTime().toISOString();
 
   for (const sha of result.revertedShas) {

@@ -9,6 +9,7 @@ import {
   getClientIp,
   parseCommaList,
   respondError,
+  respondIndexUnavailable,
   respondOrRedirect,
 } from '../helpers.js';
 import type { DashboardStatsCache } from '../stats.js';
@@ -312,7 +313,18 @@ export function registerSystemRoutes(
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
     const batchId = c.req.param('batchId');
-    const result = engine.rollbackBatch(batchId);
+    let result;
+    try {
+      result = engine.rollbackBatch(batchId);
+    } catch (err) {
+      if (!engine.indexDb.db.open) return respondIndexUnavailable(c);
+      throw err;
+    }
+    statsCache?.invalidate();
+    if (result.conflictSha) {
+      const message = `批次 ${batchId} 回滚在提交 ${result.conflictSha} 发生冲突，已撤回 ${result.revertedShas.length} 个提交，请人工处理。`;
+      return respondError(c, { status: 'ROLLBACK_CONFLICT', batch_id: batchId, ...result, message }, message, 409);
+    }
     return respondOrRedirect(
       c,
       { status: 'ROLLED_BACK', batch_id: batchId, ...result },
@@ -323,7 +335,13 @@ export function registerSystemRoutes(
   app.post('/ops/reconcile', (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
-    const res = engine.reconcileIndex();
+    let res;
+    try {
+      res = engine.reconcileIndex();
+    } catch (err) {
+      if (!engine.indexDb.db.open) return respondIndexUnavailable(c);
+      throw err;
+    }
     statsCache?.invalidate();
     return respondOrRedirect(
       c,
@@ -335,6 +353,7 @@ export function registerSystemRoutes(
   app.post('/ops/patrol', async (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
+    if (!engine.indexDb.db.open) return respondIndexUnavailable(c);
     const res = await runMaintenancePatrol(engine);
     statsCache?.invalidate();
     const failSuffix =

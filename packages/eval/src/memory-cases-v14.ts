@@ -1,5 +1,4 @@
 import { FkbError, type RevisionRef } from '@fkb/schema';
-import { rebuildIndex } from '@fkb/storage';
 import { successful } from './evidence.js';
 import { EVAL_CREDENTIALS } from './fixtures/seed-data.js';
 import { MEMORY_IDS, makeFm, reconcileEngine, seedEntry, type MemoryCaseSpec } from './memory-eval-support.js';

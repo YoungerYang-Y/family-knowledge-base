@@ -344,11 +344,22 @@ export async function executeGetEntries(
       );
     }
     validateTicketForTargets(stores, ctx, input.ticket_id, ids, nowIso, undefined, true);
-    let success = false;
+    const readIndex = stores.indexDb;
+    let result = 'DECRYPT_FAILED';
     try {
-      for (const id of ids) decrypted.set(id, await stores.vaultStore.unsealArchived(id));
+      for (const id of ids) {
+        decrypted.set(id, await stores.vaultStore.unsealArchived(id));
+        // 解密让出执行权期间可能发生回滚，旧索引的预载行和时间轴不能跨重建返回。
+        if (!readIndex.db.open) {
+          result = 'INDEX_INVALIDATED';
+          throw new FkbError(
+            'ERR_OPTIMISTIC_LOCK_CONFLICT',
+            stores.indexDb.db.open ? '读取期间索引已重建，请重新读取' : '读取期间索引已停用，请等待管理员重建',
+          );
+        }
+      }
       if (!stores.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
-      success = true;
+      result = 'OK';
     } finally {
       stores.auditStore.append({
         timestamp: nowIso,
@@ -356,7 +367,7 @@ export async function executeGetEntries(
         actor_client_id: ctx.client.client_id,
         action: 'TICKET_CONSUME',
         target_ids: ids,
-        result: `${success ? 'OK' : 'DECRYPT_FAILED'}:${input.ticket_id}`,
+        result: `${result}:${input.ticket_id}`,
       });
     }
   } else if (input.ticket_id && relatedL2Targets.size) {
