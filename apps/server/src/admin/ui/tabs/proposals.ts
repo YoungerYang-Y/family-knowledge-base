@@ -9,6 +9,7 @@ import {
   PILL,
   renderClientBadge,
   renderEmptyState,
+  renderPaginationBar,
 } from '../tokens.js';
 
 /** 渲染「例外审批队列」页签 */
@@ -16,19 +17,38 @@ export function renderProposalsTab(
   vm: AdminDashboardViewModel,
   clientLabels: Map<string, string>,
 ): string {
+  const countsByEx = new Map<string, number>();
+  for (const { row } of vm.proposals) {
+    countsByEx.set(row.exception_type, (countsByEx.get(row.exception_type) ?? 0) + 1);
+  }
+  const filterDefs: Array<{ code: string; label: string }> = [
+    { code: 'DECISION_CONFIRM', label: '决定待确认' },
+    { code: 'SENSITIVITY_FUSE', label: 'L2 熔断' },
+    { code: 'HIGH_IMPORTANCE', label: '高重要度' },
+    { code: 'CONFLICT', label: '冲突/争议' },
+    { code: 'DESTRUCTIVE', label: '破坏性' },
+    { code: 'QUOTA_CIRCUIT_BREAK', label: '配额熔断' },
+    { code: 'DRY_RUN_AUTO', label: 'Dry-Run' },
+  ];
+  const filterBtnCls =
+    'prop-filter cursor-pointer rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 data-[active=true]:border-slate-900 data-[active=true]:bg-slate-900 data-[active=true]:text-white';
+
   return `<section class="panel space-y-5 ${vm.activeTab === 'proposals' ? '' : 'hidden'}" data-panel="proposals">
     <header class="flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight text-slate-900">例外审批队列</h1>
-        <p class="mt-1 text-sm text-slate-500">高重要度变更、冲突、L2 熔断或 Dry-Run 期间的入库提案都在这里裁决。</p>
+        <p class="mt-1 text-sm text-slate-500">高重要度变更、决定确认、冲突、L2 熔断或 Dry-Run 期间的入库提案都在这里裁决。</p>
       </div>
       ${
         vm.proposals.length > 0
           ? `<div id="proposal-type-filters" class="flex flex-wrap items-center gap-1.5">
-              <button type="button" onclick="filterProposals('')" data-active="true" class="prop-filter cursor-pointer rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 data-[active=true]:border-slate-900 data-[active=true]:bg-slate-900 data-[active=true]:text-white">全部 (${vm.proposals.length})</button>
-              <button type="button" onclick="filterProposals('SENSITIVITY_FUSE')" data-active="false" class="prop-filter cursor-pointer rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 data-[active=true]:border-slate-900 data-[active=true]:bg-slate-900 data-[active=true]:text-white">L2 熔断</button>
-              <button type="button" onclick="filterProposals('HIGH_IMPORTANCE')" data-active="false" class="prop-filter cursor-pointer rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 data-[active=true]:border-slate-900 data-[active=true]:bg-slate-900 data-[active=true]:text-white">高重要度</button>
-              <button type="button" onclick="filterProposals('DRY_RUN_AUTO')" data-active="false" class="prop-filter cursor-pointer rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 data-[active=true]:border-slate-900 data-[active=true]:bg-slate-900 data-[active=true]:text-white">Dry-Run</button>
+              <button type="button" data-ex-filter="" onclick="filterProposals('')" data-active="true" class="${filterBtnCls}">全部 (${vm.proposals.length})</button>
+              ${filterDefs
+                .map(({ code, label }) => {
+                  const cnt = countsByEx.get(code) ?? 0;
+                  return `<button type="button" data-ex-filter="${code}" onclick="filterProposals('${code}')" data-active="false" class="${filterBtnCls}">${label}${cnt > 0 ? ` (${cnt})` : ''}</button>`;
+                })
+                .join('')}
             </div>`
           : ''
       }
@@ -72,7 +92,9 @@ export function renderProposalsTab(
                 </article>`;
               })
               .join('')}
-          </div>`
+          </div>
+          <div id="proposals-empty-filter" class="${CARD} hidden py-10 text-center text-xs text-slate-400">没有符合当前筛选类型的待裁决提案。</div>
+          ${renderPaginationBar({ key: 'proposals', defaultSize: 5, sizeOptions: [5, 10, 20], cardWrap: true })}`
     }
 
     <details class="group ${CARD} p-5" ${vm.proposals.length === 0 && vm.resolvedProposals.length > 0 ? 'open' : ''}>
@@ -95,7 +117,7 @@ export function renderProposalsTab(
                       <th class="pb-2 text-right font-medium">时间</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-slate-100">
+                  <tbody id="resolved-proposals-tbody" class="divide-y divide-slate-100">
                     ${vm.resolvedProposals
                       .map((p) => {
                         const badge = exceptionLabel(p.exception_type);
@@ -110,6 +132,9 @@ export function renderProposalsTab(
                       .join('')}
                   </tbody>
                 </table>
+              </div>
+              <div class="-mx-5 -mb-5 mt-4 overflow-hidden rounded-b-2xl">
+                ${renderPaginationBar({ key: 'resolvedProposals', defaultSize: 10, sizeOptions: [10, 20, 50] })}
               </div>`
         }
       </div>

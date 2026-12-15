@@ -9,6 +9,7 @@ import {
   ICON,
   INPUT,
   PILL,
+  renderPaginationBar,
 } from '../tokens.js';
 
 /** 渲染「成员与接入凭证」页签 */
@@ -112,7 +113,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
               <th class="px-5 py-3 text-right font-medium">操作</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-100">
+          <tbody id="credentials-tbody" class="divide-y divide-slate-100">
             ${vm.credentials
               .map((cr) => {
                 const auds = parseJsonArray(cr.allowed_audiences_json);
@@ -163,6 +164,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
           </tbody>
         </table>
       </div>
+      ${vm.credentials.length > 0 ? renderPaginationBar({ key: 'credentials', defaultSize: 5, sizeOptions: [5, 10, 20] }) : ''}
     </div>
 
     <div class="${CARD} overflow-hidden">
@@ -193,7 +195,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
               <th class="px-5 py-3 text-right font-medium">操作</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-100">
+          <tbody id="users-tbody" class="divide-y divide-slate-100">
             ${vm.users
               .map((u) => {
                 const ws = parseJsonArray(u.allowed_workspaces_json);
@@ -223,6 +225,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
           </tbody>
         </table>
       </div>
+      ${vm.users.length > 0 ? renderPaginationBar({ key: 'users', defaultSize: 5, sizeOptions: [5, 10, 20] }) : ''}
     </div>
   </section>`;
 }

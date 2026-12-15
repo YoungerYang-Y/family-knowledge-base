@@ -5,19 +5,25 @@ import type { AuditLogRecord, CaptureRecentRow, EntryMetaRow } from '@fkb/storag
 import { parseJsonArray, toLocalDateKey } from './helpers.js';
 import type { AdminDashboardStats, DailyActivityPoint } from './types.js';
 
-/** 统计 CAS 附件目录文件数与总字节数 */
+/** 递归统计 CAS 附件目录（含 2 位十六进制分片子目录）文件数与总字节数 */
 function countCasAttachments(casDir: string): { count: number; totalBytes: number } {
   if (!existsSync(casDir)) return { count: 0, totalBytes: 0 };
   let count = 0;
   let totalBytes = 0;
-  try {
-    for (const file of readdirSync(casDir)) {
-      const st = statSync(join(casDir, file));
-      if (st.isFile()) {
+  const walk = (dir: string): void => {
+    for (const file of readdirSync(dir)) {
+      const fullPath = join(dir, file);
+      const st = statSync(fullPath);
+      if (st.isDirectory()) {
+        walk(fullPath);
+      } else if (st.isFile()) {
         count++;
         totalBytes += st.size;
       }
     }
+  };
+  try {
+    walk(casDir);
   } catch {
     return { count: 0, totalBytes: 0 };
   }
@@ -55,14 +61,14 @@ function build7DayActivity(
   return days;
 }
 
-/** 读取本月最近 50 条审计日志 */
+/** 读取本月最近 200 条审计日志 */
 export function loadRecentAudits(engine: FkbCoreEngine, ym: string): AuditLogRecord[] {
   const auditFile = join(engine.paths.auditDir, `audit-${ym}.jsonl`);
   if (!existsSync(auditFile)) return [];
   return readFileSync(auditFile, 'utf8')
     .split('\n')
     .filter((l) => l.trim().length > 0)
-    .slice(-50)
+    .slice(-200)
     .reverse()
     .map((l) => JSON.parse(l) as AuditLogRecord);
 }

@@ -19,7 +19,7 @@ export function renderOverviewTab(
   clientLabels: Map<string, string>,
 ): string {
   const activeCredsCount = vm.credentials.filter((c) => !c.revoked_at).length;
-  const totalEntries = vm.entries.length;
+  const totalEntries = vm.totalEntries;
   const pendingActionCount = vm.proposals.length + vm.pendingTickets.length;
   const consolidationPct =
     vm.stats.totalCaptures > 0
@@ -42,7 +42,7 @@ export function renderOverviewTab(
   const topTags = Object.entries(vm.stats.byTag).sort((a, b) => b[1] - a[1]);
 
   const recentFeed = [
-    ...vm.captures.slice(0, 8).map((c) => ({
+    ...vm.recentCaptures.slice(0, 8).map((c) => ({
       title: c.content_l1,
       audience: c.audience,
       domain: c.domain,
@@ -52,7 +52,7 @@ export function renderOverviewTab(
         ? `<span class="${PILL} bg-emerald-50 text-emerald-700">已整理</span>`
         : `<span class="${PILL} bg-slate-100 text-slate-600">流水</span>`,
     })),
-    ...vm.entries.slice(0, 8).map((e) => ({
+    ...vm.recentEntries.slice(0, 8).map((e) => ({
       title: e.stub_title,
       audience: e.audience,
       domain: e.domain,

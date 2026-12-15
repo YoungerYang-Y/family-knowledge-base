@@ -1,6 +1,14 @@
-import type { AuthContext, FkbCoreEngine } from '@fkb/core';
-import type { Audience, EntryType, Importance } from '@fkb/schema';
-import type { UserRow } from '@fkb/storage';
+import {
+  canAccessSpace,
+  evaluateObservationAtRead,
+  getCachedEntryMeta,
+  rowToFrontmatterFromIndex,
+  type AuthContext,
+  type FkbCoreEngine,
+  type TimelineCache,
+} from '@fkb/core';
+import { EntryFrontmatterSchema, type Audience, type EntryFrontmatter, type EntryType, type Importance } from '@fkb/schema';
+import type { EntryMetaRow, ProposalQueueRow, UserRow } from '@fkb/storage';
 import type { Context } from 'hono';
 
 const LOCAL_TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
@@ -164,6 +172,129 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/** 依据已登录用户构造管理面鉴权上下文 */
+export function buildUserAuthContext(user: UserRow): AuthContext {
+  const allowedWorkspaces = parseJsonArray(user.allowed_workspaces_json);
+  return {
+    user: {
+      user_id: user.user_id,
+      display_name: user.display_name,
+      role: user.role,
+      allowed_workspaces: allowedWorkspaces,
+      l2_arbiter_user_id: user.l2_arbiter_user_id,
+    },
+    client: {
+      client_id: 'admin-ui',
+      user_id: user.user_id,
+      label: 'Admin Console',
+      allowed_audiences: ['private', 'family', 'workspace'],
+      workspace_whitelist: null,
+      can_curate: false,
+    },
+  };
+}
+
+/** 管理面与 MCP 共用观察读取阻断规则；过期或争议本身不影响人工复核。 */
+export function canReadAdminEntry(
+  engine: FkbCoreEngine,
+  ctx: AuthContext,
+  row: EntryMetaRow,
+  timelineCache?: TimelineCache,
+): boolean {
+  if (row.stage === 'deleted' || !canAccessSpace(ctx, {
+    audience: row.audience as Audience,
+    owner_id: row.owner_id ?? undefined,
+    domain: row.domain,
+  })) return false;
+  return row.knowledge_kind !== 'observation' || !evaluateObservationAtRead(
+    engine.indexDb, ctx, rowToFrontmatterFromIndex(row), engine.currentTime().getTime(), timelineCache,
+  ).blocked;
+}
+
+/** 同时检查提案新观察与 Diff 的旧目标，隐藏正文时也隐藏整条摘要和计数。 */
+export function canReadAdminProposalContent(
+  engine: FkbCoreEngine,
+  ctx: AuthContext,
+  proposal: ProposalQueueRow,
+  timelineCache?: TimelineCache,
+): boolean {
+  const target = proposal.target_entry_id
+    ? getCachedEntryMeta(engine.indexDb, proposal.target_entry_id, timelineCache)
+    : null;
+  if (target && !canReadAdminEntry(engine, ctx, target, timelineCache)) return false;
+  if (proposal.payload_ref.endsWith('.sealed')) return true;
+  try {
+    const payload = JSON.parse(proposal.payload_ref) as { frontmatter?: { knowledge_kind?: string } };
+    if (payload.frontmatter?.knowledge_kind !== 'observation') return true;
+    const parsed = EntryFrontmatterSchema.safeParse(payload.frontmatter);
+    return parsed.success && !evaluateObservationAtRead(
+      engine.indexDb, ctx, parsed.data, engine.currentTime().getTime(), timelineCache,
+    ).blocked;
+  } catch {
+    return false;
+  }
+}
+
+/** 从提案持久化的脱敏空间列或 L1 明文载荷中提取目标空间，供管理面执行空间隔离 (P0-02) */
+export function parseProposalTargetSpace(
+  prop: ProposalQueueRow,
+): { audience: Audience; owner_id?: string; domain: string } | null {
+  if (prop.target_audience && prop.target_domain) {
+    if (prop.target_audience === 'private' && !prop.target_owner_id) {
+      return null;
+    }
+    return {
+      audience: prop.target_audience,
+      ...(prop.target_owner_id ? { owner_id: prop.target_owner_id } : {}),
+      domain: prop.target_domain,
+    };
+  }
+  if (!prop.payload_ref.endsWith('.sealed')) {
+    try {
+      const parsed = JSON.parse(prop.payload_ref) as {
+        frontmatter?: { audience?: Audience; owner_id?: string; domain?: string };
+      };
+      const fm = parsed.frontmatter;
+      if (fm?.audience && fm.domain) {
+        if (fm.audience === 'private' && !fm.owner_id) return null;
+        return { audience: fm.audience, owner_id: fm.owner_id, domain: fm.domain };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 按白名单剥离服务端治理只读字段后再构造管理端写回 frontmatter，避免回填
+ * `origin_verified` / `derived_by` / `derived_at` / `deprecated_at` / `verified_sources` 触发拒收 (P1-10)。
+ */
+export function pickWritableFrontmatter(
+  fm: EntryFrontmatter,
+  overrides: Partial<EntryFrontmatter> = {},
+): EntryFrontmatter {
+  const {
+    origin_verified: _originVerified,
+    derived_by: _derivedBy,
+    derived_at: _derivedAt,
+    deprecated_at: _deprecatedAt,
+    evidence,
+    ...writableBase
+  } = fm;
+  const cleanedEvidence = evidence?.map(({ entry_id, version, content_hash, role }) => ({
+    entry_id,
+    version,
+    content_hash,
+    role,
+  }));
+  return {
+    ...writableBase,
+    ...(cleanedEvidence && cleanedEvidence.length > 0 ? { evidence: cleanedEvidence } : {}),
+    ...overrides,
+  };
 }
 
 /** 构造管理控制台专用的管理员鉴权上下文 */

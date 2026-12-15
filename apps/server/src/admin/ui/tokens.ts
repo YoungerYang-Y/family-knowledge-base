@@ -1,6 +1,6 @@
 import type { EntryMetaRow } from '@fkb/storage';
 import { escapeHtml, formatTime } from '../helpers.js';
-import type { DailyActivityPoint } from '../types.js';
+import type { DailyActivityPoint, ServerPageMeta } from '../types.js';
 
 /** 公共样式常量 */
 export const PILL =
@@ -109,6 +109,8 @@ export function exceptionLabel(type: string): { text: string; cls: string } {
       return { text: '破坏性变更', cls: `${PILL} bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200` };
     case 'HIGH_IMPORTANCE':
       return { text: '高重要度变更', cls: `${PILL} bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200` };
+    case 'DECISION_CONFIRM':
+      return { text: '决定待确认', cls: `${PILL} bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200` };
     case 'QUOTA_CIRCUIT_BREAK':
       return { text: '配额熔断', cls: `${PILL} bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200` };
     default:
@@ -160,6 +162,41 @@ export function renderClientBadge(clientId: string, clientLabels: Map<string, st
     cls = 'bg-slate-900/5 text-slate-700';
   }
   return `<span class="${PILL} ${cls}" title="${escapeHtml(clientId)}">${escapeHtml(label)}</span>`;
+}
+
+/** 渲染通用分页底栏（支持客户端筛选联动分页与服务端真分页局部刷新） */
+export function renderPaginationBar(opts: {
+  key: string;
+  defaultSize: number;
+  sizeOptions: number[];
+  cardWrap?: boolean;
+  serverMeta?: ServerPageMeta;
+}): string {
+  const { key, defaultSize, sizeOptions, cardWrap = false, serverMeta } = opts;
+  const selectedSize = serverMeta?.size ?? defaultSize;
+  const serverAttrs = serverMeta
+    ? ` data-server-mode="1" data-total-items="${serverMeta.totalItems}" data-matched-count="${serverMeta.matchedCount}" data-page="${serverMeta.page}" data-size="${serverMeta.size}" data-total-pages="${serverMeta.totalPages}"`
+    : '';
+  const wrapperClass = cardWrap
+    ? `${CARD} flex flex-wrap items-center justify-between gap-3 px-5 py-3`
+    : 'flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/40 px-5 py-3';
+  return `<div id="pager-${escapeHtml(key)}" data-pager-key="${escapeHtml(key)}" data-default-size="${defaultSize}"${serverAttrs} class="${wrapperClass}">
+    <div class="flex flex-wrap items-center gap-2.5 text-xs text-slate-500">
+      <span id="pager-info-${escapeHtml(key)}"></span>
+      <label class="inline-flex items-center gap-1.5 text-slate-400">
+        <span>每页</span>
+        <select id="pager-size-${escapeHtml(key)}" onchange="changePageSize('${escapeHtml(key)}', this.value)" class="${SELECT} py-1 text-xs">
+          ${sizeOptions
+            .map(
+              (s) =>
+                `<option value="${s}"${s === selectedSize ? ' selected' : ''}>${s} 条</option>`,
+            )
+            .join('')}
+        </select>
+      </label>
+    </div>
+    <div id="pager-btns-${escapeHtml(key)}" class="flex flex-wrap items-center gap-1"></div>
+  </div>`;
 }
 
 /** 渲染通用空状态卡片 */

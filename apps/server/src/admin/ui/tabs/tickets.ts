@@ -9,6 +9,7 @@ import {
   PILL,
   renderClientBadge,
   renderEmptyState,
+  renderPaginationBar,
   ticketStatusBadge,
 } from '../tokens.js';
 
@@ -28,7 +29,7 @@ export function renderTicketsTab(
     ${
       vm.pendingTickets.length === 0
         ? renderEmptyState('当前没有待审批的访问票据', 'AI 客户端发起 L2 读取申请后会出现在这里。')
-        : `<div class="space-y-4">
+        : `<div id="pending-tickets-list" class="space-y-4">
             ${vm.pendingTickets
               .map((t) => {
                 const targetIds = parseJsonArray(t.target_ids_json);
@@ -40,7 +41,7 @@ export function renderTicketsTab(
                       : `<code class="rounded bg-white px-1.5 py-0.5 font-mono text-xs text-slate-600 ring-1 ring-inset ring-slate-200">${escapeHtml(shortId(id))}</code>`;
                   })
                   .join(' ');
-                return `<article class="${CARD} p-5">
+                return `<article class="pending-ticket-card ${CARD} p-5">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex items-center gap-2">
                       <span class="${PILL} ${t.mode === 'curate' ? 'bg-violet-50 text-violet-700' : 'bg-slate-100 text-slate-700'}">${t.mode === 'curate' ? '管家整理' : '单次查阅'}</span>
@@ -69,7 +70,8 @@ export function renderTicketsTab(
                 </article>`;
               })
               .join('')}
-          </div>`
+          </div>
+          ${renderPaginationBar({ key: 'pendingTickets', defaultSize: 5, sizeOptions: [5, 10, 20], cardWrap: true })}`
     }
 
     <details class="group ${CARD} p-5" ${vm.pendingTickets.length === 0 && vm.recentTickets.length > 0 ? 'open' : ''}>
@@ -92,7 +94,7 @@ export function renderTicketsTab(
                       <th class="pb-2 text-right font-medium">过期时间</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-slate-100">
+                  <tbody id="recent-tickets-tbody" class="divide-y divide-slate-100">
                     ${vm.recentTickets
                       .map((t) => {
                         const pct = t.max_reads > 0 ? Math.min(100, Math.round((t.used_reads / t.max_reads) * 100)) : 0;
@@ -112,6 +114,9 @@ export function renderTicketsTab(
                       .join('')}
                   </tbody>
                 </table>
+              </div>
+              <div class="-mx-5 -mb-5 mt-4 overflow-hidden rounded-b-2xl">
+                ${renderPaginationBar({ key: 'recentTickets', defaultSize: 5, sizeOptions: [5, 10, 20] })}
               </div>`
         }
       </div>

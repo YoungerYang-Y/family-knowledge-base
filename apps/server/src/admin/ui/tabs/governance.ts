@@ -10,6 +10,7 @@ import {
   INPUT,
   PILL,
   renderClientBadge,
+  renderPaginationBar,
 } from '../tokens.js';
 
 /** 渲染「安全与运维」页签 */
@@ -101,7 +102,7 @@ export function renderGovernanceTab(
                     <th class="px-5 py-2.5 text-right font-medium">操作</th>
                   </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="batches-tbody" class="divide-y divide-slate-100">
                   ${vm.recentBatches
                     .map(
                       (b) => `<tr>
@@ -120,6 +121,7 @@ export function renderGovernanceTab(
                 </tbody>
               </table>
             </div>
+            ${renderPaginationBar({ key: 'batches', defaultSize: 5, sizeOptions: [5, 10, 20] })}
           </div>`
         : ''
     }
@@ -146,7 +148,7 @@ export function renderGovernanceTab(
                     <th class="px-5 py-2.5 font-medium">结果 / 目标</th>
                   </tr>
                 </thead>
-                <tbody class="divide-y divide-slate-100">
+                <tbody id="audits-tbody" class="divide-y divide-slate-100">
                   ${vm.recentAudits
                     .map((a) => {
                       const act = auditActionLabel(a.action);
@@ -161,7 +163,9 @@ export function renderGovernanceTab(
                     .join('')}
                 </tbody>
               </table>
-            </div>`
+            </div>
+            <div id="audits-empty-filter" class="hidden py-10 text-center text-xs text-slate-400">没有匹配的审计记录。</div>
+            ${renderPaginationBar({ key: 'audits', defaultSize: 15, sizeOptions: [15, 30, 50] })}`
       }
     </div>
   </section>`;

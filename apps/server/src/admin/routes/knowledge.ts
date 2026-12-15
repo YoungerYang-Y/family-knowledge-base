@@ -1,20 +1,75 @@
-import type { FkbCoreEngine } from '@fkb/core';
-import { FkbError } from '@fkb/schema';
-import { generateUlid, type CaptureRecentRow } from '@fkb/storage';
+import { canAccessSpace, type FkbCoreEngine } from '@fkb/core';
+import { FkbError, type Audience, type DomainPackRule } from '@fkb/schema';
+import { generateUlid, type CaptureRecentRow, type ClientCredentialRow } from '@fkb/storage';
 import type { Hono } from 'hono';
 import {
   buildAdminAuthContext,
+  buildUserAuthContext,
   parseAudience,
   parseCommaList,
   parseEntryType,
   parseImportance,
   parseTagsInput,
+  pickWritableFrontmatter,
   respondError,
   respondOrRedirect,
 } from '../helpers.js';
+import {
+  filterAndPaginateCaptures,
+  filterAndPaginateEntries,
+  loadAuthorizedCaptures,
+  loadAuthorizedEntries,
+  parseCaptureFilterQuery,
+  parseEntryFilterQuery,
+} from '../pagination.js';
+import { renderCaptureItemsHtml } from '../ui/tabs/captures.js';
+import { renderEntryItemsHtml } from '../ui/tabs/entries.js';
+import type { AdminAuthTools } from './auth.js';
 
 /** 挂载日常流水与知识条目管理路由（统一走引擎规则与安全校验） */
-export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void {
+export function registerKnowledgeRoutes(
+  app: Hono,
+  engine: FkbCoreEngine,
+  authTools: AdminAuthTools,
+): void {
+  const resolveActorCtx = (c: Parameters<AdminAuthTools['getSessionUser']>[0]) => {
+    const sessionUser = authTools.getSessionUser(c);
+    return sessionUser ? buildUserAuthContext(sessionUser) : buildAdminAuthContext(engine);
+  };
+  const loadClientLabels = (): Map<string, string> => {
+    const rows = engine.controlDb.db
+      .prepare(`SELECT client_id, label FROM client_credentials`)
+      .all() as Array<Pick<ClientCredentialRow, 'client_id' | 'label'>>;
+    return new Map(rows.map((r) => [r.client_id, r.label]));
+  };
+
+  /** 服务端真分页局部刷新：知识条目列表（严格先执行空间与观察可见性投影） */
+  app.get('/partials/entries', (c) => {
+    c.header('Cache-Control', 'no-store');
+    const viewerCtx = resolveActorCtx(c);
+    const { entries: visibleEntries } = loadAuthorizedEntries(engine, viewerCtx);
+    const filter = parseEntryFilterQuery(c.req.query());
+    const { items, meta } = filterAndPaginateEntries(visibleEntries, filter);
+    const clientLabels = loadClientLabels();
+    return c.json({
+      itemsHtml: renderEntryItemsHtml(items, engine.keyring.isUnlocked, clientLabels),
+      ...meta,
+    });
+  });
+
+  /** 服务端真分页局部刷新：日常流水列表（严格先执行空间可见性投影） */
+  app.get('/partials/captures', (c) => {
+    c.header('Cache-Control', 'no-store');
+    const viewerCtx = resolveActorCtx(c);
+    const visibleCaptures = loadAuthorizedCaptures(engine, viewerCtx);
+    const filter = parseCaptureFilterQuery(c.req.query());
+    const { items, meta } = filterAndPaginateCaptures(visibleCaptures, filter);
+    const clientLabels = loadClientLabels();
+    return c.json({
+      itemsHtml: renderCaptureItemsHtml(items, clientLabels),
+      ...meta,
+    });
+  });
   app.post('/captures', async (c) => {
     const body = await c.req.parseBody();
     const content = String(body['content'] ?? '').trim();
@@ -26,7 +81,7 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondError(c, { error: 'Missing content' }, '流水内容不能为空', 400);
     }
 
-    const adminCtx = buildAdminAuthContext(engine);
+    const adminCtx = resolveActorCtx(c);
     try {
       const res = await engine.capture(adminCtx, {
         content,
@@ -42,7 +97,8 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+        const status =
+          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
         return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
       }
       throw err;
@@ -64,8 +120,17 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
     const importance = parseImportance(body['importance']);
     const tags = parseTagsInput(body['tags']);
 
-    const adminCtx = buildAdminAuthContext(engine);
-    const nowIso = new Date().toISOString();
+    const adminCtx = resolveActorCtx(c);
+    if (
+      !canAccessSpace(adminCtx, {
+        audience: cap.audience,
+        owner_id: cap.owner_id ?? undefined,
+        domain: cap.domain,
+      })
+    ) {
+      return respondError(c, { error: 'Forbidden space capture' }, '无权操作该空间流水', 403);
+    }
+    const nowIso = engine.currentTime().toISOString();
     const newId = generateUlid();
 
     try {
@@ -112,7 +177,8 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+        const status =
+          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
         return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
       }
       throw err;
@@ -137,8 +203,8 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondError(c, { error: 'Missing stub_title or body' }, '标题和正文不能为空', 400);
     }
 
-    const adminCtx = buildAdminAuthContext(engine);
-    const nowIso = new Date().toISOString();
+    const adminCtx = resolveActorCtx(c);
+    const nowIso = engine.currentTime().toISOString();
     const newId = generateUlid();
 
     try {
@@ -186,7 +252,8 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+        const status =
+          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
         return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
       }
       throw err;
@@ -214,7 +281,16 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       );
     }
 
-    const adminCtx = buildAdminAuthContext(engine);
+    const adminCtx = resolveActorCtx(c);
+    if (
+      !canAccessSpace(adminCtx, {
+        audience: existing.audience as Audience,
+        owner_id: existing.owner_id ?? undefined,
+        domain: existing.domain,
+      })
+    ) {
+      return respondError(c, { error: 'Forbidden space entry' }, '无权操作该空间条目', 403);
+    }
     const loaded = await engine.get(adminCtx, { ids: [entryId] });
     const item = loaded.items[0];
     if (!item) {
@@ -232,13 +308,12 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
         change_summary: `管理端执行 ${actionRaw}：${item.frontmatter.stub_title}`.slice(0, 80),
         source_capture_ids: item.frontmatter.source.capture_ids,
         idempotency_key: `admin-life-${generateUlid()}`,
-        frontmatter: {
-          ...item.frontmatter,
+        frontmatter: pickWritableFrontmatter(item.frontmatter, {
           version: item.frontmatter.version + 1,
           stage: nextStage,
           updated_by: adminCtx.user.user_id,
-        },
-        body: item.body ?? '',
+        }),
+        body: existing.body_plain ?? '',
       });
       const actionLabel =
         actionRaw === 'freeze' ? '冷冻' : actionRaw === 'unfreeze' ? '解冻' : '作废';
@@ -249,7 +324,12 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return respondOrRedirect(c, { ...res }, msg);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT' ? 409 : 400;
+        const status =
+          err.code === 'ERR_SPACE_FORBIDDEN' || err.code === 'ERR_L3_RAW_FORBIDDEN'
+            ? 403
+            : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
+              ? 409
+              : 400;
         return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
       }
       throw err;
@@ -277,7 +357,16 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
     const aliases = parseCommaList(body['aliases']);
     const tags = parseTagsInput(body['tags']);
 
-    const adminCtx = buildAdminAuthContext(engine);
+    const adminCtx = resolveActorCtx(c);
+    if (
+      !canAccessSpace(adminCtx, {
+        audience: existing.audience as Audience,
+        owner_id: existing.owner_id ?? undefined,
+        domain: existing.domain,
+      })
+    ) {
+      return respondError(c, { error: 'Forbidden space entry' }, '无权操作该空间条目', 403);
+    }
     const loaded = await engine.get(adminCtx, { ids: [entryId] });
     const item = loaded.items[0];
     if (!item) {
@@ -292,15 +381,14 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
         change_summary: `管理端更新条目：${stubTitle}`.slice(0, 80),
         source_capture_ids: item.frontmatter.source.capture_ids,
         idempotency_key: `admin-edit-${generateUlid()}`,
-        frontmatter: {
-          ...item.frontmatter,
+        frontmatter: pickWritableFrontmatter(item.frontmatter, {
           version: item.frontmatter.version + 1,
           stub_title: stubTitle,
           aliases,
           tags,
           updated_by: adminCtx.user.user_id,
-        },
-        body: nextBody || (item.body ?? ''),
+        }),
+        body: nextBody || (existing.body_plain ?? ''),
       });
       const msg =
         res.status === 'COMMITTED'
@@ -310,7 +398,7 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
     } catch (err) {
       if (err instanceof FkbError) {
         const status =
-          err.code === 'ERR_L3_RAW_FORBIDDEN'
+          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN'
             ? 403
             : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
               ? 409
@@ -338,7 +426,20 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       return c.json({ error: '未找到对应的 L2 归档密文文件' }, 404);
     }
 
-    const adminCtx = buildAdminAuthContext(engine);
+    const adminCtx = resolveActorCtx(c);
+    if (
+      !canAccessSpace(adminCtx, {
+        audience: existing.audience as Audience,
+        owner_id: existing.owner_id ?? undefined,
+        domain: existing.domain,
+      })
+    ) {
+      return c.json({ error: 'Forbidden space entry' }, 403);
+    }
+    const sessionUser = authTools.getSessionUser(c);
+    if (sessionUser && sessionUser.role !== 'admin') {
+      return c.json({ error: 'Admin role required for L2 decryption' }, 403);
+    }
     try {
       const decrypted = await engine.vaultStore.unsealArchived(entryId);
       engine.auditStore.append({
@@ -357,6 +458,31 @@ export function registerKnowledgeRoutes(app: Hono, engine: FkbCoreEngine): void 
       });
     } catch {
       return c.json({ error: '解密失败，请检查密钥环状态或密文完整性' }, 500);
+    }
+  });
+
+  app.post('/domain-packs', async (c) => {
+    const sessionUser = authTools.getSessionUser(c);
+    if (sessionUser && sessionUser.role !== 'admin') {
+      return respondError(c, { error: 'Admin role required' }, '仅管理员可维护域包规则', 403);
+    }
+    const rawRule = (await c.req.json()) as DomainPackRule;
+    try {
+      const saved = engine.saveDomainPackRule(
+        sessionUser ? { userId: sessionUser.user_id, verifiedSession: true } : undefined,
+        rawRule,
+      );
+      return respondOrRedirect(
+        c,
+        { status: 'SAVED', domain_pack: saved },
+        `场景域包 ${saved.pack_id} 已保存`,
+        201,
+      );
+    } catch (err) {
+      if (!(err instanceof FkbError)) throw err;
+      const status =
+        err.code === 'ERR_SPACE_FORBIDDEN' || err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
+      return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
     }
   });
 }

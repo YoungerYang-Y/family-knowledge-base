@@ -1,5 +1,5 @@
 import type { FkbCoreEngine } from '@fkb/core';
-import type { Audience } from '@fkb/schema';
+import { SafeActorIdSchema, type Audience } from '@fkb/schema';
 import { rebuildIndex, type ClientCredentialRow } from '@fkb/storage';
 import type { Hono } from 'hono';
 import { generateBearerToken, hashBearerToken } from '../../auth-gateway.js';
@@ -12,14 +12,26 @@ import {
   respondError,
   respondOrRedirect,
 } from '../helpers.js';
+import { hashAdminPassphrase, type AdminAuthTools } from './auth.js';
 
 /** 挂载密钥环、成员与凭证、批次回滚及运维路由 */
 export function registerSystemRoutes(
   app: Hono,
   engine: FkbCoreEngine,
   guard: AdminAttemptGuard,
+  authTools: AdminAuthTools,
 ): void {
+  const denyIfNotAdmin = (c: Parameters<AdminAuthTools['getSessionUser']>[0]) => {
+    const user = authTools.getSessionUser(c);
+    if (user && user.role !== 'admin') {
+      return respondError(c, { error: 'Admin role required' }, '仅管理员可执行系统运维操作', 403);
+    }
+    return null;
+  };
+
   app.post('/vault/unlock', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const ip = getClientIp(c.req.raw);
     if (guard.isBanned(ip)) {
       return respondError(
@@ -42,11 +54,15 @@ export function registerSystemRoutes(
   });
 
   app.post('/vault/lock', (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     engine.keyring.lock();
     return respondOrRedirect(c, { status: 'LOCKED' }, 'L2 密钥环已锁定并清零内存');
   });
 
   app.post('/dry-run', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const body = await c.req.parseBody();
     const enabled = body['enabled'] === 'true';
     engine.setDryRun(enabled);
@@ -58,12 +74,16 @@ export function registerSystemRoutes(
   });
 
   app.post('/users', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const isJson = (c.req.header('content-type') ?? '').includes('application/json');
     let userId: string;
     let displayName: string;
     let role: 'admin' | 'member';
     let allowedWorkspaces: string[];
     let arbiterId: string;
+    let adminPassphraseInput: string | undefined;
+    let totpSecretInput: string | undefined;
 
     if (isJson) {
       const b = await c.req.json<{
@@ -72,12 +92,16 @@ export function registerSystemRoutes(
         role: 'admin' | 'member';
         allowed_workspaces?: string[];
         l2_arbiter_user_id: string;
+        admin_passphrase?: string;
+        totp_secret?: string;
       }>();
       userId = b.user_id;
       displayName = b.display_name;
       role = b.role;
       allowedWorkspaces = b.allowed_workspaces ?? [];
       arbiterId = b.l2_arbiter_user_id;
+      adminPassphraseInput = b.admin_passphrase;
+      totpSecretInput = b.totp_secret;
     } else {
       const b = await c.req.parseBody();
       userId = String(b['user_id'] ?? '').trim();
@@ -85,6 +109,19 @@ export function registerSystemRoutes(
       role = b['role'] === 'admin' ? 'admin' : 'member';
       allowedWorkspaces = parseCommaList(b['allowed_workspaces']);
       arbiterId = String(b['l2_arbiter_user_id'] ?? 'u_admin').trim();
+      const rawPass = typeof b['admin_passphrase'] === 'string' ? b['admin_passphrase'].trim() : '';
+      const rawTotp = typeof b['totp_secret'] === 'string' ? b['totp_secret'].trim() : '';
+      adminPassphraseInput = rawPass || undefined;
+      totpSecretInput = rawTotp || undefined;
+    }
+
+    if (!SafeActorIdSchema.safeParse(userId).success || !SafeActorIdSchema.safeParse(arbiterId).success) {
+      return respondError(
+        c,
+        { code: 'ERR_INVALID_ARGUMENT', error: 'Invalid user or arbiter ID' },
+        '用户与裁决人 ID 须为 1–64 位字母、数字、下划线或连字符',
+        400,
+      );
     }
 
     engine.controlDb.upsertUser({
@@ -95,6 +132,10 @@ export function registerSystemRoutes(
       l2_arbiter_user_id: arbiterId,
       status: 'ACTIVE',
       created_at: new Date().toISOString(),
+      ...(adminPassphraseInput
+        ? { admin_password_hash: hashAdminPassphrase(adminPassphraseInput) }
+        : {}),
+      ...(totpSecretInput ? { totp_secret: totpSecretInput } : {}),
     });
 
     return respondOrRedirect(
@@ -106,6 +147,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/users/:userId/status', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const userId = c.req.param('userId');
     const body = await c.req.parseBody();
     const nextStatus = body['status'] === 'DISABLED' ? 'DISABLED' : 'ACTIVE';
@@ -126,6 +169,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/credentials', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const isJson = (c.req.header('content-type') ?? '').includes('application/json');
     let clientId: string;
     let userId: string;
@@ -212,6 +257,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/credentials/:clientId/rotate', (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const clientId = c.req.param('clientId');
     const existing = engine.controlDb.db
       .prepare('SELECT * FROM client_credentials WHERE client_id = ?')
@@ -233,6 +280,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/credentials/:clientId/revoke', (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const clientId = c.req.param('clientId');
     engine.controlDb.db
       .prepare('UPDATE client_credentials SET revoked_at = ? WHERE client_id = ?')
@@ -245,6 +294,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/batches/:batchId/rollback', (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const batchId = c.req.param('batchId');
     const result = engine.rollbackBatch(batchId);
     return respondOrRedirect(
@@ -255,6 +306,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/ops/reconcile', (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const res = rebuildIndex(engine.paths.root);
     return respondOrRedirect(
       c,
@@ -264,6 +317,8 @@ export function registerSystemRoutes(
   });
 
   app.post('/ops/patrol', async (c) => {
+    const denied = denyIfNotAdmin(c);
+    if (denied) return denied;
     const res = await runMaintenancePatrol(engine);
     const msg =
       res.alerts.length === 0

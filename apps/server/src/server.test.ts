@@ -691,4 +691,708 @@ describe('@fkb/server Step 3 integration', () => {
       body: '机密退烧药剂量：每次 5ml',
     });
   });
+
+  it('v1.2-v1.4 Admin UI enforces user_id session binding, private isolation, decision execution updates, and domain packs', async () => {
+    engine.setDryRun(false);
+    const adminApp = createAdminApp({ engine, adminPassphrase: 'admin-master-2026' });
+
+    // Login as u_admin via master passphrase
+    const adminLoginRes = await adminApp.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-master-2026' }),
+    });
+    expect(adminLoginRes.status).toBe(200);
+    const adminCookie = adminLoginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    // Create u_member_01 with personal Admin UI passphrase
+    const createMemberRes = await adminApp.request('/users', {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'u_member_01',
+        display_name: 'Partner',
+        role: 'member',
+        allowed_workspaces: [],
+        l2_arbiter_user_id: 'u_admin',
+        admin_passphrase: 'member-personal-pass-2026',
+      }),
+    });
+    expect(createMemberRes.status).toBe(201);
+
+    // Login as u_member_01
+    const memberLoginRes = await adminApp.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_member_01', passphrase: 'member-personal-pass-2026' }),
+    });
+    expect(memberLoginRes.status).toBe(200);
+    const memberCookie = memberLoginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    // Member cannot invoke admin-only ops routes -> 403
+    expect(
+      (await adminApp.request('/vault/lock', { method: 'POST', headers: { Cookie: memberCookie } })).status,
+    ).toBe(403);
+
+    // Propose a private member decision and a family decision
+    const memberCtx = {
+      user: {
+        user_id: 'u_member_01',
+        display_name: 'Partner',
+        role: 'member' as const,
+        allowed_workspaces: [],
+        l2_arbiter_user_id: 'u_admin',
+      },
+      client: {
+        client_id: 'c_member_wb',
+        user_id: 'u_member_01',
+        label: 'WB',
+        allowed_audiences: ['private', 'family'] as Array<'private' | 'family'>,
+        workspace_whitelist: [],
+        can_curate: false,
+      },
+    };
+    const privDecId = '01J99900000000000000000001';
+    const famDecId = '01J99900000000000000000002';
+    const privQueued = await engine.propose(memberCtx, {
+      action: 'create',
+      frontmatter: {
+        id: privDecId,
+        version: 1,
+        stage: 'archived',
+        sensitivity: 'L1',
+        importance: 'routine',
+        audience: 'private',
+        owner_id: 'u_member_01',
+        created_by: 'u_member_01',
+        updated_by: 'u_member_01',
+        type: 'decision',
+        is_calibration: false,
+        is_redline: false,
+        domain: 'home',
+        scope: 'global',
+        recorded_at: '2026-12-14T10:00:00+08:00',
+        valid_from: '2026-12-14T10:00:00+08:00',
+        source: { user_id: 'u_member_01', client_id: 'c_member_wb', capture_ids: [] },
+        confidence: 'verified',
+        aliases: [],
+        relations: [],
+        attachments: [],
+        stub_title: '成员私密健身决定',
+      },
+      body: '成员私密健身正文 556677',
+      change_summary: '私密健身决定',
+      source_capture_ids: [],
+      idempotency_key: 'srv-priv-dec',
+    });
+    expect(privQueued.status).toBe('QUEUED');
+    if (privQueued.status !== 'QUEUED') throw new Error('expected queued');
+
+    const famQueued = await engine.propose(memberCtx, {
+      action: 'create',
+      frontmatter: {
+        id: famDecId,
+        version: 1,
+        stage: 'archived',
+        sensitivity: 'L1',
+        importance: 'routine',
+        audience: 'family',
+        created_by: 'u_member_01',
+        updated_by: 'u_member_01',
+        type: 'decision',
+        is_calibration: false,
+        is_redline: false,
+        domain: 'home',
+        scope: 'global',
+        recorded_at: '2026-12-14T10:00:00+08:00',
+        valid_from: '2026-12-14T10:00:00+08:00',
+        source: { user_id: 'u_member_01', client_id: 'c_member_wb', capture_ids: [] },
+        confidence: 'verified',
+        aliases: [],
+        relations: [],
+        attachments: [],
+        stub_title: '家庭周末出行决定',
+      },
+      body: '家庭周末去植物园。',
+      change_summary: '家庭出行决定',
+      source_capture_ids: [],
+      idempotency_key: 'srv-fam-dec',
+    });
+    expect(famQueued.status).toBe('QUEUED');
+    if (famQueued.status !== 'QUEUED') throw new Error('expected queued');
+
+    // Anonymous loopback adminApp (no session) still rejects decision approval with 401
+    const anonApp = createAdminApp({ engine });
+    const anonRes = await anonApp.request(`/proposals/${famQueued.proposal_id}/approve`, {
+      method: 'POST',
+    });
+    expect(anonRes.status).toBe(401);
+
+    // Admin CANNOT view or approve member's private decision (403 + hidden from GET /)
+    const adminDash = await (await adminApp.request('/', { headers: { Cookie: adminCookie } })).text();
+    expect(adminDash).not.toContain('成员私密健身正文 556677');
+    const adminApprovePriv = await adminApp.request(`/proposals/${privQueued.proposal_id}/approve`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminApprovePriv.status).toBe(403);
+
+    // Member CANNOT approve family decision (403), CAN approve own private decision (200)
+    const memberApproveFam = await adminApp.request(`/proposals/${famQueued.proposal_id}/approve`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberApproveFam.status).toBe(403);
+
+    const memberApprovePriv = await adminApp.request(`/proposals/${privQueued.proposal_id}/approve`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberApprovePriv.status).toBe(200);
+
+    // Member updates own private decision execution status to not_started via HTTP route
+    const execRes = await adminApp.request(`/decisions/${privDecId}/execution`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ execution_status: 'not_started' }),
+    });
+    expect(execRes.status).toBe(200);
+    const readPriv = await engine.get(memberCtx, { ids: [privDecId] });
+    expect(readPriv.items[0]?.decision_state).toMatchObject({
+      confirmed: true,
+      confirmed_by: 'u_member_01',
+      execution_status: 'not_started',
+    });
+
+    // Admin saves a v1.4 domain pack rule via POST /domain-packs (member gets 403)
+    const packBody = JSON.stringify({
+      pack_id: 'home-open-decisions',
+      domain: 'home',
+      question: '家庭还有哪些未决事项',
+      purpose: '汇总决定与约束',
+      filter: { include_pending_confirmations: true, max_items: 10, max_chars: 2000 },
+    });
+    expect(
+      (
+        await adminApp.request('/domain-packs', {
+          method: 'POST',
+          headers: { Cookie: memberCookie, 'Content-Type': 'application/json' },
+          body: packBody,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await adminApp.request('/domain-packs', {
+          method: 'POST',
+          headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+          body: packBody,
+        })
+      ).status,
+    ).toBe(201);
+    expect(engine.indexDb.getDomainPack('home-open-decisions')?.question).toBe('家庭还有哪些未决事项');
+
+    // Verify Admin UI pagination controls, DECISION_CONFIRM badge label, and recursive CAS stats
+    const publicApp = createPublicApp({ engine });
+    const attForm = new FormData();
+    attForm.append(
+      'file',
+      new File(['# wiring note'], 'wiring.md', { type: 'text/markdown' }),
+    );
+    const attRes = await publicApp.request('/api/attachments', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: attForm,
+    });
+    expect(attRes.status).toBe(201);
+
+    const dashHtml = await (
+      await adminApp.request('/?tab=overview', { headers: { Cookie: adminCookie } })
+    ).text();
+    expect(dashHtml).toContain('id="pager-proposals"');
+    expect(dashHtml).toContain('id="pager-credentials"');
+    expect(dashHtml).toContain('id="pager-users"');
+    expect(dashHtml).toContain('决定待确认');
+    expect(dashHtml).toContain('1 文件');
+  });
+
+  it('Review regressions (P0-01, P0-02, P0-03, P1-09, P1-10): Admin space isolation, fail-closed L2 reject, sticky session auth, unified TOTP, writable frontmatter', async () => {
+    const { hashAdminPassphrase } = await import('./admin/routes/auth.js');
+    const adminTotpSecret = generateTotpSecret();
+
+    engine.controlDb.setUserAdminAuth('u_admin', {
+      adminPasswordHash: hashAdminPassphrase('admin-pw-rev'),
+      totpSecret: adminTotpSecret,
+    });
+    engine.controlDb.upsertUser({
+      user_id: 'u_member_01',
+      display_name: 'Member',
+      role: 'member',
+      allowed_workspaces_json: JSON.stringify([]),
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+      admin_password_hash: hashAdminPassphrase('member-pw-rev'),
+    });
+
+    const adminApp = createAdminApp({
+      engine,
+      adminPassphrase: 'master-pw-rev',
+      requireUserSession: true,
+    });
+
+    // P1-09: GET /login displays TOTP input even without global totpSecret because u_admin has personal TOTP
+    const loginPageHtml = await (await adminApp.request('/login')).text();
+    expect(loginPageHtml).toContain('name="totp"');
+
+    // P1-09: Master passphrase login without personal TOTP rejected (401), succeeds with valid personal TOTP
+    const masterNoTotp = await adminApp.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: 'master-pw-rev' }),
+    });
+    expect(masterNoTotp.status).toBe(401);
+
+    const masterWithTotp = await adminApp.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        passphrase: 'master-pw-rev',
+        totp: generateTotpCode(adminTotpSecret),
+      }),
+    });
+    expect(masterWithTotp.status).toBe(200);
+    const adminCookie = masterWithTotp.headers.get('set-cookie')!.split(';')[0]!;
+
+    // Member logs in without TOTP (member has no personal TOTP and no global TOTP)
+    const memberLogin = await adminApp.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_member_01', passphrase: 'member-pw-rev' }),
+    });
+    expect(memberLogin.status).toBe(200);
+    const memberCookie = memberLogin.headers.get('set-cookie')!.split(';')[0]!;
+
+    // P0-01: Seed workspace/coding L1 entry & capture — member (allowed_workspaces=[]) MUST NOT see or mutate them
+    const adminCtx = {
+      user: {
+        user_id: 'u_admin',
+        display_name: 'Admin',
+        role: 'admin' as const,
+        allowed_workspaces: ['coding'],
+        l2_arbiter_user_id: 'u_admin',
+      },
+      client: {
+        client_id: 'c_admin_test',
+        user_id: 'u_admin',
+        label: 'Admin Test',
+        allowed_audiences: ['private', 'family', 'workspace'] as Array<'private' | 'family' | 'workspace'>,
+        workspace_whitelist: null,
+        can_curate: false,
+      },
+    };
+    const codingCap = await engine.capture(adminCtx, {
+      content: 'CODING_SECRET_CAPTURE_8811',
+      domain: 'coding',
+      kind: 'note',
+      audience: 'workspace',
+      idempotency_key: 'p001-coding-cap',
+    });
+    expect(codingCap.status).toBe('CAPTURED');
+
+    const codingEntryId = '01JP001C0D1000000000000001';
+    const codingEntryProp = await engine.propose(adminCtx, {
+      action: 'create',
+      frontmatter: {
+        id: codingEntryId,
+        version: 1,
+        stage: 'archived',
+        sensitivity: 'L1',
+        importance: 'high',
+        audience: 'workspace',
+        created_by: 'u_admin',
+        updated_by: 'u_admin',
+        type: 'fact',
+        is_calibration: false,
+        is_redline: false,
+        domain: 'coding',
+        scope: 'global',
+        recorded_at: engine.currentTime().toISOString(),
+        valid_from: engine.currentTime().toISOString(),
+        source: { user_id: 'u_admin', client_id: 'c_admin_test', capture_ids: [] },
+        confidence: 'verified',
+        aliases: [],
+        tags: [],
+        relations: [],
+        attachments: [],
+        stub_title: 'CODING_SECRET_TITLE_7722',
+      },
+      body: 'CODING_SECRET_BODY_7722',
+      change_summary: 'seed coding entry',
+      source_capture_ids: [],
+      idempotency_key: 'p001-coding-entry',
+    });
+    if (codingEntryProp.status === 'QUEUED') {
+      await engine.approveProposal(codingEntryProp.proposal_id, {
+        userId: 'u_admin',
+        verifiedSession: true,
+      });
+    }
+
+    const memberDash = await (await adminApp.request('/', { headers: { Cookie: memberCookie } })).text();
+    expect(memberDash).not.toContain('CODING_SECRET_CAPTURE_8811');
+    expect(memberDash).not.toContain('CODING_SECRET_TITLE_7722');
+
+    // Member attempting to edit unauthorized workspace entry or promote unauthorized capture -> 403
+    const memberEditForm = new FormData();
+    memberEditForm.append('stub_title', '篡改尝试');
+    memberEditForm.append('body', '不应成功');
+    const memberEditRes = await adminApp.request(`/entries/${codingEntryId}/edit`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie },
+      body: memberEditForm,
+    });
+    expect(memberEditRes.status).toBe(403);
+
+    if (codingCap.status === 'CAPTURED') {
+      const promoteForm = new FormData();
+      promoteForm.append('stub_title', '越权归档尝试');
+      const memberPromoteRes = await adminApp.request(`/captures/${codingCap.capture_id}/promote`, {
+        method: 'POST',
+        headers: { Cookie: memberCookie },
+        body: promoteForm,
+      });
+      expect(memberPromoteRes.status).toBe(403);
+    }
+
+    // P1-10: Admin editing & lifecycle-updating an origin_verified=true entry succeeds (does NOT reject self-filled governance fields)
+    expect(engine.indexDb.getEntryMeta(codingEntryId)?.origin_verified).toBe(1);
+    const adminEditForm = new FormData();
+    adminEditForm.append('stub_title', 'CODING_UPDATED_TITLE');
+    adminEditForm.append('body', 'CODING_UPDATED_BODY');
+    const adminEditRes = await adminApp.request(`/entries/${codingEntryId}/edit`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: adminEditForm,
+    });
+    expect(adminEditRes.status).toBe(200);
+
+    const freezeForm = new FormData();
+    freezeForm.append('action', 'freeze');
+    const adminFreezeRes = await adminApp.request(`/entries/${codingEntryId}/lifecycle`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: freezeForm,
+    });
+    expect(adminFreezeRes.status).toBe(200);
+
+    // P0-02: Sealed L2 proposal in family space — member CANNOT reject it (403, queue & .sealed file stay intact)
+    const sealedCap = await engine.capture(adminCtx, {
+      content: '家庭银行卡号与大额理财敏感记录 6222021234567890123',
+      domain: 'finance',
+      kind: 'note',
+      audience: 'family',
+      sensitivity_hint: 'L2',
+      idempotency_key: 'p002-l2-cap',
+    });
+    expect(sealedCap.status).toBe('SEALED_PENDING_ARCHIVE');
+    const l2Prop = engine.controlDb
+      .listPendingProposals()
+      .find((p) => p.exception_type === 'SENSITIVITY_FUSE');
+    expect(l2Prop).toBeDefined();
+    expect(l2Prop!.target_audience).toBe('family');
+    expect(l2Prop!.target_domain).toBe('finance');
+
+    const memberRejectL2 = await adminApp.request(`/proposals/${l2Prop!.proposal_id}/reject`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberRejectL2.status).toBe(403);
+    expect(engine.controlDb.getProposal(l2Prop!.proposal_id)?.status).toBe('PENDING');
+    expect(readFileSync(l2Prop!.payload_ref, 'utf8').length).toBeGreaterThan(0);
+
+    // Admin CAN reject it cleanly (200), and second reject returns 404
+    const adminRejectL2 = await adminApp.request(`/proposals/${l2Prop!.proposal_id}/reject`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminRejectL2.status).toBe(200);
+    expect(engine.controlDb.getProposal(l2Prop!.proposal_id)?.status).toBe('REJECTED');
+    const secondReject = await adminApp.request(`/proposals/${l2Prop!.proposal_id}/reject`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(secondReject.status).toBe(404);
+
+    // P1-09: Pending ticket approval form renders TOTP input for admin with personal totp_secret and enforces it
+    const ticketId = '01JP109T0TP000000000000001';
+    engine.controlDb.insertAccessTicket({
+      ticket_id: ticketId,
+      user_id: 'u_admin',
+      client_id: 'c_admin_test',
+      mode: 'consume',
+      target_ids_json: JSON.stringify([codingEntryId]),
+      intent: '验证个人 TOTP 放行',
+      arbiter_user_id: 'u_admin',
+      created_at: engine.currentTime().toISOString(),
+    });
+    const adminDashTickets = await (
+      await adminApp.request('/?tab=tickets', { headers: { Cookie: adminCookie } })
+    ).text();
+    expect(adminDashTickets).toContain('name="totp"');
+
+    const approveTicketNoTotp = await adminApp.request(`/tickets/${ticketId}/approve`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: new FormData(),
+    });
+    expect(approveTicketNoTotp.status).toBe(401);
+
+    const approveTicketForm = new FormData();
+    approveTicketForm.append('totp', generateTotpCode(adminTotpSecret));
+    const approveTicketWithTotp = await adminApp.request(`/tickets/${ticketId}/approve`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: approveTicketForm,
+    });
+    expect(approveTicketWithTotp.status).toBe(200);
+
+    // P0-03: Disabling all password-bearing users NEVER reverts a password-enabled AdminApp to anonymous access
+    const userOnlyAuthApp = createAdminApp({ engine });
+    expect((await userOnlyAuthApp.request('/')).status).toBe(401);
+    engine.controlDb.db.prepare("UPDATE users SET status = 'DISABLED'").run();
+    expect(engine.controlDb.hasAnyUserAdminPassword()).toBe(false);
+    expect(engine.controlDb.isAdminSessionAuthPersisted()).toBe(true);
+    expect((await userOnlyAuthApp.request('/')).status).toBe(401);
+  });
+
+  it('Admin UI server-side pagination slices SSR entries/captures and enforces INV-04 space isolation on /partials/*', async () => {
+    const { hashAdminPassphrase } = await import('./admin/routes/auth.js');
+    engine.setDryRun(false);
+    engine.controlDb.setUserAdminAuth('u_admin', {
+      adminPasswordHash: hashAdminPassphrase('admin-page-pass'),
+    });
+    engine.controlDb.upsertUser({
+      user_id: 'u_member_01',
+      display_name: 'Member',
+      role: 'member',
+      allowed_workspaces_json: JSON.stringify([]),
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+      admin_password_hash: hashAdminPassphrase('member-page-pass'),
+    });
+
+    const adminApp = createAdminApp({ engine, requireUserSession: true });
+    const login = async (userId: string, passphrase: string) => {
+      const res = await adminApp.request('/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: userId, passphrase }),
+      });
+      expect(res.status).toBe(200);
+      return res.headers.get('set-cookie')!.split(';')[0]!;
+    };
+    const adminCookie = await login('u_admin', 'admin-page-pass');
+    const memberCookie = await login('u_member_01', 'member-page-pass');
+
+    const adminCtx = {
+      user: {
+        user_id: 'u_admin',
+        display_name: 'Admin',
+        role: 'admin' as const,
+        allowed_workspaces: ['coding'],
+        l2_arbiter_user_id: 'u_admin',
+      },
+      client: {
+        client_id: 'c_admin_daily',
+        user_id: 'u_admin',
+        label: 'Admin Daily',
+        allowed_audiences: ['private', 'family', 'workspace'] as Array<'private' | 'family' | 'workspace'>,
+        workspace_whitelist: null,
+        can_curate: false,
+      },
+    };
+    const memberCtx = {
+      user: {
+        user_id: 'u_member_01',
+        display_name: 'Member',
+        role: 'member' as const,
+        allowed_workspaces: [],
+        l2_arbiter_user_id: 'u_admin',
+      },
+      client: {
+        client_id: 'c_member_daily',
+        user_id: 'u_member_01',
+        label: 'Member Daily',
+        allowed_audiences: ['private', 'family'] as Array<'private' | 'family'>,
+        workspace_whitelist: [],
+        can_curate: false,
+      },
+    };
+
+    const makeFm = (
+      idx: number,
+      opts: {
+        audience: 'family' | 'private' | 'workspace';
+        domain: string;
+        owner_id?: string;
+        user_id: string;
+        tags?: string[];
+        title: string;
+      },
+    ) => ({
+      id: `01JPAG0000000000000000${String(idx).padStart(4, '0')}`,
+      version: 1,
+      stage: 'archived' as const,
+      sensitivity: 'L1' as const,
+      importance: 'routine' as const,
+      audience: opts.audience,
+      ...(opts.owner_id ? { owner_id: opts.owner_id } : {}),
+      created_by: opts.user_id,
+      updated_by: opts.user_id,
+      type: 'fact' as const,
+      is_calibration: false,
+      is_redline: false,
+      domain: opts.domain,
+      scope: 'global',
+      recorded_at: `2026-12-14T10:${String(idx).padStart(2, '0')}:00+08:00`,
+      valid_from: `2026-12-14T10:${String(idx).padStart(2, '0')}:00+08:00`,
+      source: { user_id: opts.user_id, client_id: 'c_admin_daily', capture_ids: [] },
+      confidence: 'verified' as const,
+      aliases: [],
+      tags: opts.tags ?? [],
+      relations: [],
+      attachments: [],
+      stub_title: opts.title,
+    });
+
+    // Seed 18 family entries + 3 workspace/coding entries + 2 member private entries = 23 total
+    // Admin sees 21 (18 family + 3 coding); Member sees 20 (18 family + 2 member private)
+    for (let i = 1; i <= 18; i++) {
+      engine.indexDb.upsertEntry(
+        makeFm(i, {
+          audience: 'family',
+          domain: 'home',
+          user_id: 'u_admin',
+          tags: i <= 3 ? ['滤网'] : ['家居'],
+          title: `家庭测试条目 #${i}`,
+        }),
+        `家庭测试正文 #${i}`,
+        `sha-fam-${i}`,
+      );
+    }
+    for (let i = 19; i <= 21; i++) {
+      engine.indexDb.upsertEntry(
+        makeFm(i, {
+          audience: 'workspace',
+          domain: 'coding',
+          user_id: 'u_admin',
+          tags: ['工程'],
+          title: `CODING_ISOLATED_ENTRY_${i}`,
+        }),
+        `CODING_ISOLATED_BODY_${i}`,
+        `sha-code-${i}`,
+      );
+    }
+    for (let i = 22; i <= 23; i++) {
+      engine.indexDb.upsertEntry(
+        makeFm(i, {
+          audience: 'private',
+          domain: 'home',
+          owner_id: 'u_member_01',
+          user_id: 'u_member_01',
+          tags: ['私密'],
+          title: `MEMBER_PRIVATE_ENTRY_${i}`,
+        }),
+        `MEMBER_PRIVATE_BODY_${i}`,
+        `sha-priv-${i}`,
+      );
+    }
+
+    // Seed 14 family captures + 2 workspace/coding captures
+    for (let i = 1; i <= 14; i++) {
+      await engine.capture(adminCtx, {
+        content: `日常流水分页测试 #${i}`,
+        domain: 'home',
+        kind: 'note',
+        audience: 'family',
+        idempotency_key: `pag-cap-fam-${i}`,
+      });
+    }
+    for (let i = 1; i <= 2; i++) {
+      await engine.capture(adminCtx, {
+        content: `CODING_ISOLATED_CAPTURE_${i}`,
+        domain: 'coding',
+        kind: 'note',
+        audience: 'workspace',
+        idempotency_key: `pag-cap-code-${i}`,
+      });
+    }
+    await engine.capture(memberCtx, {
+      content: 'MEMBER_PRIVATE_CAPTURE_1',
+      domain: 'home',
+      kind: 'note',
+      audience: 'private',
+      idempotency_key: 'pag-cap-priv-1',
+    });
+
+    // 1. Admin GET /?tab=entries renders ONLY 15 entry items & 12 capture items in SSR HTML, while badges keep true authorized totals (21 entries)
+    const adminHtml = await (
+      await adminApp.request('/?tab=entries', { headers: { Cookie: adminCookie } })
+    ).text();
+    expect((adminHtml.match(/<details class="entry-item /g) ?? []).length).toBe(15);
+    expect((adminHtml.match(/<div class="capture-item /g) ?? []).length).toBe(12);
+    expect(adminHtml).toMatch(/data-tab="entries"[\s\S]*?<span class="rounded-full[^>]*>21<\/span>/);
+    expect(adminHtml).toContain('data-server-mode="1"');
+    expect(adminHtml).not.toContain('MEMBER_PRIVATE_ENTRY_22');
+    expect(adminHtml).not.toContain('MEMBER_PRIVATE_CAPTURE_1');
+
+    // 2. Partial entries pagination (page 2 returns remaining 6 items) + tag filter + Cache-Control: no-store
+    const page2Res = await adminApp.request('/partials/entries?epage=2&esize=15', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(page2Res.status).toBe(200);
+    expect(page2Res.headers.get('cache-control')).toBe('no-store');
+    const page2Json = (await page2Res.json()) as {
+      itemsHtml: string;
+      totalItems: number;
+      matchedCount: number;
+      page: number;
+      size: number;
+      totalPages: number;
+    };
+    expect(page2Json).toMatchObject({ totalItems: 21, matchedCount: 21, page: 2, size: 15, totalPages: 2 });
+    expect((page2Json.itemsHtml.match(/<details class="entry-item /g) ?? []).length).toBe(6);
+
+    const tagFilterRes = await adminApp.request('/partials/entries?etag=%E6%BB%A4%E7%BD%91', {
+      headers: { Cookie: adminCookie },
+    });
+    const tagFilterJson = (await tagFilterRes.json()) as { matchedCount: number; totalItems: number; itemsHtml: string };
+    expect(tagFilterJson).toMatchObject({ totalItems: 21, matchedCount: 3 });
+    expect((tagFilterJson.itemsHtml.match(/<details class="entry-item /g) ?? []).length).toBe(3);
+
+    // 3. INV-04 space isolation on /partials/entries & /partials/captures for member
+    const memberCodingEntries = await (
+      await adminApp.request('/partials/entries?eq=CODING_ISOLATED', {
+        headers: { Cookie: memberCookie },
+      })
+    ).json() as { totalItems: number; matchedCount: number; itemsHtml: string };
+    expect(memberCodingEntries).toMatchObject({ totalItems: 20, matchedCount: 0, itemsHtml: '' });
+
+    const memberCodingCaptures = await (
+      await adminApp.request('/partials/captures?cq=CODING_ISOLATED', {
+        headers: { Cookie: memberCookie },
+      })
+    ).json() as { totalItems: number; matchedCount: number; itemsHtml: string };
+    expect(memberCodingCaptures).toMatchObject({ totalItems: 15, matchedCount: 0, itemsHtml: '' });
+
+    const memberCapturesPage2 = await (
+      await adminApp.request('/partials/captures?cpage=2&csize=12', {
+        headers: { Cookie: memberCookie },
+      })
+    ).json() as { totalItems: number; matchedCount: number; page: number; totalPages: number; itemsHtml: string };
+    expect(memberCapturesPage2).toMatchObject({ totalItems: 15, matchedCount: 15, page: 2, totalPages: 2 });
+    expect((memberCapturesPage2.itemsHtml.match(/<div class="capture-item /g) ?? []).length).toBe(3);
+  });
 });

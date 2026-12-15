@@ -40,6 +40,39 @@ export interface AdminDashboardStats {
   auditBrokenAtSeq?: number;
 }
 
+/** 服务端分页元数据 */
+export interface ServerPageMeta {
+  totalItems: number;
+  matchedCount: number;
+  page: number;
+  size: number;
+  totalPages: number;
+}
+
+/** 知识条目筛选与分页查询参数 */
+export interface EntryFilterQuery {
+  q: string;
+  client: string;
+  domain: string;
+  tag: string;
+  audience: string;
+  stage: string;
+  sensitivity: string;
+  page: number;
+  size: number;
+}
+
+/** 日常流水筛选与分页查询参数 */
+export interface CaptureFilterQuery {
+  q: string;
+  client: string;
+  domain: string;
+  audience: string;
+  state: string;
+  page: number;
+  size: number;
+}
+
 /** 管理台主视图渲染模型 */
 export interface AdminDashboardViewModel {
   unlocked: boolean;
@@ -57,7 +90,17 @@ export interface AdminDashboardViewModel {
   pendingTickets: AccessTicketRow[];
   recentTickets: AccessTicketRow[];
   captures: CaptureRecentRow[];
+  capturesPageMeta: ServerPageMeta;
+  captureFilters: CaptureFilterQuery;
+  captureDomains: string[];
+  captureClients: string[];
+  recentCaptures: CaptureRecentRow[];
   entries: EntryMetaRow[];
+  totalEntries: number;
+  entriesPageMeta: ServerPageMeta;
+  entryFilters: EntryFilterQuery;
+  entryClients: string[];
+  recentEntries: EntryMetaRow[];
   users: UserRow[];
   credentials: ClientCredentialRow[];
   recentBatches: Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }>;

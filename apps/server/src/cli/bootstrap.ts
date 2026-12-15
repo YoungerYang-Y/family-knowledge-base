@@ -67,7 +67,15 @@ export async function runGenesisBootstrap(opts: BootstrapOptions): Promise<Boots
         throw new Error(`ERR_L3_RAW_FORBIDDEN: ${filePath} triggered L3 rule ${l3}`);
       }
       const { frontmatter, body } = parseEntryMarkdown(raw);
-      const validated = EntryFrontmatterSchema.parse(frontmatter);
+      const validated = EntryFrontmatterSchema.parse({
+        ...frontmatter,
+        ...(frontmatter.knowledge_kind !== 'observation' &&
+        frontmatter.knowledge_kind !== 'suggestion' &&
+        frontmatter.knowledge_kind !== 'reference' &&
+        frontmatter.confidence === 'verified'
+          ? { origin_verified: true }
+          : {}),
+      });
       return { filePath, frontmatter: validated, body };
     });
 
