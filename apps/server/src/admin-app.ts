@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canAccessSpace, type FkbCoreEngine } from '@fkb/core';
+import { canAccessSpace, getEffectiveVersionAt, type FkbCoreEngine } from '@fkb/core';
 import type {
   AccessTicketRow,
   ClientCredentialRow,
@@ -13,6 +13,7 @@ import { registerAdminAuth } from './admin/routes/auth.js';
 import { registerKnowledgeRoutes } from './admin/routes/knowledge.js';
 import { registerReviewRoutes, renderProposalPreview } from './admin/routes/review.js';
 import { registerSystemRoutes } from './admin/routes/system.js';
+import { registerTodoRoutes } from './admin/routes/todos.js';
 import {
   buildAdminAuthContext,
   buildUserAuthContext,
@@ -28,6 +29,11 @@ import {
   parseEntryFilterQuery,
 } from './admin/pagination.js';
 import { collectDashboardStats, loadRecentAudits } from './admin/stats.js';
+import {
+  buildTodoBoardState,
+  createEmptyTodoBoardState,
+  parseTodoFilterQuery,
+} from './admin/todos.js';
 import { renderAdminDashboard } from './admin/ui/layout.js';
 import { AdminAttemptGuard } from './totp.js';
 
@@ -43,6 +49,7 @@ export interface AdminAppOptions {
 
 const VALID_TABS = new Set([
   'overview',
+  'todos',
   'proposals',
   'tickets',
   'captures',
@@ -153,6 +160,22 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     const captureDomains = Array.from(new Set(visibleCaptures.map((cap) => cap.domain))).sort();
     const captureClients = Array.from(new Set(visibleCaptures.map((cap) => cap.client_id))).sort();
 
+    const todoFilters = parseTodoFilterQuery(rawQuery);
+    const todoBoard = sessionUser
+      ? buildTodoBoardState(engine, buildUserAuthContext(sessionUser), todoFilters, timelineCache)
+      : createEmptyTodoBoardState(todoFilters);
+
+    const nowMs = engine.currentTime().getTime();
+    const visibleProjectTitles: Record<string, string> = {};
+    for (const row of visibleEntries) {
+      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
+        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
+        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
+          visibleProjectTitles[row.id] = eff.frontmatter.stub_title;
+        }
+      }
+    }
+
     const users = isMemberSession
       ? []
       : (engine.controlDb.db
@@ -212,12 +235,15 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
         credentials,
         recentBatches,
         recentAudits,
+        todoBoard,
+        visibleProjectTitles,
       }),
     );
   });
 
   registerReviewRoutes(app, engine, authTools);
   registerKnowledgeRoutes(app, engine, authTools);
+  registerTodoRoutes(app, engine, authTools);
   registerSystemRoutes(app, engine, guard, authTools);
 
   return app;

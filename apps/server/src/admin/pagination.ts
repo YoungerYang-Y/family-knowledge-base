@@ -61,6 +61,7 @@ export function parseEntryFilterQuery(query: Record<string, string | undefined>)
     domain: (query['edom'] ?? '').trim(),
     tag: (query['etag'] ?? '').trim(),
     audience: (query['eaud'] ?? '').trim(),
+    type: (query['etype'] ?? '').trim(),
     stage: (query['estage'] ?? '').trim(),
     sensitivity: (query['esens'] ?? '').trim(),
     page: parsePositivePage(query['epage']),
@@ -80,6 +81,7 @@ export function filterAndPaginateEntries(
       filter.domain ||
       filter.tag ||
       filter.audience ||
+      filter.type ||
       filter.stage ||
       filter.sensitivity,
   );
@@ -88,6 +90,7 @@ export function filterAndPaginateEntries(
     ? visibleEntries.filter((e) => {
         if (filter.domain && e.domain !== filter.domain) return false;
         if (filter.audience && e.audience !== filter.audience) return false;
+        if (filter.type && e.type !== filter.type) return false;
         if (filter.stage && e.stage !== filter.stage) return false;
         if (filter.sensitivity && e.sensitivity !== filter.sensitivity) return false;
         if (filter.client && parseSourceClientId(e.source_json) !== filter.client) return false;

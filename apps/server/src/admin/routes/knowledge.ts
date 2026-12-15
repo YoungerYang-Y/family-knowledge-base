@@ -1,5 +1,17 @@
-import { canAccessSpace, type FkbCoreEngine } from '@fkb/core';
-import { FkbError, type Audience, type DomainPackRule } from '@fkb/schema';
+import {
+  canAccessSpace,
+  getEffectiveVersionAt,
+  rowToFrontmatterFromIndex,
+  type FkbCoreEngine,
+} from '@fkb/core';
+import {
+  FkbError,
+  TodoPriorityEnum,
+  TodoQuadrantEnum,
+  TodoStatusEnum,
+  type Audience,
+  type DomainPackRule,
+} from '@fkb/schema';
 import { generateUlid, type CaptureRecentRow, type ClientCredentialRow } from '@fkb/storage';
 import type { Hono } from 'hono';
 import {
@@ -47,12 +59,22 @@ export function registerKnowledgeRoutes(
   app.get('/partials/entries', (c) => {
     c.header('Cache-Control', 'no-store');
     const viewerCtx = resolveActorCtx(c);
-    const { entries: visibleEntries } = loadAuthorizedEntries(engine, viewerCtx);
+    const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
+    const nowMs = engine.currentTime().getTime();
+    const visibleProjectTitles: Record<string, string> = {};
+    for (const row of visibleEntries) {
+      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
+        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
+        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
+          visibleProjectTitles[row.id] = eff.frontmatter.stub_title;
+        }
+      }
+    }
     const filter = parseEntryFilterQuery(c.req.query());
     const { items, meta } = filterAndPaginateEntries(visibleEntries, filter);
     const clientLabels = loadClientLabels();
     return c.json({
-      itemsHtml: renderEntryItemsHtml(items, engine.keyring.isUnlocked, clientLabels),
+      itemsHtml: renderEntryItemsHtml(items, engine.keyring.isUnlocked, clientLabels, visibleProjectTitles),
       ...meta,
     });
   });
@@ -62,11 +84,27 @@ export function registerKnowledgeRoutes(
     c.header('Cache-Control', 'no-store');
     const viewerCtx = resolveActorCtx(c);
     const visibleCaptures = loadAuthorizedCaptures(engine, viewerCtx);
+    const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
+    const nowMs = engine.currentTime().getTime();
+    const visibleProjects: Array<{ id: string; title: string; domain: string; audience: string }> = [];
+    for (const row of visibleEntries) {
+      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
+        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
+        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
+          visibleProjects.push({
+            id: row.id,
+            title: eff.frontmatter.stub_title,
+            domain: row.domain,
+            audience: row.audience,
+          });
+        }
+      }
+    }
     const filter = parseCaptureFilterQuery(c.req.query());
     const { items, meta } = filterAndPaginateCaptures(visibleCaptures, filter);
     const clientLabels = loadClientLabels();
     return c.json({
-      itemsHtml: renderCaptureItemsHtml(items, clientLabels),
+      itemsHtml: renderCaptureItemsHtml(items, clientLabels, visibleProjects),
       ...meta,
     });
   });
@@ -117,8 +155,13 @@ export function registerKnowledgeRoutes(
     const body = await c.req.parseBody();
     const stubTitle = String(body['stub_title'] ?? '').trim() || cap.content_l1.slice(0, 32);
     const type = parseEntryType(body['type'], 'fact');
-    const importance = parseImportance(body['importance']);
+    const importance = type === 'todo' ? 'routine' : parseImportance(body['importance']);
     const tags = parseTagsInput(body['tags']);
+
+    const sessionUser = authTools.getSessionUser(c);
+    if (type === 'todo' && !sessionUser) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: '请先登录管理面用户会话' }, '请先登录管理面用户会话', 401);
+    }
 
     const adminCtx = resolveActorCtx(c);
     if (
@@ -130,13 +173,43 @@ export function registerKnowledgeRoutes(
     ) {
       return respondError(c, { error: 'Forbidden space capture' }, '无权操作该空间流水', 403);
     }
+
+    let todoExt: Record<string, unknown> | undefined;
+    if (type === 'todo') {
+      const rawStatus = String(body['todo_status'] ?? body['status'] ?? 'todo').trim() || 'todo';
+      const rawQuadrant = String(body['todo_quadrant'] ?? body['quadrant'] ?? 'q2').trim() || 'q2';
+      const rawPriority = String(body['todo_priority'] ?? body['priority'] ?? 'medium').trim() || 'medium';
+      const statusParsed = TodoStatusEnum.safeParse(rawStatus);
+      const quadParsed = TodoQuadrantEnum.safeParse(rawQuadrant);
+      const prioParsed = TodoPriorityEnum.safeParse(rawPriority);
+      if (!statusParsed.success || !quadParsed.success || !prioParsed.success) {
+        return respondError(c, { code: 'ERR_INVALID_ARGUMENT', error: '无效的待办状态、象限或优先级' }, '无效的待办状态、象限或优先级', 400);
+      }
+      const projectId = String(body['project_id'] ?? '').trim();
+      const assigneeId = String(body['assignee_id'] ?? '').trim();
+      const dueAt = String(body['due_at'] ?? '').trim();
+      const scheduledAt = String(body['scheduled_at'] ?? '').trim();
+      todoExt = {
+        status: statusParsed.data,
+        quadrant: quadParsed.data,
+        priority: prioParsed.data,
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(assigneeId ? { assignee_id: assigneeId } : {}),
+        ...(dueAt ? { due_at: dueAt } : {}),
+        ...(scheduledAt ? { scheduled_at: scheduledAt } : {}),
+      };
+    }
+
     const nowIso = engine.currentTime().toISOString();
     const newId = generateUlid();
 
     try {
       const res = await engine.propose(adminCtx, {
         action: 'create',
-        change_summary: `从流水 ${captureId} 整理归档：${stubTitle}`.slice(0, 80),
+        change_summary:
+          type === 'todo'
+            ? `从流水转待办：${stubTitle}`.slice(0, 80)
+            : `从流水 ${captureId} 整理归档：${stubTitle}`.slice(0, 80),
         source_capture_ids: [captureId],
         idempotency_key: `admin-promote-${generateUlid()}`,
         frontmatter: {
@@ -167,13 +240,16 @@ export function registerKnowledgeRoutes(
           relations: [],
           attachments: [],
           stub_title: stubTitle,
+          ...(todoExt ? { ext: todoExt } : {}),
         },
         body: cap.content_l1,
       });
       const msg =
         res.status === 'COMMITTED'
           ? `流水 ${captureId} 已直接归档为条目 ${res.entry_id}`
-          : `流水 ${captureId} 已提交归档提案 ${res.proposal_id}（待审批）`;
+          : type === 'todo'
+            ? `待办提案已进入审批队列（${res.proposal_id}）`
+            : `流水 ${captureId} 已提交归档提案 ${res.proposal_id}（待审批）`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
       if (err instanceof FkbError) {
@@ -198,6 +274,10 @@ export function registerKnowledgeRoutes(
     const isCalibration = body['is_calibration'] === 'true' || body['is_calibration'] === 'on';
     const aliases = parseCommaList(body['aliases']);
     const tags = parseTagsInput(body['tags']);
+
+    if (type === 'todo' && !authTools.getSessionUser(c)) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: '请先登录管理面用户会话' }, '请先登录管理面用户会话', 401);
+    }
 
     if (!stubTitle || !contentBody) {
       return respondError(c, { error: 'Missing stub_title or body' }, '标题和正文不能为空', 400);
@@ -281,6 +361,10 @@ export function registerKnowledgeRoutes(
       );
     }
 
+    if (existing.type === 'todo' && !authTools.getSessionUser(c)) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: '请先登录管理面用户会话' }, '请先登录管理面用户会话', 401);
+    }
+
     const adminCtx = resolveActorCtx(c);
     if (
       !canAccessSpace(adminCtx, {
@@ -291,11 +375,7 @@ export function registerKnowledgeRoutes(
     ) {
       return respondError(c, { error: 'Forbidden space entry' }, '无权操作该空间条目', 403);
     }
-    const loaded = await engine.get(adminCtx, { ids: [entryId] });
-    const item = loaded.items[0];
-    if (!item) {
-      return respondError(c, { error: 'Entry not accessible' }, '无法读取目标条目', 404);
-    }
+    const rawFm = rowToFrontmatterFromIndex(existing);
 
     const nextStage =
       actionRaw === 'freeze' ? 'frozen' : actionRaw === 'unfreeze' ? 'archived' : 'deprecated';
@@ -304,12 +384,12 @@ export function registerKnowledgeRoutes(
       const res = await engine.propose(adminCtx, {
         action: actionRaw,
         target_id: entryId,
-        base_version: item.frontmatter.version,
-        change_summary: `管理端执行 ${actionRaw}：${item.frontmatter.stub_title}`.slice(0, 80),
-        source_capture_ids: item.frontmatter.source.capture_ids,
+        base_version: rawFm.version,
+        change_summary: `管理端执行 ${actionRaw}：${rawFm.stub_title}`.slice(0, 80),
+        source_capture_ids: rawFm.source.capture_ids,
         idempotency_key: `admin-life-${generateUlid()}`,
-        frontmatter: pickWritableFrontmatter(item.frontmatter, {
-          version: item.frontmatter.version + 1,
+        frontmatter: pickWritableFrontmatter(rawFm, {
+          version: rawFm.version + 1,
           stage: nextStage,
           updated_by: adminCtx.user.user_id,
         }),
@@ -357,6 +437,10 @@ export function registerKnowledgeRoutes(
     const aliases = parseCommaList(body['aliases']);
     const tags = parseTagsInput(body['tags']);
 
+    if (existing.type === 'todo' && !authTools.getSessionUser(c)) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: '请先登录管理面用户会话' }, '请先登录管理面用户会话', 401);
+    }
+
     const adminCtx = resolveActorCtx(c);
     if (
       !canAccessSpace(adminCtx, {
@@ -367,22 +451,18 @@ export function registerKnowledgeRoutes(
     ) {
       return respondError(c, { error: 'Forbidden space entry' }, '无权操作该空间条目', 403);
     }
-    const loaded = await engine.get(adminCtx, { ids: [entryId] });
-    const item = loaded.items[0];
-    if (!item) {
-      return respondError(c, { error: 'Entry not accessible' }, '无法读取目标条目', 404);
-    }
+    const rawFm = rowToFrontmatterFromIndex(existing);
 
     try {
       const res = await engine.propose(adminCtx, {
         action: 'supersede',
         target_id: entryId,
-        base_version: item.frontmatter.version,
+        base_version: rawFm.version,
         change_summary: `管理端更新条目：${stubTitle}`.slice(0, 80),
-        source_capture_ids: item.frontmatter.source.capture_ids,
+        source_capture_ids: rawFm.source.capture_ids,
         idempotency_key: `admin-edit-${generateUlid()}`,
-        frontmatter: pickWritableFrontmatter(item.frontmatter, {
-          version: item.frontmatter.version + 1,
+        frontmatter: pickWritableFrontmatter(rawFm, {
+          version: rawFm.version + 1,
           stub_title: stubTitle,
           aliases,
           tags,
@@ -453,6 +533,8 @@ export function registerKnowledgeRoutes(
       return c.json({
         id: decrypted.id,
         version: decrypted.version,
+        ...(decrypted.stub_title !== undefined ? { stub_title: decrypted.stub_title } : {}),
+        ...(decrypted.tags !== undefined ? { tags: decrypted.tags } : {}),
         body: decrypted.body,
         ...(decrypted.ext ? { ext: decrypted.ext } : {}),
       });

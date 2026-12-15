@@ -26,9 +26,11 @@ const VALID_ENTRY_TYPES = new Set<EntryType>([
   'preference',
   'decision',
   'ledger',
+  'goal',
   'project',
   'entity',
   'procedure',
+  'todo',
 ]);
 
 /** HTML 特殊字符转义 */
@@ -282,6 +284,7 @@ export function pickWritableFrontmatter(
     derived_at: _derivedAt,
     deprecated_at: _deprecatedAt,
     evidence,
+    ext,
     ...writableBase
   } = fm;
   const cleanedEvidence = evidence?.map(({ entry_id, version, content_hash, role }) => ({
@@ -290,8 +293,14 @@ export function pickWritableFrontmatter(
     content_hash,
     role,
   }));
+  let cleanedExt = ext;
+  if (ext && typeof ext === 'object' && 'completed_at' in ext) {
+    const { completed_at: _completedAt, ...restExt } = ext as Record<string, unknown>;
+    cleanedExt = restExt;
+  }
   return {
     ...writableBase,
+    ...(cleanedExt !== undefined ? { ext: cleanedExt } : {}),
     ...(cleanedEvidence && cleanedEvidence.length > 0 ? { evidence: cleanedEvidence } : {}),
     ...overrides,
   };

@@ -5,10 +5,12 @@ import {
   BTN_SOFT_SUCCESS,
   CARD,
   ICON,
-  INPUT,
+  INPUT_SM,
   PILL,
   renderClientBadge,
   renderEmptyState,
+  renderKpiCard,
+  renderPageHeader,
   renderPaginationBar,
   ticketStatusBadge,
 } from '../tokens.js';
@@ -19,17 +21,45 @@ export function renderTicketsTab(
   clientLabels: Map<string, string>,
 ): string {
   const entryTitleById = new Map<string, string>(vm.entries.map((e) => [e.id, e.stub_title]));
+  const approvedCount = vm.recentTickets.filter((t) => t.status === 'APPROVED').length;
 
-  return `<section class="panel space-y-5 ${vm.activeTab === 'tickets' ? '' : 'hidden'}" data-panel="tickets">
-    <header>
-      <h1 class="text-xl font-semibold tracking-tight text-slate-900">L2 访问票据放行台</h1>
-      <p class="mt-1 text-sm text-slate-500">当 Agent 申请查阅加密（L2）条目时，可在此授予限时、限次的临时读取票据。</p>
-    </header>
+  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'tickets' ? '' : 'hidden'}" data-panel="tickets">
+    ${renderPageHeader({
+      title: 'L2 访问票据放行台',
+      subtitle: '当 Agent 申请查阅加密（L2）条目时，可在此授予限时、限次的临时读取票据。',
+    })}
+
+    <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+      ${renderKpiCard({
+        label: '待审批票据',
+        value: vm.pendingTickets.length,
+        subtext: vm.pendingTickets.length > 0 ? '需人工核对意图后放行' : '暂无待放行申请',
+        iconHtml: ICON.key,
+        iconToneCls: vm.pendingTickets.length > 0 ? 'fkb-badge-warn' : 'fkb-badge-neutral',
+        valueToneCls: vm.pendingTickets.length > 0 ? 'fkb-text-warn' : 'text-ink',
+      })}
+      ${renderKpiCard({
+        label: '历史票据记录',
+        value: vm.recentTickets.length,
+        subtext: `当前有效已批准 ${approvedCount} 张`,
+        iconHtml: ICON.clock,
+        iconToneCls: 'fkb-badge-brand',
+      })}
+      ${renderKpiCard({
+        label: 'L2 密钥环状态',
+        value: vm.unlocked ? '已解锁' : '已锁定',
+        subtext: vm.unlocked ? '允许票据核验与临时解密' : '点击前往「安全与运维」解锁',
+        iconHtml: vm.unlocked ? ICON.unlock : ICON.lock,
+        iconToneCls: vm.unlocked ? 'fkb-badge-ok' : 'fkb-badge-warn',
+        valueToneCls: vm.unlocked ? 'fkb-text-ok' : 'fkb-text-warn',
+        onClick: "switchTab('governance')",
+      })}
+    </div>
 
     ${
       vm.pendingTickets.length === 0
-        ? renderEmptyState('当前没有待审批的访问票据', 'AI 客户端发起 L2 读取申请后会出现在这里。')
-        : `<div id="pending-tickets-list" class="space-y-4">
+        ? renderEmptyState('当前没有待审批的访问票据', 'AI 客户端发起 L2 读取申请后会出现在这里。', ICON.key)
+        : `<div id="pending-tickets-list" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
             ${vm.pendingTickets
               .map((t) => {
                 const targetIds = parseJsonArray(t.target_ids_json);
@@ -37,34 +67,38 @@ export function renderTicketsTab(
                   .map((id) => {
                     const title = entryTitleById.get(id);
                     return title
-                      ? `<span class="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 text-xs font-medium text-slate-800 ring-1 ring-inset ring-slate-200">${escapeHtml(title)} <span class="font-mono text-[11px] text-slate-400">${escapeHtml(shortId(id))}</span></span>`
-                      : `<code class="rounded bg-white px-1.5 py-0.5 font-mono text-xs text-slate-600 ring-1 ring-inset ring-slate-200">${escapeHtml(shortId(id))}</code>`;
+                      ? `<span class="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-xs font-medium text-ink">${escapeHtml(title)} <span class="font-mono text-[11px] text-ink-muted">${escapeHtml(shortId(id))}</span></span>`
+                      : `<code class="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-xs text-ink-secondary">${escapeHtml(shortId(id))}</code>`;
                   })
                   .join(' ');
-                return `<article class="pending-ticket-card ${CARD} p-5">
+                return `<article class="pending-ticket-card ${CARD} fkb-card-hover border-l-[3px] border-l-vault-dot p-5">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex items-center gap-2">
-                      <span class="${PILL} ${t.mode === 'curate' ? 'bg-violet-50 text-violet-700' : 'bg-slate-100 text-slate-700'}">${t.mode === 'curate' ? '管家整理' : '单次查阅'}</span>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="${PILL} ${t.mode === 'curate' ? 'fkb-badge-vault' : 'fkb-badge-neutral'}">${t.mode === 'curate' ? '管家整理' : '单次查阅'}</span>
                       ${renderClientBadge(t.client_id, clientLabels)}
-                      <span class="font-mono text-xs text-slate-400" title="${escapeHtml(t.ticket_id)}">${escapeHtml(shortId(t.ticket_id))}</span>
+                      <span class="font-mono text-xs text-ink-muted" title="${escapeHtml(t.ticket_id)}">${escapeHtml(shortId(t.ticket_id))}</span>
                     </div>
-                    <span class="font-mono text-xs text-slate-400">${escapeHtml(formatTime(t.created_at))}</span>
+                    <span class="font-mono text-xs text-ink-muted tabular-nums">${escapeHtml(formatTime(t.created_at))}</span>
                   </div>
-                  <div class="mt-3.5 space-y-2 rounded-xl bg-slate-50/80 p-4 text-sm">
-                    <div class="flex gap-4"><span class="w-16 shrink-0 text-xs text-slate-400">申请意图</span><span class="font-medium text-slate-900">${escapeHtml(t.intent)}</span></div>
-                    <div class="flex items-start gap-4"><span class="w-16 shrink-0 pt-0.5 text-xs text-slate-400">目标条目</span><div class="flex flex-wrap gap-1.5">${targetChips}</div></div>
+                  <div class="mt-3.5 space-y-2.5 rounded-xl border border-line-subtle bg-surface-subtle/75 p-3.5 text-sm">
+                    <div class="flex gap-3"><span class="w-16 shrink-0 text-xs text-ink-muted">申请意图</span><span class="min-w-0 flex-1 text-xs font-medium leading-relaxed text-ink break-words">${escapeHtml(t.intent)}</span></div>
+                    <div class="flex items-start gap-3"><span class="w-16 shrink-0 pt-0.5 text-xs text-ink-muted">目标条目</span><div class="flex flex-wrap gap-1.5">${targetChips}</div></div>
                   </div>
-                  <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+                  <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-3.5">
                     <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/approve?tab=tickets" class="flex flex-wrap items-center gap-2">
-                      ${vm.totpRequired ? `<input name="totp" placeholder="TOTP 6位码" required class="${INPUT} !w-32" />` : ''}
-                      <input name="ttl_minutes" type="number" min="1" max="120" value="15" class="${INPUT} !w-16 text-center" />
-                      <span class="text-xs text-slate-400">分钟</span>
-                      <input name="max_reads" type="number" min="1" max="20" value="3" class="${INPUT} !w-14 text-center" />
-                      <span class="text-xs text-slate-400">次</span>
-                      <button type="submit" class="${BTN_SOFT_SUCCESS}">批准放行</button>
+                      ${vm.totpRequired ? `<input name="totp" placeholder="TOTP 6位码" required class="${INPUT_SM} w-28 font-mono" />` : ''}
+                      <label class="inline-flex items-center gap-1 text-xs text-ink-secondary">
+                        <input name="ttl_minutes" type="number" min="1" max="120" value="15" class="${INPUT_SM} w-16 text-center tabular-nums" />
+                        <span>分钟</span>
+                      </label>
+                      <label class="inline-flex items-center gap-1 text-xs text-ink-secondary">
+                        <input name="max_reads" type="number" min="1" max="20" value="3" class="${INPUT_SM} w-14 text-center tabular-nums" />
+                        <span>次</span>
+                      </label>
+                      <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-3 py-0 text-xs">批准放行</button>
                     </form>
                     <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/deny?tab=tickets">
-                      <button type="submit" class="${BTN_SOFT_DANGER}">拒绝</button>
+                      <button type="submit" class="${BTN_SOFT_DANGER} h-8 px-3 py-0 text-xs">拒绝</button>
                     </form>
                   </div>
                 </article>`;
@@ -74,50 +108,48 @@ export function renderTicketsTab(
           ${renderPaginationBar({ key: 'pendingTickets', defaultSize: 5, sizeOptions: [5, 10, 20], cardWrap: true })}`
     }
 
-    <details class="group ${CARD} p-5" ${vm.pendingTickets.length === 0 && vm.recentTickets.length > 0 ? 'open' : ''}>
-      <summary class="flex cursor-pointer items-center justify-between text-sm font-medium text-slate-700">
+    <details class="group ${CARD} overflow-hidden" ${vm.recentTickets.length > 0 ? 'open' : ''}>
+      <summary class="flex cursor-pointer items-center justify-between px-5 py-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-subtle/60">
         <span class="inline-flex items-center gap-2">${ICON.chevron}<span>历史票据与用量</span></span>
-        <span class="font-mono text-xs text-slate-400">${vm.recentTickets.length} 条</span>
+        <span class="${PILL} fkb-badge-neutral font-mono tabular-nums">${vm.recentTickets.length} 条</span>
       </summary>
-      <div class="mt-4 border-t border-slate-100 pt-4">
+      <div class="border-t border-line-subtle">
         ${
           vm.recentTickets.length === 0
-            ? `<div class="py-4 text-center text-xs text-slate-400">暂无历史票据。</div>`
+            ? `<div class="py-8 text-center text-xs text-ink-muted">暂无历史票据。</div>`
             : `<div class="overflow-x-auto">
                 <table class="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr class="border-b border-slate-100 text-slate-400">
-                      <th class="pb-2 font-medium">申请方</th>
-                      <th class="pb-2 font-medium">意图</th>
-                      <th class="pb-2 font-medium">读取用量</th>
-                      <th class="pb-2 font-medium">状态</th>
-                      <th class="pb-2 text-right font-medium">过期时间</th>
+                    <tr class="border-b border-line-subtle bg-surface-subtle/65 text-ink-muted">
+                      <th class="px-5 py-2.5 font-medium">申请方</th>
+                      <th class="px-4 py-2.5 font-medium">意图</th>
+                      <th class="px-4 py-2.5 font-medium">读取用量</th>
+                      <th class="px-4 py-2.5 font-medium">状态</th>
+                      <th class="px-5 py-2.5 text-right font-medium">过期时间</th>
                     </tr>
                   </thead>
-                  <tbody id="recent-tickets-tbody" class="divide-y divide-slate-100">
+                  <tbody id="recent-tickets-tbody" class="divide-y divide-line-subtle">
                     ${vm.recentTickets
                       .map((t) => {
                         const pct = t.max_reads > 0 ? Math.min(100, Math.round((t.used_reads / t.max_reads) * 100)) : 0;
-                        return `<tr>
-                          <td class="py-2.5 pr-3">${renderClientBadge(t.client_id, clientLabels)}</td>
-                          <td class="py-2.5 pr-3 text-slate-800">${escapeHtml(t.intent)}</td>
-                          <td class="py-2.5 pr-3">
+                        return `<tr class="hover:bg-surface-subtle/50">
+                          <td class="px-5 py-2.5">${renderClientBadge(t.client_id, clientLabels)}</td>
+                          <td class="px-4 py-2.5 text-ink">${escapeHtml(t.intent)}</td>
+                          <td class="px-4 py-2.5">
                             <div class="flex items-center gap-2">
-                              <div class="h-1.5 w-14 overflow-hidden rounded-full bg-slate-100"><div class="h-full bg-slate-700" style="width:${pct}%"></div></div>
-                              <span class="font-mono text-slate-500">${t.used_reads}/${t.max_reads}</span>
+                              <div class="h-1.5 w-16 overflow-hidden rounded-full bg-surface-muted"><div class="h-full bg-brand" style="width:${pct}%"></div></div>
+                              <span class="font-mono text-ink-secondary tabular-nums">${t.used_reads}/${t.max_reads}</span>
                             </div>
                           </td>
-                          <td class="py-2.5 pr-3">${ticketStatusBadge(t.status)}</td>
-                          <td class="py-2.5 text-right font-mono text-slate-400 whitespace-nowrap">${escapeHtml(formatShortTime(t.expires_at))}</td>
+                          <td class="px-4 py-2.5">${ticketStatusBadge(t.status)}</td>
+                          <td class="px-5 py-2.5 text-right font-mono text-ink-muted whitespace-nowrap tabular-nums">${escapeHtml(formatShortTime(t.expires_at))}</td>
                         </tr>`;
                       })
                       .join('')}
                   </tbody>
                 </table>
               </div>
-              <div class="-mx-5 -mb-5 mt-4 overflow-hidden rounded-b-2xl">
-                ${renderPaginationBar({ key: 'recentTickets', defaultSize: 5, sizeOptions: [5, 10, 20] })}
-              </div>`
+              ${renderPaginationBar({ key: 'recentTickets', defaultSize: 5, sizeOptions: [5, 10, 20] })}`
         }
       </div>
     </details>

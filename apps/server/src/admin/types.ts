@@ -7,6 +7,7 @@ import type {
   ProposalQueueRow,
   UserRow,
 } from '@fkb/storage';
+import type { TodoBoardState } from './todos.js';
 
 /** 单日写入趋势统计点 */
 export interface DailyActivityPoint {
@@ -56,6 +57,7 @@ export interface EntryFilterQuery {
   domain: string;
   tag: string;
   audience: string;
+  type: string;
   stage: string;
   sensitivity: string;
   page: number;
@@ -105,6 +107,8 @@ export interface AdminDashboardViewModel {
   credentials: ClientCredentialRow[];
   recentBatches: Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }>;
   recentAudits: AuditLogRecord[];
+  todoBoard: TodoBoardState;
+  visibleProjectTitles: Record<string, string>;
 }
 
 /** 隔离区或审批队列中的提案载荷结构 */

@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Script } from 'node:vm';
 import { FkbCoreEngine } from '@fkb/core';
 import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import { EntryFrontmatterSchema, MCP_TOOL_NAMES } from '@fkb/schema';
@@ -103,6 +104,16 @@ describe('@fkb/server Step 3 integration', () => {
     expect(schemas.request_access?.required).toEqual(expect.arrayContaining(['mode', 'target_ids', 'intent', 'idempotency_key']));
     expect(schemas.search?.required).toContain('query');
     expect(schemas.search?.properties.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 20, default: 10 });
+    expect(schemas.search?.properties).toMatchObject({
+      todo_statuses: { type: 'array' },
+      todo_quadrants: { type: 'array' },
+      project_id: { type: 'string' },
+      without_project: { type: 'boolean' },
+      assignee_id: { type: 'string' },
+      unassigned: { type: 'boolean' },
+      due_after: { type: 'string' },
+      due_before: { type: 'string' },
+    });
     expect(schemas.get?.required).toContain('ids');
     expect(schemas.get?.properties.ids).toMatchObject({ type: 'array', minItems: 1, maxItems: 10 });
     expect(schemas.get?.properties.revisions).toMatchObject({
@@ -258,6 +269,7 @@ describe('@fkb/server Step 3 integration', () => {
       { ...proposal, frontmatter: { ...frontmatter, confirmed_by: 'u_admin' } },
       { ...proposal, frontmatter: { ...frontmatter, derived_by: 'u_admin' } },
       { ...proposal, frontmatter: { ...frontmatter, ext: { confirmed_by: 'u_admin' } } },
+      { ...proposal, frontmatter: { ...frontmatter, type: 'todo', ext: { status: 'done', quadrant: 'q2', completed_at: '2026-12-14T10:00:00+08:00' } } },
       ...['verified_sources', 'ancestor_revisions'].map((key) => ({
         ...proposal,
         frontmatter: {
@@ -337,6 +349,13 @@ describe('@fkb/server Step 3 integration', () => {
     expect(html).toContain('LOCKED');
     expect(html).toContain('例外审批队列');
     expect(html).toContain('L2 访问票据放行台');
+
+    // Verify all inline <script> blocks in SSR HTML are syntactically valid JS
+    const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g));
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    for (const m of scriptMatches) {
+      expect(() => new Script(m[1] ?? '')).not.toThrow();
+    }
 
     // Unlock & lock vault
     const unlockForm = new FormData();

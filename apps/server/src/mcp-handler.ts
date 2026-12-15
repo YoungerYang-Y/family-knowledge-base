@@ -95,7 +95,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'search',
     {
       description:
-        'Search visible knowledge. Prefer a few specific keywords. Use as_of or include_history for historical revisions, trace for match details.',
+        'Search visible knowledge and todos. Prefer a few specific keywords; use todo_statuses/todo_quadrants/project_id/without_project/assignee_id/unassigned/due_after/due_before for todo board queries, as_of or include_history for historical revisions, trace for match details.',
       // SDK 仅从对象 schema 生成工具声明；完整交叉校验仍由核心入口执行。
       inputSchema: SearchInputSchema.innerType(),
     },

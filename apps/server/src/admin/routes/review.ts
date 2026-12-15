@@ -27,18 +27,18 @@ export async function renderProposalPreview(
 ): Promise<string> {
   if (!canReadAdminProposalContent(engine, viewerCtx, p)) return '';
   const preClass =
-    'mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100';
+    'fkb-code-block mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-xs leading-relaxed fkb-scroll-thin';
   const isSealed = p.payload_ref.endsWith('.sealed') && existsSync(p.payload_ref);
   if (isSealed) {
     if (!engine.keyring.isUnlocked) {
-      return '<p class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">密钥环已锁定，请先在「安全与运维」解锁后查看 L2 密文预览。</p>';
+      return '<p class="fkb-callout-warn mt-2 rounded-lg px-3 py-2 text-xs">密钥环已锁定，请先在「安全与运维」解锁后查看 L2 密文预览。</p>';
     }
     try {
       const decrypted = await engine.vaultStore.unsealQuarantine<QueuedProposalPayload>(p.proposal_id);
       const text = decrypted.body ?? decrypted.content ?? JSON.stringify(decrypted, null, 2);
       return `<pre class="${preClass}">${escapeHtml(text)}</pre>`;
     } catch {
-      return '<p class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">无法解密隔离区载荷。</p>';
+      return '<p class="fkb-callout-danger mt-2 rounded-lg px-3 py-2 text-xs">无法解密隔离区载荷。</p>';
     }
   }
 
@@ -47,11 +47,11 @@ export async function renderProposalPreview(
     const newBody = parsed.body ?? parsed.content ?? '';
     const fm = parsed.frontmatter;
     const metaBar = fm
-      ? `<div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">${fm.stub_title ? `<span class="font-medium text-slate-800">${escapeHtml(fm.stub_title)}</span>` : ''}${fm.audience ? `<span class="rounded bg-slate-100 px-1.5 py-0.5">${escapeHtml(fm.audience)}</span>` : ''}${fm.domain ? `<span>${escapeHtml(fm.domain)}</span>` : ''}${fm.type ? `<span>· ${escapeHtml(fm.type)}</span>` : ''}${Array.isArray(fm.tags) && fm.tags.length ? fm.tags.map((t) => `<span class="rounded-full bg-indigo-50 px-2 py-0.5 text-indigo-700">#${escapeHtml(t)}</span>`).join('') : ''}</div>`
+      ? `<div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">${fm.stub_title ? `<span class="font-medium text-ink">${escapeHtml(fm.stub_title)}</span>` : ''}${fm.audience ? `<span class="rounded bg-surface-subtle px-1.5 py-0.5">${escapeHtml(fm.audience)}</span>` : ''}${fm.domain ? `<span>${escapeHtml(fm.domain)}</span>` : ''}${fm.type ? `<span>· ${escapeHtml(fm.type)}</span>` : ''}${Array.isArray(fm.tags) && fm.tags.length ? fm.tags.map((t) => `<span class="rounded-full bg-brand-soft px-2 py-0.5 text-brand-ink">#${escapeHtml(t)}</span>`).join('') : ''}</div>`
       : '';
     const oldMeta = p.target_entry_id ? engine.indexDb.getEntryMeta(p.target_entry_id) : null;
     if (oldMeta?.body_plain) {
-      return `${metaBar}<div class="mt-2 grid gap-3 md:grid-cols-2"><div><div class="text-xs font-semibold text-slate-500">旧正文</div><pre class="${preClass}">${escapeHtml(oldMeta.body_plain)}</pre></div><div><div class="text-xs font-semibold text-emerald-700">新正文</div><pre class="${preClass}">${escapeHtml(newBody)}</pre></div></div>`;
+      return `${metaBar}<div class="mt-2 grid gap-3 md:grid-cols-2"><div><div class="text-xs font-semibold text-ink-secondary">旧正文</div><pre class="${preClass}">${escapeHtml(oldMeta.body_plain)}</pre></div><div><div class="fkb-text-ok text-xs font-semibold">新正文</div><pre class="${preClass}">${escapeHtml(newBody)}</pre></div></div>`;
     }
     return `${metaBar}<pre class="${preClass}">${escapeHtml(newBody || p.payload_ref)}</pre>`;
   } catch {
