@@ -45,15 +45,14 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
   const entryPathsById = new Map<string, string>();
   let failed = false;
   try {
-    const entryFiles = gitRepo.listEntryFiles();
+    const parsedEntries = gitRepo.readEntryFiles();
     const headEntries: Array<ReturnType<GitArchiveRepo['readEntryFile']>> = [];
-    for (const relPath of entryFiles) {
-      const parsed = gitRepo.readEntryFile(relPath);
+    for (const parsed of parsedEntries) {
       const previousPath = entryPathsById.get(parsed.frontmatter.id);
       if (previousPath !== undefined) {
-        throw new Error(`ERR_DUPLICATE_ENTRY_ID: ${parsed.frontmatter.id} in ${previousPath} and ${relPath}`);
+        throw new Error(`ERR_DUPLICATE_ENTRY_ID: ${parsed.frontmatter.id} in ${previousPath} and ${parsed.relPath}`);
       }
-      entryPathsById.set(parsed.frontmatter.id, relPath);
+      entryPathsById.set(parsed.frontmatter.id, parsed.relPath);
       headEntries.push(parsed);
     }
 

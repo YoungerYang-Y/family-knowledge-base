@@ -6,10 +6,14 @@ import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import { FkbError } from '@fkb/schema';
 import { CasAttachmentStore, rebuildIndex, resolveDataPaths } from '@fkb/storage';
 import { serve } from '@hono/node-server';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { createAdminApp } from './admin-app.js';
 import { ingestAttachment } from './attachments.js';
-import { authenticateBearer, SlidingWindowLimiter } from './auth-gateway.js';
+import {
+  authenticateBearer,
+  SlidingWindowLimiter,
+  type AuthenticatedSession,
+} from './auth-gateway.js';
 import { installBackupSignalHandler } from './backup.js';
 import { handleMcpHttpRequest } from './mcp-handler.js';
 import { createWebhookNotifier, runPatrolOnce, type WebhookProvider } from './patrol.js';
@@ -26,52 +30,50 @@ export function createPublicApp(opts: PublicAppOptions): Hono {
   const limiter = opts.limiter ?? new SlidingWindowLimiter();
   const app = new Hono();
 
+  const authenticatePublicRequest = (
+    c: Context,
+  ): { ok: true; session: AuthenticatedSession } | { ok: false; response: Response } => {
+    let session: AuthenticatedSession;
+    try {
+      session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
+    } catch (err) {
+      const payload =
+        err instanceof FkbError
+          ? err.toPayload()
+          : { code: 'ERR_UNAUTHORIZED', message: 'Unauthorized' };
+      return { ok: false, response: c.json(payload, 401) };
+    }
+    if (!limiter.checkRpm(session.ctx.client.client_id, session.rateLimitRpm)) {
+      return {
+        ok: false,
+        response: c.json(
+          { code: 'ERR_QUOTA_EXCEEDED', message: 'Rate limit exceeded (RPM)' },
+          429,
+        ),
+      };
+    }
+    return { ok: true, session };
+  };
+
   app.get('/health', (c) => {
     return c.json({ status: 'ok', service: 'fkb-server' });
   });
 
   app.all('/mcp', async (c) => {
-    let session;
-    try {
-      session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
-    } catch (err) {
-      const payload =
-        err instanceof FkbError
-          ? err.toPayload()
-          : { code: 'ERR_UNAUTHORIZED', message: 'Unauthorized' };
-      return c.json(payload, 401);
-    }
-
-    if (!limiter.checkRpm(session.ctx.client.client_id, session.rateLimitRpm)) {
-      return c.json(
-        { code: 'ERR_QUOTA_EXCEEDED', message: 'Rate limit exceeded (RPM)' },
-        429,
-      );
-    }
+    const auth = authenticatePublicRequest(c);
+    if (!auth.ok) return auth.response;
 
     return handleMcpHttpRequest(c.req.raw, {
       engine,
-      ctx: session.ctx,
+      ctx: auth.session.ctx,
       limiter,
-      dailyWriteQuota: session.dailyWriteQuota,
+      dailyWriteQuota: auth.session.dailyWriteQuota,
     });
   });
 
   app.post('/api/attachments', async (c) => {
-    let session;
-    try {
-      session = authenticateBearer(engine.controlDb, c.req.header('authorization'));
-    } catch (err) {
-      const payload =
-        err instanceof FkbError
-          ? err.toPayload()
-          : { code: 'ERR_UNAUTHORIZED', message: 'Unauthorized' };
-      return c.json(payload, 401);
-    }
-
-    if (!limiter.checkRpm(session.ctx.client.client_id, session.rateLimitRpm)) {
-      return c.json({ code: 'ERR_QUOTA_EXCEEDED', message: 'Rate limit exceeded (RPM)' }, 429);
-    }
+    const auth = authenticatePublicRequest(c);
+    if (!auth.ok) return auth.response;
 
     try {
       const form = await c.req.parseBody();

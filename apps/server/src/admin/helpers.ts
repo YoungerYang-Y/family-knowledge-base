@@ -30,6 +30,13 @@ const LOCAL_TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
   hour12: false,
 });
 
+const LOCAL_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 const VALID_ENTRY_TYPES = new Set<EntryType>([
   'fact',
   'preference',
@@ -140,12 +147,7 @@ export function parseImportance(raw: unknown): Importance {
 
 /** 转换为北京时间 YYYY-MM-DD 日期键 */
 export function toLocalDateKey(date: Date): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
+  const parts = LOCAL_DATE_FMT.formatToParts(date);
   const y = parts.find((p) => p.type === 'year')?.value ?? '2026';
   const m = parts.find((p) => p.type === 'month')?.value ?? '01';
   const d = parts.find((p) => p.type === 'day')?.value ?? '01';

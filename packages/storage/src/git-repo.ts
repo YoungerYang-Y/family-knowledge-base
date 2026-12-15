@@ -341,12 +341,87 @@ export class GitArchiveRepo {
     return results.sort();
   }
 
+  /** 单次流式遍历 entries/ 的 Git 提交日志，批量解析每个归档文件的最近提交哈希（消除逐文件子进程开销）。 */
+  listEntryLastCommitShas(): Map<string, string> {
+    const lastCommitByPath = new Map<string, string>();
+    if (!existsSync(join(this.repoDir, '.git')) || !this.getHeadSha()) {
+      return lastCommitByPath;
+    }
+    return withGitOutput(
+      this.repoDir,
+      [
+        '-c',
+        'core.quotePath=false',
+        'log',
+        '--raw',
+        '--no-abbrev',
+        '-z',
+        '--format=%H%x00',
+        'HEAD',
+        '--',
+        'entries',
+      ],
+      (output) => {
+        const readField = (): string | null => output.readUntil(0)?.toString('utf8') ?? null;
+        let field = readField();
+        while (field !== null) {
+          const sha = field.replace(/^\n+/, '');
+          if (!sha) {
+            field = readField();
+            continue;
+          }
+          if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('ERR_GIT_HISTORY_FORMAT');
+          field = readField();
+          while (field !== null) {
+            const line = field.replace(/^\n+/, '');
+            if (!line) {
+              field = readField();
+              continue;
+            }
+            if (!line.startsWith(':')) break;
+            const metaParts = line.slice(1).trim().split(/\s+/);
+            const srcPath = readField();
+            if (srcPath === null) throw new Error('ERR_GIT_HISTORY_TRUNCATED');
+            const status = metaParts[4];
+            let targetPath = srcPath;
+            if (status?.startsWith('R') || status?.startsWith('C')) {
+              const destPath = readField();
+              if (destPath === null) throw new Error('ERR_GIT_HISTORY_TRUNCATED');
+              if (!lastCommitByPath.has(srcPath)) lastCommitByPath.set(srcPath, sha);
+              targetPath = destPath;
+            }
+            if (!lastCommitByPath.has(targetPath)) {
+              lastCommitByPath.set(targetPath, sha);
+            }
+            field = readField();
+          }
+        }
+        return lastCommitByPath;
+      },
+    );
+  }
+
   readEntryFile(relPath: string): ParsedEntryFile {
     const fullPath = join(this.repoDir, relPath);
     const raw = readFileSync(fullPath, 'utf8');
     const { frontmatter, body } = parseEntryMarkdown(raw);
     const commitSha = this.getFileLastCommitSha(relPath);
     return { relPath, frontmatter, body, commitSha };
+  }
+
+  /** 批量读取并解析条目文件，复用单次 Git 日志遍历获取各文件最近提交哈希。 */
+  readEntryFiles(relPaths?: readonly string[]): ParsedEntryFile[] {
+    const files = relPaths ? [...relPaths] : this.listEntryFiles();
+    if (files.length === 0) return [];
+    const lastShas = this.listEntryLastCommitShas();
+    const fallbackSha = this.getHeadSha() || 'UNCOMMITTED';
+    return files.map((relPath) => {
+      const fullPath = join(this.repoDir, relPath);
+      const raw = readFileSync(fullPath, 'utf8');
+      const { frontmatter, body } = parseEntryMarkdown(raw);
+      const commitSha = lastShas.get(relPath) ?? fallbackSha;
+      return { relPath, frontmatter, body, commitSha };
+    });
   }
 
   /** 按第一父链重放未撤回提交；日志和正文均按记录读取，不依赖控制库与累计输出缓冲。 */

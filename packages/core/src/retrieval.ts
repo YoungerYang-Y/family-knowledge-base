@@ -381,9 +381,7 @@ export function buildContext(
   const asOfMs = nowDate.getTime();
   const cutoffMs = asOfMs - FOURTEEN_DAYS_MS;
 
-  const rows = indexDb.db
-    .prepare(`SELECT * FROM entries_meta WHERE stage != 'deleted' ORDER BY id ASC`)
-    .all() as EntryMetaRow[];
+  const rows = indexDb.listNonDeletedEntries('id_asc');
 
   const visibleRows = rows.filter((r) => formatVisibleSpaceFilter(ctx, r));
   const timelineCache = createTimelineCache(indexDb, true, rows);

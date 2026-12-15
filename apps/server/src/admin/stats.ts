@@ -11,14 +11,13 @@ function countCasAttachments(casDir: string): { count: number; totalBytes: numbe
   let count = 0;
   let totalBytes = 0;
   const walk = (dir: string): void => {
-    for (const file of readdirSync(dir)) {
-      const fullPath = join(dir, file);
-      const st = statSync(fullPath);
-      if (st.isDirectory()) {
+    for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, dirent.name);
+      if (dirent.isDirectory()) {
         walk(fullPath);
-      } else if (st.isFile()) {
+      } else if (dirent.isFile()) {
         count++;
-        totalBytes += st.size;
+        totalBytes += statSync(fullPath).size;
       }
     }
   };
@@ -61,16 +60,24 @@ function build7DayActivity(
   return days;
 }
 
-/** 读取本月最近 200 条审计日志 */
+/** 读取本月最近 200 条审计日志（跳过损坏残行以免拖垮管理面首屏） */
 export function loadRecentAudits(engine: FkbCoreEngine, ym: string): AuditLogRecord[] {
   const auditFile = join(engine.paths.auditDir, `audit-${ym}.jsonl`);
   if (!existsSync(auditFile)) return [];
-  return readFileSync(auditFile, 'utf8')
+  const lines = readFileSync(auditFile, 'utf8')
     .split('\n')
     .filter((l) => l.trim().length > 0)
     .slice(-200)
-    .reverse()
-    .map((l) => JSON.parse(l) as AuditLogRecord);
+    .reverse();
+  const records: AuditLogRecord[] = [];
+  for (const line of lines) {
+    try {
+      records.push(JSON.parse(line) as AuditLogRecord);
+    } catch {
+      // ignore truncated or malformed audit line
+    }
+  }
+  return records;
 }
 
 /** 汇总看板可视化指标与系统健康状态 */

@@ -1262,6 +1262,31 @@ export class IndexDatabase {
     return row ?? null;
   }
 
+  listCaptureSpacesByIds(
+    ids: readonly string[],
+  ): Array<{ audience: Audience; owner_id: string | null; domain: string }> {
+    if (ids.length === 0) return [];
+    return this.db
+      .prepare(
+        'SELECT audience, owner_id, domain FROM captures_recent WHERE id IN (SELECT value FROM json_each(?))',
+      )
+      .all(JSON.stringify(ids)) as Array<{
+      audience: Audience;
+      owner_id: string | null;
+      domain: string;
+    }>;
+  }
+
+  listHistoryContradictingEntryIds(targetId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT entry_id FROM entries_history
+         WHERE instr(frontmatter_json, ?) > 0 AND instr(frontmatter_json, 'contradicts') > 0`,
+      )
+      .all(targetId) as Array<{ entry_id: string }>;
+    return rows.map((r) => r.entry_id);
+  }
+
   deleteConsolidatedCaptures(ids: readonly string[]): void {
     if (ids.length === 0) return;
     const stmt = this.db.prepare('DELETE FROM captures_recent WHERE id = ? AND consolidated = 1');

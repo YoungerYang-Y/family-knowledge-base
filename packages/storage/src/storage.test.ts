@@ -739,5 +739,48 @@ describe('@fkb/storage foundation', () => {
     expect(dec.tags).toEqual(['机密标签']);
     keyring.lock();
   });
+
+  it('batch-resolves last commit SHAs via readEntryFiles identically to per-file readEntryFile across edits and reverts', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+
+    const e1: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000911',
+      stub_title: '条目一 v1',
+    };
+    const e2: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000912',
+      audience: 'private',
+      owner_id: 'u_admin',
+      stub_title: '条目二 v1',
+    };
+    const sha1 = repo.commitEntry(e1, '正文一 v1', {
+      message: 'add e1',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    const sha2 = repo.commitEntry(e2, '正文二 v1', {
+      message: 'add e2',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    const sha3 = repo.commitEntry({ ...e1, version: 2, stub_title: '条目一 v2' }, '正文一 v2', {
+      message: 'update e1',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    expect(sha1).not.toBe(sha2);
+    expect(sha3).not.toBe(sha2);
+
+    const relPaths = repo.listEntryFiles();
+    expect(repo.readEntryFiles()).toEqual(relPaths.map((p) => repo.readEntryFile(p)));
+
+    // After reverting sha3, batch resolution must still match per-file git log -n 1
+    repo.revertCommits([sha3]);
+    expect(repo.readEntryFiles()).toEqual(relPaths.map((p) => repo.readEntryFile(p)));
+  });
 });
 import * as childProcess from 'node:child_process';

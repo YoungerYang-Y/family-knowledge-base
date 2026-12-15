@@ -913,16 +913,7 @@ export class FkbCoreEngine {
 
         const sourceIds = [...new Set([...input.frontmatter.source.capture_ids, ...input.source_capture_ids])];
         if (sourceIds.length) {
-          const sources = this.indexDb.db
-            .prepare(
-              'SELECT audience, owner_id, domain FROM captures_recent WHERE id IN (SELECT value FROM json_each(?))',
-            )
-            .all(JSON.stringify(sourceIds)) as Array<{
-            audience: Audience;
-            owner_id: string | null;
-            domain: string;
-          }>;
-          for (const source of sources) {
+          for (const source of this.indexDb.listCaptureSpacesByIds(sourceIds)) {
             this.assertSpaceAccess(ctx, { ...source, owner_id: source.owner_id ?? undefined });
           }
         }

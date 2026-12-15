@@ -1,6 +1,5 @@
 import {
   FkbError,
-  type Audience,
   type EntryFrontmatter,
   type ObservationEvidenceItem,
   type ObservationStatusView,
@@ -8,7 +7,7 @@ import {
 } from '@fkb/schema';
 import type { CaptureStreamStore, IndexDatabase } from '@fkb/storage';
 import { rowToFrontmatterFromIndex } from './archive.js';
-import { canAccessSpace, type AuthContext } from './authz.js';
+import { canAccessRowSpace, type AuthContext } from './authz.js';
 import {
   getCachedEntryMeta,
   getCachedUnconsolidatedCaptures,
@@ -34,27 +33,36 @@ function isSameL1Space(
   return true;
 }
 
+interface ActiveCaptureSpaceCache {
+  byId?: Map<string, { audience: string; owner_id: string | null; domain: string }>;
+}
+
 function isActiveCaptureVerifiable(
   indexDb: IndexDatabase,
   captureStore: CaptureStreamStore | null,
   captureId: string,
   expectedSpace: { audience: string; owner_id?: string | null; domain: string },
+  captureCache?: ActiveCaptureSpaceCache,
 ): boolean {
-  const recent = indexDb.db
-    .prepare('SELECT id, audience, owner_id, domain FROM captures_recent WHERE id = ?')
-    .get(captureId) as { id: string; audience: string; owner_id: string | null; domain: string } | undefined;
+  const recent = indexDb.getCaptureRecent(captureId);
   if (recent) {
     return isSameL1Space(recent, expectedSpace);
   }
   if (!captureStore) return false;
   // Only active uncompacted monthly JSONL shards can verify new evidence (never .tombstone.jsonl).
-  const active = captureStore.readAllActiveCaptures();
-  const found = active.find((c) => c.id === captureId);
+  let byId = captureCache?.byId;
+  if (!byId) {
+    byId = new Map<string, { audience: string; owner_id: string | null; domain: string }>();
+    for (const c of captureStore.readAllActiveCaptures()) {
+      byId.set(c.id, { audience: c.audience, owner_id: c.owner_id ?? null, domain: c.domain });
+    }
+    if (captureCache) {
+      captureCache.byId = byId;
+    }
+  }
+  const found = byId.get(captureId);
   if (!found) return false;
-  return isSameL1Space(
-    { audience: found.audience, owner_id: found.owner_id ?? null, domain: found.domain },
-    expectedSpace,
-  );
+  return isSameL1Space(found, expectedSpace);
 }
 
 function collectDirectAncestorEntryIds(fm: EntryFrontmatter): string[] {
@@ -109,14 +117,7 @@ function inspectTransitiveAncestorAccess(
     if (meta.sensitivity !== 'L1') {
       return { ok: false, reason: 'source_unauthorized', ancestorId: curId };
     }
-    if (
-      opts.ctx &&
-      !canAccessSpace(opts.ctx, {
-        audience: meta.audience as Audience,
-        owner_id: meta.owner_id ?? undefined,
-        domain: meta.domain,
-      })
-    ) {
+    if (opts.ctx && !canAccessRowSpace(opts.ctx, meta)) {
       return { ok: false, reason: 'source_unauthorized', ancestorId: curId };
     }
     if (opts.expectedSpace && !isSameL1Space(meta, opts.expectedSpace)) {
@@ -150,6 +151,7 @@ export function resolveEntryVerifiedRoots(
   visited: Set<string> = new Set(),
   allowedCompactedCaptureIds?: ReadonlySet<string>,
   at?: { asOfMs: number; cache?: TimelineCache; predecessor?: boolean },
+  captureCache?: ActiveCaptureSpaceCache,
 ): string[] | null {
   if (visited.has(entryId)) return null;
   const nextVisited = new Set(visited);
@@ -185,9 +187,10 @@ export function resolveEntryVerifiedRoots(
         nextVisited,
         allowedCompactedCaptureIds,
         asOf,
+        captureCache,
       );
     }
-    if (isActiveCaptureVerifiable(indexDb, captureStore, cid, expectedSpace)) {
+    if (isActiveCaptureVerifiable(indexDb, captureStore, cid, expectedSpace, captureCache)) {
       return [`cap:${cid}`];
     }
     // 读取时只保留归档时已核实的流水。审批时还必须核实压实墓碑。
@@ -214,6 +217,7 @@ export function resolveEntryVerifiedRoots(
         nextVisited,
         allowedCompactedCaptureIds,
         asOf,
+        captureCache,
       );
       if (!inherited || inherited.length === 0) return null;
       for (const tok of inherited) roots.add(tok);
@@ -245,6 +249,7 @@ export function resolveEntryVerifiedRoots(
       nextVisited,
       allowedCompactedCaptureIds,
       asOf && { ...asOf, predecessor: true },
+      captureCache,
     );
   }
 
@@ -328,6 +333,7 @@ export function verifyObservationProposal(
 
   const seenIds = new Set<string>();
   const stampedEvidence: ObservationEvidenceItem[] = [];
+  const captureCache: ActiveCaptureSpaceCache = {};
   let hasConflict = false;
 
   for (const ev of evidence) {
@@ -343,16 +349,8 @@ export function verifyObservationProposal(
         `证据条目 ${ev.entry_id} 不存在或已删除`,
       );
     }
-    if (ctx) {
-      if (
-        !canAccessSpace(ctx, {
-          audience: srcMeta.audience as Audience,
-          owner_id: srcMeta.owner_id ?? undefined,
-          domain: srcMeta.domain,
-        })
-      ) {
-        throw new FkbError('ERR_SPACE_FORBIDDEN', `无权引用空间外证据条目 ${ev.entry_id}`);
-      }
+    if (ctx && !canAccessRowSpace(ctx, srcMeta)) {
+      throw new FkbError('ERR_SPACE_FORBIDDEN', `无权引用空间外证据条目 ${ev.entry_id}`);
     }
     if (srcMeta.sensitivity !== 'L1') {
       throw new FkbError('ERR_INVALID_ARGUMENT', '首版观察仅允许引用同空间 L1 证据');
@@ -432,7 +430,16 @@ export function verifyObservationProposal(
       owner_id: fm.owner_id ?? null,
       domain: fm.domain,
     };
-    let roots = resolveEntryVerifiedRoots(indexDb, captureStore, ev.entry_id, expectedSpace);
+    let roots = resolveEntryVerifiedRoots(
+      indexDb,
+      captureStore,
+      ev.entry_id,
+      expectedSpace,
+      new Set(),
+      undefined,
+      undefined,
+      captureCache,
+    );
     if (roots === null && mode === 'approve' && ev.verified_sources && ev.verified_sources.length > 0) {
       const compactedCapIds = new Set(
         ev.verified_sources
@@ -448,6 +455,8 @@ export function verifyObservationProposal(
           expectedSpace,
           new Set(),
           compactedCapIds,
+          undefined,
+          captureCache,
         );
       }
     }
@@ -554,13 +563,7 @@ export function evaluateObservationAtRead(
     if (rel.rel !== 'contradicts') continue;
     const targetMeta = getCachedEntryMeta(indexDb, rel.target_id, timelineCache);
     if (!targetMeta || targetMeta.stage === 'deleted' || targetMeta.sensitivity !== 'L1') continue;
-    if (
-      !canAccessSpace(ctx, {
-        audience: targetMeta.audience as Audience,
-        owner_id: targetMeta.owner_id ?? undefined,
-        domain: targetMeta.domain,
-      })
-    ) {
+    if (!canAccessRowSpace(ctx, targetMeta)) {
       continue;
     }
     const targetEff = getEffectiveVersionAt(indexDb, targetMeta, asOfMs, timelineCache);
@@ -575,27 +578,15 @@ export function evaluateObservationAtRead(
   for (const row of indexDb.listIncomingRelations(obsFm.id, 'relation', 'contradicts')) {
     incomingCandidateIds.add(row.id);
   }
-  const histMentionRows = indexDb.db
-    .prepare(
-      `SELECT DISTINCT entry_id FROM entries_history
-       WHERE instr(frontmatter_json, ?) > 0 AND instr(frontmatter_json, 'contradicts') > 0`,
-    )
-    .all(obsFm.id) as Array<{ entry_id: string }>;
-  for (const h of histMentionRows) {
-    incomingCandidateIds.add(h.entry_id);
+  for (const entryId of indexDb.listHistoryContradictingEntryIds(obsFm.id)) {
+    incomingCandidateIds.add(entryId);
   }
 
   for (const candId of incomingCandidateIds) {
     if (candId === obsFm.id) continue;
     const candMeta = getCachedEntryMeta(indexDb, candId, timelineCache);
     if (!candMeta || candMeta.stage === 'deleted' || candMeta.sensitivity !== 'L1') continue;
-    if (
-      !canAccessSpace(ctx, {
-        audience: candMeta.audience as Audience,
-        owner_id: candMeta.owner_id ?? undefined,
-        domain: candMeta.domain,
-      })
-    ) {
+    if (!canAccessRowSpace(ctx, candMeta)) {
       continue;
     }
     const candEff = getEffectiveVersionAt(indexDb, candMeta, asOfMs, timelineCache);
@@ -624,15 +615,7 @@ export function evaluateObservationAtRead(
   }
   for (const rel of obsFm.relations) {
     const target = getCachedEntryMeta(indexDb, rel.target_id, timelineCache);
-    if (
-      target &&
-      target.stage !== 'deleted' &&
-      canAccessSpace(ctx, {
-        audience: target.audience as Audience,
-        owner_id: target.owner_id ?? undefined,
-        domain: target.domain,
-      })
-    ) {
+    if (target && target.stage !== 'deleted' && canAccessRowSpace(ctx, target)) {
       if (target.stub_title.trim().length >= 2) keywords.add(target.stub_title.trim().toLowerCase());
       for (const alias of JSON.parse(target.aliases_json || '[]') as string[]) {
         if (alias.trim().length >= 2) keywords.add(alias.trim().toLowerCase());
@@ -644,13 +627,7 @@ export function evaluateObservationAtRead(
     for (const cap of unconsolidated) {
       if (cap.domain !== obsFm.domain) continue;
       if (Date.parse(cap.recorded_at) <= obsRecordedMs) continue;
-      if (
-        !canAccessSpace(ctx, {
-          audience: cap.audience,
-          owner_id: cap.owner_id ?? undefined,
-          domain: cap.domain,
-        })
-      ) {
+      if (!canAccessRowSpace(ctx, cap)) {
         continue;
       }
       const lower = cap.content_l1.toLowerCase();
