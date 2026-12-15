@@ -54,6 +54,7 @@
 - [memory-retrieval-review.md](./plans/memory-retrieval-review.md) — 长期记忆与召回实施复核，含审批与管理端问题、证据和修复验收条件
 - [v1.5-todo-management.md](./plans/v1.5-todo-management.md) — v1.5 待办事项、四象限与管理台轻量看板规划方案（sdd-ready，待实施）
 - [v1.6-mfa-authentication.md](./plans/v1.6-mfa-authentication.md) — v1.6 管理面多因子登录、账号激活与恢复、可信设备和存量迁移（待实施）
+- [v1.7-container-deployment.md](./plans/v1.7-container-deployment.md) — v1.7 单机 Docker Compose 部署、Tailscale 私网接入、在线备份与升级回滚（待实施）
 
 ### 运维与接入手册（`runbooks/`）
 - [deployment-2c2g.md](./runbooks/deployment-2c2g.md) — 阿里云 2C2G 部署、内存防 OOM、systemd 与 Caddy 配置
