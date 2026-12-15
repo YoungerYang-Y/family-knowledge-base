@@ -926,5 +926,60 @@ describe('@fkb/storage foundation', () => {
       db.close();
     }
   });
+
+  it('ControlDatabase prunes expired idempotency rows and bounds listResolvedProposals(limit)', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const control = new ControlDatabase(paths.controlDbFile);
+    try {
+      control.putIdempotency({
+        idem_key: 'k-old',
+        client_id: 'c_admin_daily',
+        tool_name: 'capture',
+        req_hash: 'h1',
+        response_json: '{"status":"CAPTURED"}',
+        created_at: '2026-10-01T00:00:00.000Z',
+      });
+      control.putIdempotency({
+        idem_key: 'k-fresh',
+        client_id: 'c_admin_daily',
+        tool_name: 'capture',
+        req_hash: 'h2',
+        response_json: '{"status":"CAPTURED"}',
+        created_at: '2026-12-10T00:00:00.000Z',
+      });
+
+      const pruned = control.pruneExpiredIdempotency('2026-11-14T00:00:00.000Z');
+      expect(pruned).toBe(1);
+      expect(control.getIdempotency('k-old', 'c_admin_daily')).toBeNull();
+      expect(control.getIdempotency('k-fresh', 'c_admin_daily')?.req_hash).toBe('h2');
+
+      for (let i = 1; i <= 5; i++) {
+        const pid = `prop_res_${i}`;
+        control.insertProposal({
+          proposal_id: pid,
+          proposer_user_id: 'u_admin',
+          proposer_client_id: 'c_admin_daily',
+          exception_type: 'HIGH_IMPORTANCE',
+          target_entry_id: null,
+          base_version: null,
+          old_summary_line: null,
+          new_summary_line: `summary ${i}`,
+          source_line: 'src',
+          payload_ref: '{}',
+          arbiter_user_id: 'u_admin',
+          created_at: `2026-12-0${i}T00:00:00.000Z`,
+        });
+        control.resolveProposalStatus(pid, 'APPROVED', `2026-12-0${i}T01:00:00.000Z`);
+      }
+
+      expect(control.listResolvedProposals(2).map((p) => p.proposal_id)).toEqual([
+        'prop_res_5',
+        'prop_res_4',
+      ]);
+      expect(control.listResolvedProposals()).toHaveLength(5);
+    } finally {
+      control.close();
+    }
+  });
 });
 import * as childProcess from 'node:child_process';

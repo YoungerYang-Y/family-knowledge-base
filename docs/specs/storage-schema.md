@@ -122,11 +122,12 @@ CREATE INDEX idx_batches_lookup ON auto_commit_batches(batch_id, committed_at);
 CREATE INDEX idx_batches_quota ON auto_commit_batches(client_id, committed_at);
 CREATE INDEX idx_proposals_pending ON proposals_queue(status, created_at);
 CREATE INDEX idx_tickets_lookup ON access_tickets(client_id, status);
+CREATE INDEX idx_idempotency_created ON idempotency_store(created_at);
 ```
 
 ---
 
-幂等 HMAC 默认使用 `config/idempotency.key`（随机 32 字节的 64 位小写十六进制表示，文件权限 0600），显式 `FKB_IDEMPOTENCY_HMAC_KEY` 优先。控制库 `system_state.idempotency_key_check` 保存固定输入的 HMAC 用于校验密钥，恢复时遵循[密钥配对说明](../runbooks/backup-and-restore.md)。
+幂等 HMAC 默认使用 `config/idempotency.key`（随机 32 字节的 64 位小写十六进制表示，文件权限 0600），显式 `FKB_IDEMPOTENCY_HMAC_KEY` 优先。控制库 `system_state.idempotency_key_check` 保存固定输入的 HMAC 用于校验密钥，恢复时遵循[密钥配对说明](../runbooks/backup-and-restore.md)。定时巡检会通过 `idx_idempotency_created` 清理 30 天前的过期幂等记录，避免控制库与每日在线备份快照单调膨胀。
 
 ## 2. 派生索引数据库（`state/index.sqlite`）
 
