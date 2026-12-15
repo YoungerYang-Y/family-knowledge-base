@@ -1,20 +1,22 @@
 import {
   SearchInputSchema,
-  type EntryFrontmatter,
   type MatchedByChannel,
   type SearchInput,
-  type SearchItemTrace,
   type SearchOutput,
-  type TodoMetaView,
 } from '@fkb/schema';
 import {
   buildSafeFtsMatchQuery,
   IndexDatabase,
   type EntryMetaRow,
 } from '@fkb/storage';
-import { canAccessRowSpace, canAccessSpace, type AuthContext } from './authz.js';
+import { canAccessRowSpace, type AuthContext } from './authz.js';
 import { evaluateObservationAtRead } from './observations.js';
-import { matchesRecentText, normalizeTerm, searchQueries } from './search-query.js';
+import {
+  collectEphemeralSearchCandidates,
+  createSearchMetadataInspector,
+  type InternalSearchCandidate,
+} from './search-channels.js';
+import { normalizeTerm, searchQueries } from './search-query.js';
 import { SessionEchoCache } from './session-echo.js';
 import {
   createTimelineCache,
@@ -27,14 +29,8 @@ import {
   type ResolvedRevision,
   type TimelineCache,
 } from './temporal.js';
-import {
-  buildTodoBoardSortKey,
-  compareTodoBoardKeys,
-  extractTodoExt,
-  resolveVisibleActiveTodoProject,
-  type TodoBoardSortKey,
-} from './todo-governance.js';
-import { wrapAuthoredData, wrapUntrustedData } from './untrusted.js';
+import { compareTodoBoardKeys } from './todo-governance.js';
+import { wrapAuthoredData } from './untrusted.js';
 import { parseSchemaOrThrow } from './validation.js';
 
 const MAX_ONE_HOP_RESULTS = 8;
@@ -70,13 +66,6 @@ function searchScope(ctx: AuthContext): { sql: string; params: string[] } {
   }
   const clauses = [spaces.length ? `(${spaces.join(' OR ')})` : '0', "m.stage != 'deleted'"];
   return { sql: clauses.join(' AND '), params };
-}
-
-interface InternalSearchCandidate {
-  item: SearchOutput['results'][number];
-  rawScore: number;
-  trace: SearchItemTrace;
-  todoSortKey?: TodoBoardSortKey;
 }
 
 /**
@@ -134,16 +123,6 @@ export function searchEntries(
     Boolean(input.types && input.types.length === 1 && input.types[0] === 'todo');
   const useTodoBoardSort = input.query.trim().length === 0 && isTodoScopedSearch;
 
-  const matchesEventWindow = (occurredAt?: string | null): boolean => {
-    if (!hasEventFilter) return true;
-    if (!occurredAt) return false;
-    const ms = Date.parse(occurredAt);
-    if (!Number.isFinite(ms)) return false;
-    if (occurredAfterMs !== undefined && ms < occurredAfterMs) return false;
-    if (occurredBeforeMs !== undefined && ms >= occurredBeforeMs) return false;
-    return true;
-  };
-
   const candidates: InternalSearchCandidate[] = [];
 
   // 各轮共用同一时间轴与可见集合。归档独立回退，最后才合并流水和会话回显。
@@ -185,84 +164,20 @@ export function searchEntries(
   }
   const visibleMeta = allMeta.filter((row) => formatVisibleSpaceFilter(ctx, row));
 
-  const resolveEffectiveTodoProjectId = (
-    fm: EntryFrontmatter,
-    rawProjectId?: string,
-  ): string | undefined => {
-    if (!rawProjectId) return undefined;
-    const resolved = resolveVisibleActiveTodoProject(
+  const { matchesMetadataFilters, buildTodoMetaView, buildCandidateSortKey } =
+    createSearchMetadataInspector({
       indexDb,
       ctx,
-      rawProjectId,
-      { audience: fm.audience, owner_id: fm.owner_id ?? null, domain: fm.domain },
+      input,
+      isTodoScopedSearch,
+      hasDueFilter,
+      ...(dueAfterMs !== undefined ? { dueAfterMs } : {}),
+      ...(dueBeforeMs !== undefined ? { dueBeforeMs } : {}),
+      ...(occurredAfterMs !== undefined ? { occurredAfterMs } : {}),
+      ...(occurredBeforeMs !== undefined ? { occurredBeforeMs } : {}),
       nowMs,
       timelineCache,
-    );
-    return resolved?.id;
-  };
-
-  const matchesMetadataFilters = (row: EntryMetaRow, fm: EntryFrontmatter): boolean => {
-    if (input.domain && fm.domain !== input.domain) return false;
-    if (input.types && !input.types.includes(fm.type)) return false;
-    if (input.tag && !(fm.tags ?? []).includes(input.tag)) return false;
-    if (!matchesEventWindow(fm.occurred_at)) return false;
-
-    if (isTodoScopedSearch) {
-      if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return false;
-      const ext = extractTodoExt(fm.ext);
-      if (!ext) return false;
-      if (input.todo_statuses && !input.todo_statuses.includes(ext.status)) return false;
-      if (input.todo_quadrants && !input.todo_quadrants.includes(ext.quadrant)) return false;
-      const effectiveProjectId = resolveEffectiveTodoProjectId(fm, ext.project_id);
-      if (input.project_id !== undefined && effectiveProjectId !== input.project_id) return false;
-      if (input.without_project === true && effectiveProjectId !== undefined) return false;
-      if (input.assignee_id !== undefined && ext.assignee_id !== input.assignee_id) return false;
-      if (input.unassigned === true && ext.assignee_id !== undefined) return false;
-      if (hasDueFilter) {
-        if (!ext.due_at) return false;
-        const dueMs = Date.parse(ext.due_at);
-        if (!Number.isFinite(dueMs)) return false;
-        if (dueAfterMs !== undefined && dueMs < dueAfterMs) return false;
-        if (dueBeforeMs !== undefined && dueMs >= dueBeforeMs) return false;
-      }
-    }
-    return true;
-  };
-
-  const buildTodoMetaView = (row: EntryMetaRow, fm: EntryFrontmatter): TodoMetaView | undefined => {
-    if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return undefined;
-    const ext = extractTodoExt(fm.ext);
-    if (!ext) return undefined;
-    const effectiveProjectId = resolveEffectiveTodoProjectId(fm, ext.project_id);
-    return {
-      status: ext.status,
-      quadrant: ext.quadrant,
-      priority: ext.priority,
-      ...(effectiveProjectId !== undefined ? { project_id: effectiveProjectId } : {}),
-      ...(ext.assignee_id !== undefined ? { assignee_id: ext.assignee_id } : {}),
-      ...(ext.due_at !== undefined ? { due_at: ext.due_at } : {}),
-      ...(ext.scheduled_at !== undefined ? { scheduled_at: ext.scheduled_at } : {}),
-      ...(ext.completed_at !== undefined ? { completed_at: ext.completed_at } : {}),
-      is_blocked: Boolean(ext.blocked_reason),
-    };
-  };
-
-  const buildCandidateSortKey = (
-    row: EntryMetaRow,
-    rev: ResolvedRevision,
-  ): TodoBoardSortKey | undefined => {
-    const fm = rev.frontmatter;
-    if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return undefined;
-    const ext = extractTodoExt(fm.ext);
-    if (!ext) return undefined;
-    const stageRank =
-      rev.validity === 'effective' && fm.stage === 'archived'
-        ? 0
-        : rev.validity === 'effective' && fm.stage === 'frozen'
-          ? 1
-          : 2;
-    return buildTodoBoardSortKey(fm, ext, stageRank);
-  };
+    });
 
   for (const [round, queryLower] of queries.entries()) {
     if (input.unconsolidated_only || candidates.length > 0) break;
@@ -654,99 +569,21 @@ export function searchEntries(
 
   // 近期L1流水与会话回显：显式历史查询 (`include_history` 或 `as_of`)、待办专属查询或按标签筛选时不混入。
   const isExplicitHistoryQuery = input.include_history || input.as_of !== undefined;
-  if (
-    !input.tag &&
-    !isTodoScopedSearch &&
-    !isExplicitHistoryQuery &&
-    (input.include_recent_captures || input.unconsolidated_only)
-  ) {
-    const captures = indexDb.listRecentCaptures(input.unconsolidated_only);
-    for (const cap of captures) {
-      if (
-        !canAccessSpace(ctx, {
-          audience: cap.audience,
-          owner_id: cap.owner_id ?? undefined,
-          domain: cap.domain,
-        })
-      ) {
-        continue;
-      }
-      if (input.domain && cap.domain !== input.domain) continue;
-      if (!matchesEventWindow(cap.occurred_at)) continue;
-      if (!matchesRecentText(queries, cap.content_l1, cap.domain)) continue;
-
-      candidates.push({
-        item: {
-          id: cap.id,
-          source_kind: 'capture',
-          sensitivity: 'L1',
-          audience: cap.audience,
-          domain: cap.domain,
-          ...(cap.occurred_at ? { occurred_at: cap.occurred_at } : {}),
-          stub_title: `[流水/${cap.kind}] ${cap.domain}`,
-          snippet: wrapUntrustedData(cap.user_id, cap.content_l1),
-          score: 0.7,
-          locked_l2: false,
-          tags: [],
-          related_entity_ids: [],
-        },
-        rawScore: 0.7,
-        trace: {
-          matched_by: ['recent_capture'],
-          fts_rank: null,
-          base_score: 0.7,
-          alias_bonus: 0,
-          hop_bonus: 0,
-          stage_decay: 1,
-          final_score: 0.7,
-        },
-      });
-    }
-
-    if (!input.unconsolidated_only && !hasEventFilter) {
-      const echoes = sessionEcho.listForSession(ctx.user.user_id, ctx.client.client_id, {
-        domain: input.domain,
-        nowMs: now.getTime(),
-      });
-      for (const echo of echoes) {
-        if (
-          !canAccessSpace(ctx, {
-            audience: echo.audience,
-            owner_id: echo.audience === 'private' ? echo.user_id : undefined,
-            domain: echo.domain,
-          })
-        ) {
-          continue;
-        }
-        if (!matchesRecentText(queries, echo.content, echo.domain)) continue;
-        candidates.push({
-          item: {
-            id: echo.capture_id,
-            source_kind: 'session_echo',
-            sensitivity: 'L2',
-            audience: echo.audience,
-            domain: echo.domain,
-            stub_title: `[本会话暂存·加密归档中] ${echo.domain}`,
-            snippet: wrapUntrustedData(echo.user_id, `[本会话暂存·加密归档中] ${echo.content}`),
-            score: 0.75,
-            locked_l2: false,
-            tags: [],
-            related_entity_ids: [],
-          },
-          rawScore: 0.75,
-          trace: {
-            matched_by: ['session_echo'],
-            fts_rank: null,
-            base_score: 0.75,
-            alias_bonus: 0,
-            hop_bonus: 0,
-            stage_decay: 1,
-            final_score: 0.75,
-          },
-        });
-      }
-    }
-  }
+  candidates.push(
+    ...collectEphemeralSearchCandidates({
+      indexDb,
+      sessionEcho,
+      ctx,
+      input,
+      queries,
+      isTodoScopedSearch,
+      isExplicitHistoryQuery,
+      hasEventFilter,
+      ...(occurredAfterMs !== undefined ? { occurredAfterMs } : {}),
+      ...(occurredBeforeMs !== undefined ? { occurredBeforeMs } : {}),
+      nowMs: now.getTime(),
+    }),
+  );
 
   if (useTodoBoardSort) {
     candidates.sort((a, b) => {
