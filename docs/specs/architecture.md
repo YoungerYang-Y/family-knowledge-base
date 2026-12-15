@@ -116,11 +116,12 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构，完整保留必填项、字段限制与嵌套结构；`search`、`get`、`propose` 的顶层交叉校验仍在核心入口执行。`propose` 的 SDK 适配对象保留原始治理字段直至核心拒绝，避免提前剥除字段后误写；标签归一化可重复执行，已有调用参数与重新发现工具的客户端使用相同校验路径。
 
 ### 6.2 管理面端口（默认 `127.0.0.1:8788`，仅本地 SSH 隧道；绑定 `user_id` 会话 + 可选个人 TOTP + 5 次失败封 IP）
-采用 Hono SSR 直出 HTML（零前端打包构建）；高容量知识列表（`entries`、`captures`）在服务端先完成会话空间与观察可见性投影后再执行筛选与真分页切片，并通过受同一会话中间件保护的 `GET /partials/entries`、`GET /partials/captures`（`Cache-Control: no-store`）支持无整页刷新的局部翻页与筛选，其余低频审批与治理表格保留本地筛选联动分页与每页条数切换；管理面会话 Cookie 绑定 `users.user_id` 并在全视图执行 `private` 空间隔离（`decision` 采纳与 `POST /decisions/:id/execution` 强制已登录授权本人确认，废止匿名回环直接裁决），固定核心模块：
+采用 Hono SSR 直出 HTML（零前端打包构建）；高容量知识列表（`entries`、`captures`）与待办双视图看板（`todos`）在服务端先完成会话空间与可见性投影后再执行筛选与真分页切片，并通过受同一会话中间件保护的 `GET /partials/entries`、`GET /partials/captures`、`GET /partials/todos`（`Cache-Control: no-store`）支持无整页刷新的局部翻页与筛选，其余低频审批与治理表格保留本地筛选联动分页与每页条数切换；管理面会话 Cookie 绑定 `users.user_id` 并在全视图执行 `private` 空间隔离（`decision` 采纳、`POST /decisions/:id/execution` 及全部待办读写接口 `GET /partials/todos`、`POST /todos`、`POST /todos/:id/transition`、`POST /captures/:id/promote(type=todo)` 强制已登录绑定会话，废止匿名回环直接裁决），固定核心模块：
 1. **L2 密钥环控制台**：查看 `LOCKED / UNLOCKED` 状态、输入主口令内存挂载私钥、一键锁定清零内存掩码。
 2. **三行例外审批台**：展示 `old_summary_line → new_summary_line (change_summary) → source_line`，附服务端 Diff 折叠兜底，提供“同意 / 拒绝”两键裁决。
 3. **L2 访问票据放行台**：展示申领用户、客户端、模式（`curate / consume`）、意图与目标存根清单；验证 TOTP 后签发默认 **15 分钟有效期、限次（默认 `max_reads=3`）** 票据。
 4. **成员凭证与批次治理台**：签发/吊销静态 Bearer 凭证、切换 `auto_archive_dry_run` 开关、按 `batch_id` 一键逆序回滚管家自动合入批次。
+5. **待办四象限与状态看板（v1.5，`todos` 页签）**：状态 4 列（`backlog`/`todo`/`doing`/`done`，已完成默认含近 14×24h 下界）与四象限 2×2 双视图共用组合筛选、互斥的已取消/已冷冻独立分页分组与 `Asia/Shanghai` 截止徽章，提供快捷建卡（`POST /todos`）、状态/属性/冻结解冻流转（`POST /todos/:id/transition`，从原始归档合并禁回写不可信包装）、流水转卡（`POST /captures/:id/promote`）及条目页 `todo` 筛选摘要。
 
 所有看板列表、摘要及统计先执行会话空间投影；观察还须复用 MCP 的 `evaluateObservationAtRead`，来源链删除、升为 L2 或失权时整条隐藏。待审和历史提案对新观察及 Diff 旧目标执行相同检查，不保留派生摘要或计数。无法从可信信息确定空间的旧密文提案对所有身份默认隐藏，指派裁决人或兼容模式均不豁免。
 

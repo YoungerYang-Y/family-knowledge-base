@@ -9,7 +9,7 @@
 2. **管家完整版（`can_curate = true`：云端管家 Muse）**
    - 保留完整第 0–6 节，仅剥离 HTML 注释标记。
 
-更新母版后重新编译并分发对应版本。客户端需识别 `context.truncation` 与 `[到期需复核]` 红线提示；按查询时点 `validity` 采信并在历史问答核对 `search` 与 `get(revisions)` 的 `revision` 引用；区分 `reference`/`suggestion`/`observation` 与人工确认的 `decision`。原位更新请保留空间并递增版本。管家先完成整理和心跳，最后报批，收到 `PENDING` 后结束本轮工具调用。
+更新母版后重新编译并分发对应版本。客户端需识别 `context.truncation` 与 `[到期需复核]` 红线提示；按查询时点 `validity` 采信并在历史问答核对 `search` 与 `get(revisions)` 的 `revision` 引用；区分 `reference`/`suggestion`/`observation` 与人工确认的 `decision`。明确可执行的待办新建、认领、改期、状态与象限更新直接走 `propose(type:"todo")`，模糊想法先记 `capture`；更新待办时须先 `get` 最新版本并剥离服务端只读托管字段 `ext.completed_at`（回传会被拒）。原位更新请保留空间并递增版本。管家先完成整理和心跳，最后报批，收到 `PENDING` 后结束本轮工具调用。
 
 ## 2. 通用连接参数与 P7 离线快败红线
 

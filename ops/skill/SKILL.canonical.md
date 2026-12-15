@@ -18,6 +18,7 @@
 ## 2. 写入分流：日常 capture，定稿 propose
 - **默认极简捕获**：新日常事实、偏好微调 `kind:"note"`，客观动作流水 `kind:"event"`，顺手 `capture`，1–3 句客观陈述。默认受众 `private`，家庭共享须显式传 `audience:"family"`。
 - **审慎提案**：仅用户明确要求"正式归档/定稿/更新制度目标/创建证件指针卡"才直接 `propose`；改既有先 `get` 取 `version` 作 `base_version`，原位修改递增版本并保留原空间，`change_summary`≤80 字。
+- **待办建卡与流转（`type:"todo"`）**：明确要求建待办时直调 `propose(action:"create")`，默认 `status:"todo", quadrant:"q2", priority:"medium"`（远期点子用 `backlog / q4 / medium`），未指明共享默认 `private`；每卡 1 个 `domain`、至多 1 个主项目 `ext.project_id`（禁再用 `relations.belongs_to` 挂项目）、≤5 个 `tags`；未明确建卡的闲聊仍走 `capture`。改状态/负责人/项目/排期前先 `search`（可用 `todo_statuses / todo_quadrants / project_id / without_project / assignee_id / unassigned / due_after / due_before`）定位、`get` 核实版本并对同题多卡消歧，构造同 ID `propose(action:"supersede")` 时务必剔除只读 `ext.completed_at` 等服务端字段；仅在 `COMMITTED` 后告知已变更，`QUEUED` 告知待审批且不轮询。
 - **乐观锁冲突**：`ERR_OPTIMISTIC_LOCK_CONFLICT` 须重新 `get` 比对再合并或放弃，严禁 `create` 新建绕过。
 
 ## 3. 敏感 L2 与高危 L3 硬红线
@@ -40,5 +41,5 @@
 - **真源唯一**：平台原生记忆仅临时会话状态；家庭事实决策实体目标必须经 MCP 落 FKB。
 - **每日整理**：只查待整理流水时用 `search(query:"", unconsolidated_only:true, include_recent_captures:true)`。需要同时定位目标和敏感存根时用 `search(query:"", include_recent_captures:true, limit:20)`，核实目标版本及来源后再归档。对齐实体 `aliases`，`propose` 附 `source_capture_ids`，随后 `capture(event)` 刷新心跳。若需申请整理票据，以 `request_access` 收尾。收到 `PENDING` 后立即停用工具并告知真实单号。
 - **L2 受控整理**：见待整理 L2 存根严禁臆测；`request_access(mode:"curate")` 汇总报批，获批窗口内读取产提案。
-- **观察归纳与复核**：提交 `knowledge_kind:"observation"` 须附同 L1 空间有效源的 `evidence[]`（禁正反双报、禁观察互证）；留意 `steward_summary.review_observation_ids` 及时复核失效或有争议的观察。
+- **观察归纳与复核**：提交 `knowledge_kind:"observation"` 须附同 L1 空间有效源的 `evidence[]`（禁正反双报、禁观察互证）；留意 `steward_summary.review_observation_ids` 及时复核失效或有争议的观察；闲聊流水中的待办线索归档为 `type:"todo", ext.status:"backlog"` 并保留来源。
 <!-- [STEWARD_EXTENSION_END] -->

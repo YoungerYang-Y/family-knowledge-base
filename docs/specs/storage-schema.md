@@ -197,6 +197,23 @@ CREATE TABLE entry_tags (
 );
 CREATE INDEX idx_entry_tags_tag ON entry_tags(tag, entry_id);
 
+-- v1.5 L1 活跃/冷冻待办投影子表（在线发布与 rebuildIndex 共用 syncEntryTodoProjection；软删/作废/L2/非待办显式 DELETE）
+CREATE TABLE entry_todos (
+  entry_id TEXT PRIMARY KEY REFERENCES entries_meta(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('backlog', 'todo', 'doing', 'done', 'canceled')),
+  quadrant TEXT NOT NULL CHECK (quadrant IN ('q1', 'q2', 'q3', 'q4')),
+  priority TEXT NOT NULL CHECK (priority IN ('high', 'medium', 'low')),
+  project_id TEXT,
+  assignee_id TEXT,
+  due_at INTEGER,                        -- UTC epoch ms
+  scheduled_at INTEGER,                  -- UTC epoch ms
+  completed_at INTEGER,                  -- UTC epoch ms
+  is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1))
+);
+CREATE INDEX idx_entry_todos_board ON entry_todos(status, quadrant, due_at, entry_id);
+CREATE INDEX idx_entry_todos_assignee ON entry_todos(assignee_id, status, entry_id);
+CREATE INDEX idx_entry_todos_project ON entry_todos(project_id, status, entry_id);
+
 -- 所有入索引文本先经 tokenizeForFtsIndex (Intl.Segmenter('zh-CN')) 预分词为空格分隔词元
 CREATE VIRTUAL TABLE entries_fts USING fts5(
   id UNINDEXED,
@@ -289,7 +306,7 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
   - `audience = 'workspace'` → `repo/entries/workspace/{domain}/{id}.md`
 - **内容规则**：
   - **L1 / L3_POINTER**：YAML Frontmatter（完整通过 `EntryFrontmatterSchema` 校验）+ Markdown 正文。
-  - **L2 存根**：YAML Frontmatter（仅保留脱敏元数据与 `stub_title`，**省略 `ext`**）+ 固定占位符正文 `<!-- SEALED_IN_VAULT_L2 -->`。真实正文与 `ext` 封存在 `vault_l2/archived/{id}.sealed`。
+  - **L2 存根**：YAML Frontmatter（仅保留脱敏元数据与 `stub_title`，**省略 `ext`**）+ 固定占位符正文 `<!-- SEALED_IN_VAULT_L2 -->`。对于 L2 `todo`，公开存根额外将 `stub_title` 替换为固定占位符 `[L2 受控待办]` 并清空公开 `tags`（非待办显式 L2 保留人工脱敏存根以维持既有检索契约）。真实正文、`ext` 及（待办的）`stub_title`/`tags` 封存在 `vault_l2/archived/{id}.sealed`。
 - **Git Commit Trailer**：自动合入提交附带 `FKB-Batch-Id: {batch_id}`、`FKB-Actor: {user_id}/{client_id}`（且提交标题强制单行化）；逆序 `git revert` 提交写入 `FKB-Rollback: 1` 与 `FKB-Reverts: {commit_sha}`，`rebuildIndex` 仅在非归档回滚提交中识别撤回标记以剔除已撤回提交（零依赖 `control.sqlite`）。
 - **治理真源目录（`repo/governance/`）**：
   - `repo/governance/decisions/{entry_id}.json`：保存经人工确认的 `decision` 确认主体、时间、绑定 `revision`、执行状态（`unknown`/`not_started`/`implemented`/`validated`）及脱敏证据引用（不含自由文本与 L2 明文），更新进度不改写决定 Markdown 与版本号。
@@ -308,7 +325,7 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
 ### 3.2 `age` 加密文件（`vault_l2/{archived,quarantine}/*.sealed`）
 - 标准 `age` ASCII Armor 格式（`-----BEGIN AGE ENCRYPTED FILE-----`），离线可直接用 `age --decrypt -i key.txt` 解密。
 - 解密后载荷结构：
-  - `vault_l2/archived/{entry_id}.sealed`：UTF-8 JSON `{ "id": "<ulid>", "version": 1, "body": "<markdown>", "ext": { ... } }`（或带 YAML frontmatter 的完整 Markdown，离线逃生可读）。
+  - `vault_l2/archived/{entry_id}.sealed`：UTF-8 JSON `{ "id": "<ulid>", "version": 1, "stub_title"?: "<real title>", "tags"?: ["..."], "body": "<markdown>", "ext": { ... } }`（或带 YAML frontmatter 的完整 Markdown，离线逃生可读；L2 待办通过 `stub_title` 与 `tags` 在解密时完整还原）。
   - `vault_l2/quarantine/{id}.sealed`：UTF-8 JSON，保存待裁决的完整捕获原文或提案载荷。
 
 ### 3.3 月分片流水与压实墓碑（`streams/captures/`）
