@@ -2,6 +2,7 @@ import {
   canAccessSpace,
   createTimelineCache,
   getEffectiveVersionAt,
+  preloadTimelineForRows,
   type AuthContext,
   type FkbCoreEngine,
   type TimelineCache,
@@ -99,6 +100,17 @@ export function collectVisibleActiveProjects(
   }
   projects.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
   return { projects, titleById };
+}
+
+/** 定向加载并投影当前时点可见的活跃 L1 项目清单，避免流水分页等接口全表扫描 entries_meta */
+export function loadVisibleActiveProjects(
+  engine: FkbCoreEngine,
+  viewerCtx: AuthContext,
+): { projects: VisibleActiveProject[]; titleById: Record<string, string> } {
+  const projectRows = engine.indexDb.listCandidateActiveProjects();
+  const timelineCache = createTimelineCache(engine.indexDb, false, projectRows);
+  preloadTimelineForRows(engine.indexDb, timelineCache, projectRows);
+  return collectVisibleActiveProjects(engine, viewerCtx, projectRows, timelineCache);
 }
 
 /** 加载调用方空间内可见的全部日常流水 */

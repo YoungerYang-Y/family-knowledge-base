@@ -6,6 +6,7 @@ import type { EntryFrontmatter } from '@fkb/schema';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CasAttachmentStore } from './cas-store.js';
+import { computeEntryContentHash } from './content-hash.js';
 import { computeIdempotencyHmac, ControlDatabase } from './control-db.js';
 import { GitArchiveRepo, L2_STUB_BODY_PLACEHOLDER, parseEntryMarkdown, serializeEntryMarkdown } from './git-repo.js';
 import { withGitOutput } from './git-output.js';
@@ -781,6 +782,149 @@ describe('@fkb/storage foundation', () => {
     // After reverting sha3, batch resolution must still match per-file git log -n 1
     repo.revertCommits([sha3]);
     expect(repo.readEntryFiles()).toEqual(relPaths.map((p) => repo.readEntryFile(p)));
+  });
+
+  it('AuditStreamStore keeps hash chain intact across O(1) tail-cache writes and >4KB UTF-8 cold-start reloads', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const store1 = new AuditStreamStore(paths.auditDir);
+
+    for (let i = 0; i < 60; i++) {
+      store1.append({
+        timestamp: `2026-12-14T10:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}+08:00`,
+        actor_user_id: 'u_admin',
+        actor_client_id: 'c_admin_daily',
+        action: 'PROPOSAL_APPROVED',
+        target_ids: [`entry_${i}`],
+        result: 'APPROVED',
+      });
+    }
+
+    // Write a >5KB UTF-8 CJK + sealed_detail record spanning multiple 4KB tail chunks
+    const hugeDetail = '中文审计明细🔒'.repeat(450);
+    const largeRec = store1.append({
+      timestamp: '2026-12-14T11:00:00+08:00',
+      actor_user_id: 'u_admin',
+      actor_client_id: 'c_admin_daily',
+      action: 'ADMIN_L2_DECRYPT',
+      target_ids: ['entry_large'],
+      result: 'OK',
+      sealed_detail: hugeDetail,
+    });
+    expect(largeRec.seq).toBe(61);
+
+    // Cold-start new store instance must hydrate from tail chunk without reading full file
+    const store2 = new AuditStreamStore(paths.auditDir);
+    const nextRec = store2.append({
+      timestamp: '2026-12-14T11:01:00+08:00',
+      actor_user_id: 'u_admin',
+      actor_client_id: 'c_admin_daily',
+      action: 'PATROL',
+      target_ids: [],
+      result: 'OK',
+    });
+    expect(nextRec.seq).toBe(62);
+    expect(nextRec.prev_hash).toBe(largeRec.hash);
+    expect(store2.verifyMonthChain('2026-12')).toEqual({ valid: true, count: 62 });
+  });
+
+  it('IndexDatabase listCandidateActiveProjects, listIndexedTodoEntries, and bulk rebuildIndex purge invalidated observations', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+
+    const proj: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000951',
+      type: 'project',
+      stub_title: '春季焕新项目',
+      ext: { status: 'active' },
+    };
+    const todoV1: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000952',
+      type: 'todo',
+      stub_title: '预约空调清洗',
+      ext: {
+        status: 'doing',
+        quadrant: 'q1',
+        priority: 'high',
+        project_id: proj.id,
+        assignee_id: 'u_admin',
+        due_at: '2026-12-20T12:00:00+08:00',
+      },
+    };
+    const todoV2: EntryFrontmatter = {
+      ...todoV1,
+      version: 2,
+      valid_from: '2026-12-25T00:00:00+08:00',
+      ext: {
+        status: 'done',
+        quadrant: 'q2',
+        priority: 'low',
+        project_id: proj.id,
+        assignee_id: 'u_admin',
+        completed_at: '2026-12-25T00:00:00+08:00',
+      },
+    };
+    const deletedSrc: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000953',
+      type: 'fact',
+      stage: 'deleted',
+      stub_title: '已删来源',
+    };
+    const obs: EntryFrontmatter = {
+      ...l1Entry,
+      id: '01J00000000000000000000954',
+      type: 'fact',
+      knowledge_kind: 'observation',
+      confidence: 'inferred',
+      stub_title: '依赖已删来源的观察',
+      evidence: [
+        {
+          entry_id: deletedSrc.id,
+          version: 1,
+          content_hash: computeEntryContentHash(deletedSrc, 'deleted body'),
+          role: 'supports',
+        },
+      ],
+    };
+
+    repo.commitEntry(proj, '项目详情', { message: 'proj', actorUserId: 'u_admin', actorClientId: 'c_admin_daily' });
+    repo.commitEntry(todoV1, '待办 v1', { message: 'todo v1', actorUserId: 'u_admin', actorClientId: 'c_admin_daily' });
+    repo.commitEntry(todoV2, '待办 v2', { message: 'todo v2', actorUserId: 'u_admin', actorClientId: 'c_admin_daily' });
+    repo.commitEntry(deletedSrc, 'deleted body', { message: 'del src', actorUserId: 'u_admin', actorClientId: 'c_admin_daily' });
+    repo.commitEntry(obs, '失效观察独占词条XYZ', { message: 'obs', actorUserId: 'u_admin', actorClientId: 'c_admin_daily' });
+
+    const stats = rebuildIndex(sandboxDir);
+    expect(stats.entriesIndexed).toBe(4);
+
+    const db = new IndexDatabase(paths.indexDbFile);
+    try {
+      expect(db.listCandidateActiveProjects().map((r) => r.id)).toEqual([proj.id]);
+      // Multi-version todo (v2 is 'done') is still returned when includeMultiVersionFallback=true for 'doing' query
+      expect(
+        db
+          .listIndexedTodoEntries({
+            statuses: ['doing'],
+            includeMultiVersionFallback: true,
+          })
+          .map((r) => r.id),
+      ).toEqual([todoV2.id]);
+      expect(
+        db
+          .listIndexedTodoEntries({
+            statuses: ['doing'],
+            includeMultiVersionFallback: false,
+          })
+          .map((r) => r.id),
+      ).toEqual([]);
+      // Bulk rebuild must still purge FTS for observation citing deleted source
+      expect(db.searchFts('失效观察独占词条XYZ')).toEqual([]);
+      expect(db.searchHistoryFts('失效观察独占词条XYZ')).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 });
 import * as childProcess from 'node:child_process';

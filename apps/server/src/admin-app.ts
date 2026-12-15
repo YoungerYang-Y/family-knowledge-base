@@ -24,7 +24,7 @@ import {
   parseCaptureFilterQuery,
   parseEntryFilterQuery,
 } from './admin/pagination.js';
-import { collectDashboardStats, loadRecentAudits } from './admin/stats.js';
+import { collectDashboardStats, DashboardStatsCache, loadRecentAudits } from './admin/stats.js';
 import {
   buildTodoBoardState,
   createEmptyTodoBoardState,
@@ -58,6 +58,7 @@ const VALID_TABS = new Set([
 export function createAdminApp(opts: AdminAppOptions): Hono {
   const { engine, totpSecret, adminPassphrase } = opts;
   const guard = opts.attemptGuard ?? new AdminAttemptGuard();
+  const statsCache = new DashboardStatsCache();
   const app = new Hono();
 
   const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -163,12 +164,16 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     const credentials = isMemberSession ? [] : engine.controlDb.listClientCredentials();
     const recentBatches = isMemberSession ? [] : engine.controlDb.listActiveBatchSummaries(200);
 
-    const ym = new Date().toISOString().slice(0, 7);
-    const stats = collectDashboardStats(engine, visibleEntries, visibleCaptures, ym);
-    const recentAudits = isMemberSession ? [] : loadRecentAudits(engine, ym);
-
     const requestedTab = c.req.query('tab');
     const activeTab = requestedTab && VALID_TABS.has(requestedTab) ? requestedTab : 'overview';
+
+    const ym = new Date().toISOString().slice(0, 7);
+    const stats = collectDashboardStats(engine, visibleEntries, visibleCaptures, ym, {
+      isMemberSession,
+      forceRefresh: activeTab === 'governance',
+      cache: statsCache,
+    });
+    const recentAudits = isMemberSession ? [] : loadRecentAudits(engine, ym);
 
     return c.html(
       renderAdminDashboard({
@@ -211,7 +216,7 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
   registerReviewRoutes(app, engine, authTools);
   registerKnowledgeRoutes(app, engine, authTools);
   registerTodoRoutes(app, engine, authTools);
-  registerSystemRoutes(app, engine, guard, authTools);
+  registerSystemRoutes(app, engine, guard, authTools, statsCache);
 
   return app;
 }

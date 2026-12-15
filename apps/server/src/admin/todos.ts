@@ -6,6 +6,7 @@ import {
   extractTodoExt,
   getEffectiveVersionAt,
   isEligibleTodoAssigneeRow,
+  preloadTimelineForRows,
   resolveVisibleActiveTodoProject,
   TODO_DONE_RECENT_WINDOW_MS,
   TODO_DUE_SOON_WINDOW_MS,
@@ -255,8 +256,20 @@ export function buildTodoBoardState(
   const nowMs = nowDate.getTime();
   const filters: TodoFilterQuery = { ...rawFilters };
 
-  const allMeta = preloadedRows ?? engine.indexDb.listNonDeletedEntries('id_asc');
-  const timelineCache = sharedTimelineCache ?? createTimelineCache(engine.indexDb, true, allMeta);
+  let projectRows: readonly EntryMetaRow[];
+  let todoRows: readonly EntryMetaRow[];
+  let timelineCache: TimelineCache;
+  if (preloadedRows) {
+    projectRows = preloadedRows;
+    todoRows = preloadedRows;
+    timelineCache = sharedTimelineCache ?? createTimelineCache(engine.indexDb, true, preloadedRows);
+  } else {
+    projectRows = engine.indexDb.listCandidateActiveProjects();
+    todoRows = engine.indexDb.listIndexedTodoEntries();
+    const scopedRows = [...projectRows, ...todoRows];
+    timelineCache = sharedTimelineCache ?? createTimelineCache(engine.indexDb, false, scopedRows);
+    preloadTimelineForRows(engine.indexDb, timelineCache, scopedRows);
+  }
 
   // 加载活跃用户映射（供负责人名称展示与失效检测）
   const allUsers = engine.controlDb.listUsers();
@@ -273,7 +286,7 @@ export function buildTodoBoardState(
   const { projects: visibleProjects } = collectVisibleActiveProjects(
     engine,
     viewerCtx,
-    allMeta,
+    projectRows,
     timelineCache,
   );
 
@@ -294,7 +307,7 @@ export function buildTodoBoardState(
   const domainSet = new Set<string>();
   const tagSet = new Set<string>();
 
-  for (const row of allMeta) {
+  for (const row of todoRows) {
     if (row.type !== 'todo' || row.sensitivity !== 'L1') continue;
     if (row.stage !== 'archived' && row.stage !== 'frozen') continue;
     if (

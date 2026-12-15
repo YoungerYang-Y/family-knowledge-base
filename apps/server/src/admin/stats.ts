@@ -80,12 +80,120 @@ export function loadRecentAudits(engine: FkbCoreEngine, ym: string): AuditLogRec
   return records;
 }
 
+const DEFAULT_STATS_CACHE_TTL_MS = 30_000;
+
+interface CachedCasStats {
+  signature: string;
+  count: number;
+  totalBytes: number;
+  cachedAtMs: number;
+}
+
+/** 计算 CAS 根目录及一级分片目录的轻量变更签名（不递归扫描附件文件），任意新增/删除附件均能立即失效缓存 */
+function computeCasDirSignature(casDir: string): string {
+  if (!existsSync(casDir)) return 'missing';
+  try {
+    const rootStat = statSync(casDir);
+    const parts: string[] = [String(rootStat.mtimeMs)];
+    const entries = readdirSync(casDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const dirent of entries) {
+      const st = statSync(join(casDir, dirent.name));
+      parts.push(`${dirent.name}:${st.mtimeMs}:${st.size}`);
+    }
+    return parts.join('|');
+  } catch {
+    return `err:${Date.now()}`;
+  }
+}
+
+interface CachedAuditChain {
+  ym: string;
+  fileSize: number;
+  mtimeMs: number;
+  verifiedAtMs: number;
+  result: { valid: boolean; count: number; brokenAtSeq?: number };
+}
+
+/** 按管理面实例隔离的轻量统计缓存，避免高频切页重复全量遍历 CAS 目录与重算整月审计哈希链 */
+export class DashboardStatsCache {
+  private readonly ttlMs: number;
+  private casEntry: CachedCasStats | null = null;
+  private auditEntry: CachedAuditChain | null = null;
+
+  constructor(ttlMs = DEFAULT_STATS_CACHE_TTL_MS) {
+    this.ttlMs = ttlMs;
+  }
+
+  invalidate(): void {
+    this.casEntry = null;
+    this.auditEntry = null;
+  }
+
+  getCasStats(
+    casDir: string,
+    forceRefresh: boolean,
+    nowMs = Date.now(),
+  ): { count: number; totalBytes: number } {
+    const signature = computeCasDirSignature(casDir);
+    if (
+      !forceRefresh &&
+      this.casEntry &&
+      this.casEntry.signature === signature &&
+      nowMs - this.casEntry.cachedAtMs < this.ttlMs
+    ) {
+      return { count: this.casEntry.count, totalBytes: this.casEntry.totalBytes };
+    }
+    const fresh = countCasAttachments(casDir);
+    this.casEntry = { signature, ...fresh, cachedAtMs: nowMs };
+    return fresh;
+  }
+
+  getAuditChain(
+    engine: FkbCoreEngine,
+    ym: string,
+    forceRefresh: boolean,
+    nowMs = Date.now(),
+  ): { valid: boolean; count: number; brokenAtSeq?: number } {
+    const auditFile = join(engine.paths.auditDir, `audit-${ym}.jsonl`);
+    let fileSize = -1;
+    let mtimeMs = -1;
+    if (existsSync(auditFile)) {
+      const st = statSync(auditFile);
+      fileSize = st.size;
+      mtimeMs = st.mtimeMs;
+    }
+
+    if (
+      !forceRefresh &&
+      this.auditEntry &&
+      this.auditEntry.ym === ym &&
+      this.auditEntry.fileSize === fileSize &&
+      this.auditEntry.mtimeMs === mtimeMs &&
+      nowMs - this.auditEntry.verifiedAtMs < this.ttlMs
+    ) {
+      return this.auditEntry.result;
+    }
+    const result = engine.auditStore.verifyMonthChain(ym);
+    this.auditEntry = { ym, fileSize, mtimeMs, verifiedAtMs: nowMs, result };
+    return result;
+  }
+}
+
+export interface CollectDashboardStatsOptions {
+  isMemberSession?: boolean;
+  forceRefresh?: boolean;
+  cache?: DashboardStatsCache;
+}
+
 /** 汇总看板可视化指标与系统健康状态 */
 export function collectDashboardStats(
   engine: FkbCoreEngine,
   entries: EntryMetaRow[],
   captures: CaptureRecentRow[],
   ym: string,
+  opts?: CollectDashboardStatsOptions,
 ): AdminDashboardStats {
   const byAudience: Record<string, number> = { family: 0, private: 0, workspace: 0 };
   const byType: Record<string, number> = {};
@@ -110,14 +218,25 @@ export function collectDashboardStats(
   }
 
   const unconsolidatedCaptures = captures.filter((cap) => cap.consolidated === 0).length;
-  const casStats = countCasAttachments(engine.paths.casSha256Dir);
-  const auditChain = engine.auditStore.verifyMonthChain(ym);
+  const isMember = Boolean(opts?.isMemberSession);
+  const forceRefresh = Boolean(opts?.forceRefresh);
 
+  let casStats = { count: 0, totalBytes: 0 };
+  let auditChain: { valid: boolean; count: number; brokenAtSeq?: number } = { valid: true, count: 0 };
   let gitHead: string | null = null;
-  try {
-    gitHead = engine.gitRepo.getHeadSha();
-  } catch {
-    gitHead = null;
+
+  if (!isMember) {
+    casStats = opts?.cache
+      ? opts.cache.getCasStats(engine.paths.casSha256Dir, forceRefresh)
+      : countCasAttachments(engine.paths.casSha256Dir);
+    auditChain = opts?.cache
+      ? opts.cache.getAuditChain(engine, ym, forceRefresh)
+      : engine.auditStore.verifyMonthChain(ym);
+    try {
+      gitHead = engine.gitRepo.getHeadSha();
+    } catch {
+      gitHead = null;
+    }
   }
 
   return {
@@ -136,7 +255,7 @@ export function collectDashboardStats(
     gitHead,
     casCount: casStats.count,
     casTotalBytes: casStats.totalBytes,
-    lastStewardSyncAt: engine.controlDb.getState('last_steward_sync_at'),
+    lastStewardSyncAt: isMember ? null : engine.controlDb.getState('last_steward_sync_at'),
     auditMonth: ym,
     auditChainValid: auditChain.valid,
     auditChainCount: auditChain.count,

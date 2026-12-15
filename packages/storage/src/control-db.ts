@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Audience } from '@fkb/schema';
 import Database from 'better-sqlite3';
@@ -321,6 +321,33 @@ export class ControlDatabase {
     if (hasHistory && saved && saved !== check) throw new Error('ERR_IDEMPOTENCY_KEY_MISMATCH');
     if (saved !== check) this.setState('idempotency_key_check', check);
     return key;
+  }
+
+  /**
+   * 持久化管理面会话 HMAC 密钥于 `config/admin-session.key`（权限 0600），
+   * 使服务重启后既有 8 小时浏览器会话保持有效；删除或轮换该文件即可主动吊销全量会话。
+   */
+  resolveAdminSessionSecret(configDir: string): Buffer {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const keyPath = join(configDir, 'admin-session.key');
+    if (existsSync(keyPath)) {
+      const raw = readFileSync(keyPath, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/.test(raw)) {
+        return Buffer.from(raw, 'hex');
+      }
+    }
+    return this.rotateAdminSessionSecret(configDir);
+  }
+
+  /** 轮换并原子覆盖 `config/admin-session.key`（权限 0600）。 */
+  rotateAdminSessionSecret(configDir: string): Buffer {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const keyPath = join(configDir, 'admin-session.key');
+    const hex = randomBytes(32).toString('hex');
+    const tmpPath = `${keyPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    writeFileSync(tmpPath, hex, { mode: 0o600, flag: 'wx' });
+    renameSync(tmpPath, keyPath);
+    return Buffer.from(hex, 'hex');
   }
 
   getIdempotency(idemKey: string, clientId: string): IdempotencyRecord | null {

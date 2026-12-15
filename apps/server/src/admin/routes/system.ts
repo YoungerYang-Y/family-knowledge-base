@@ -11,6 +11,7 @@ import {
   respondError,
   respondOrRedirect,
 } from '../helpers.js';
+import type { DashboardStatsCache } from '../stats.js';
 import { hashAdminPassphrase, type AdminAuthTools } from './auth.js';
 
 /** 挂载密钥环、成员与凭证、批次回滚及运维路由 */
@@ -19,6 +20,7 @@ export function registerSystemRoutes(
   engine: FkbCoreEngine,
   guard: AdminAttemptGuard,
   authTools: AdminAuthTools,
+  statsCache?: DashboardStatsCache,
 ): void {
   const denyIfNotAdmin = (c: Parameters<AdminAuthTools['getSessionUser']>[0]) => {
     const user = authTools.getSessionUser(c);
@@ -296,6 +298,7 @@ export function registerSystemRoutes(
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
     const res = engine.reconcileIndex();
+    statsCache?.invalidate();
     return respondOrRedirect(
       c,
       { status: 'RECONCILED', ...res },
@@ -307,6 +310,7 @@ export function registerSystemRoutes(
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
     const res = await runMaintenancePatrol(engine);
+    statsCache?.invalidate();
     const msg =
       res.alerts.length === 0
         ? `巡检完成：无异常告警（压实分片 ${res.compactedMonths.length} 个）`

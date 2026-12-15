@@ -1001,4 +1001,67 @@ describe('Review findings regressions (P0-04, P1-01..P1-08, P2-01..P2-03)', () =
       db.db.prepare = origPrepare;
     }
   });
+
+  it('空词待办索引快路径兼容未来排期多版本待办与关联失效项目的 without_project 筛选', () => {
+    const hiddenProj = add(
+      {
+        type: 'project',
+        stage: 'frozen',
+        stub_title: '已冷冻项目',
+        ext: { status: 'completed' },
+      },
+      '项目已结束',
+    );
+    const futureTodoV1 = add(
+      {
+        type: 'todo',
+        stub_title: '未来切换状态的待办',
+        valid_from: '2026-12-01T00:00:00Z',
+        ext: {
+          status: 'doing',
+          quadrant: 'q1',
+          priority: 'high',
+          project_id: hiddenProj.id,
+        },
+      },
+      'v1 正在进行',
+    );
+    // v2 takes effect in the future relative to NOW (2026-12-14T10:00:00Z)
+    db.upsertEntry(
+      EntryFrontmatterSchema.parse({
+        ...futureTodoV1,
+        version: 2,
+        valid_from: '2026-12-20T00:00:00Z',
+        ext: {
+          status: 'done',
+          quadrant: 'q3',
+          priority: 'low',
+          project_id: hiddenProj.id,
+          completed_at: '2026-12-20T00:00:00Z',
+        },
+      }),
+      'v2 未来完成',
+      'sha-future-v2',
+    );
+
+    // At NOW, effective revision is v1 ('doing', 'q1') and its project is frozen -> matches doing + without_project
+    const res = searchEntries(
+      db,
+      echo,
+      ctx,
+      {
+        query: '',
+        todo_statuses: ['doing'],
+        todo_quadrants: ['q1'],
+        without_project: true,
+        include_recent_captures: false,
+        unconsolidated_only: false,
+        limit: 20,
+      },
+      NOW,
+    );
+    expect(res.results.map((r) => r.id)).toEqual([futureTodoV1.id]);
+    expect(res.results[0]!.revision?.version).toBe(1);
+    expect(res.results[0]!.todo_meta?.project_id).toBeUndefined();
+  });
 });

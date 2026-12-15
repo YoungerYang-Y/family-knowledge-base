@@ -32,6 +32,7 @@ import {
   filterAndPaginateEntries,
   loadAuthorizedCaptures,
   loadAuthorizedEntries,
+  loadVisibleActiveProjects,
   parseCaptureFilterQuery,
   parseEntryFilterQuery,
 } from '../pagination.js';
@@ -77,13 +78,7 @@ export function registerKnowledgeRoutes(
     c.header('Cache-Control', 'no-store');
     const viewerCtx = resolveActorCtx(c);
     const visibleCaptures = loadAuthorizedCaptures(engine, viewerCtx);
-    const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
-    const { projects: visibleProjects } = collectVisibleActiveProjects(
-      engine,
-      viewerCtx,
-      visibleEntries,
-      timelineCache,
-    );
+    const { projects: visibleProjects } = loadVisibleActiveProjects(engine, viewerCtx);
     const filter = parseCaptureFilterQuery(c.req.query());
     const { items, meta } = filterAndPaginateCaptures(visibleCaptures, filter);
     const clientLabels = loadClientLabels();

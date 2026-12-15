@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -170,6 +174,70 @@ export class CaptureStreamStore {
 }
 
 const GENESIS_HASH = '0'.repeat(64);
+const TAIL_CHUNK_SIZE = 4096;
+
+function isAsciiWhitespace(byte: number): boolean {
+  return byte === 0x0a || byte === 0x0d || byte === 0x20 || byte === 0x09;
+}
+
+/** 逆向分块读取审计文件最后一条非空 JSON 记录，避免按字节截断多字节 UTF-8 或整文件重读。 */
+function readLastAuditRecordFromTail(
+  filePath: string,
+  fileSize: number,
+): { seq: number; hash: string } | null {
+  if (fileSize <= 0) return null;
+  const fd = openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(TAIL_CHUNK_SIZE, fileSize));
+    let pos = fileSize;
+    let lineEnd = -1;
+
+    while (pos > 0 && lineEnd === -1) {
+      const readStart = Math.max(0, pos - chunk.length);
+      const readLen = pos - readStart;
+      const bytesRead = readSync(fd, chunk, 0, readLen, readStart);
+      if (bytesRead <= 0) break;
+      for (let i = bytesRead - 1; i >= 0; i--) {
+        if (!isAsciiWhitespace(chunk[i]!)) {
+          lineEnd = readStart + i + 1;
+          break;
+        }
+      }
+      pos = readStart;
+    }
+    if (lineEnd <= 0) return null;
+
+    let lineStart = 0;
+    pos = lineEnd;
+    while (pos > 0) {
+      const readStart = Math.max(0, pos - chunk.length);
+      const readLen = pos - readStart;
+      const bytesRead = readSync(fd, chunk, 0, readLen, readStart);
+      if (bytesRead <= 0) break;
+      const nlIdx = chunk.subarray(0, bytesRead).lastIndexOf(0x0a);
+      if (nlIdx !== -1) {
+        lineStart = readStart + nlIdx + 1;
+        break;
+      }
+      pos = readStart;
+    }
+
+    const lineLen = lineEnd - lineStart;
+    const lineBuf = Buffer.allocUnsafe(lineLen);
+    let offset = 0;
+    while (offset < lineLen) {
+      const n = readSync(fd, lineBuf, offset, lineLen - offset, lineStart + offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const lastLine = lineBuf.subarray(0, offset).toString('utf8').trim();
+    if (!lastLine) return null;
+    const last = JSON.parse(lastLine) as AuditLogRecord;
+    return { seq: last.seq, hash: last.hash };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function computeAuditRecordHash(recordWithoutHash: Omit<AuditLogRecord, 'hash'>): string {
   return sha256Hex(JSON.stringify(recordWithoutHash));
@@ -177,6 +245,13 @@ function computeAuditRecordHash(recordWithoutHash: Omit<AuditLogRecord, 'hash'>)
 
 export class AuditStreamStore {
   private readonly auditDir: string;
+  private tailCache: {
+    ym: string;
+    fileSize: number;
+    mtimeMs: number;
+    seq: number;
+    hash: string;
+  } | null = null;
 
   constructor(auditDir: string) {
     this.auditDir = auditDir;
@@ -190,13 +265,23 @@ export class AuditStreamStore {
     let seq = 1;
     let prevHash = GENESIS_HASH;
     if (existsSync(filePath)) {
-      const lines = readFileSync(filePath, 'utf8')
-        .split('\n')
-        .filter((l) => l.trim().length > 0);
-      if (lines.length > 0) {
-        const last = JSON.parse(lines[lines.length - 1]!) as AuditLogRecord;
-        seq = last.seq + 1;
-        prevHash = last.hash;
+      const st = statSync(filePath);
+      if (st.size > 0) {
+        if (
+          this.tailCache &&
+          this.tailCache.ym === ym &&
+          this.tailCache.fileSize === st.size &&
+          this.tailCache.mtimeMs === st.mtimeMs
+        ) {
+          seq = this.tailCache.seq + 1;
+          prevHash = this.tailCache.hash;
+        } else {
+          const last = readLastAuditRecordFromTail(filePath, st.size);
+          if (last) {
+            seq = last.seq + 1;
+            prevHash = last.hash;
+          }
+        }
       }
     }
 
@@ -218,6 +303,14 @@ export class AuditStreamStore {
     };
 
     appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+    const postStat = statSync(filePath);
+    this.tailCache = {
+      ym,
+      fileSize: postStat.size,
+      mtimeMs: postStat.mtimeMs,
+      seq: record.seq,
+      hash: record.hash,
+    };
     return record;
   }
 

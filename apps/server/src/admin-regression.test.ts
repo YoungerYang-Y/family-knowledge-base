@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FkbCoreEngine } from '@fkb/core';
@@ -210,5 +210,135 @@ describe('管理端权限与身份回归', () => {
     expect(after).toContain(`id="entry-count-label">显示 ${expectedEntries} / ${expectedEntries} 条`);
     expect(after).toContain('当前没有待裁决提案');
     expect(after).toContain('暂无历史裁决记录');
+  });
+
+  it('会话签名密钥跨重启持久化，单用户凭据变更仅令该用户旧 Cookie 失效', async () => {
+    engine.controlDb.upsertUser({
+      user_id: 'u_admin',
+      display_name: '管理员',
+      role: 'admin',
+      allowed_workspaces_json: '[]',
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+      admin_password_hash: hashAdminPassphrase('admin-pass-1'),
+    });
+    engine.controlDb.upsertUser({
+      user_id: 'u_member',
+      display_name: '成员',
+      role: 'member',
+      allowed_workspaces_json: '[]',
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+      admin_password_hash: hashAdminPassphrase('member-pass-1'),
+    });
+
+    const app1 = createAdminApp({ engine, requireUserSession: true });
+    const adminLogin = await app1.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-pass-1' }),
+    });
+    const memberLogin = await app1.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_member', passphrase: 'member-pass-1' }),
+    });
+    expect(adminLogin.status).toBe(200);
+    expect(memberLogin.status).toBe(200);
+    const adminCookie = adminLogin.headers.get('Set-Cookie')!.split(';')[0]!;
+    const memberCookie = memberLogin.headers.get('Set-Cookie')!.split(';')[0]!;
+
+    // config/admin-session.key persisted with mode 0600
+    const keyStat = statSync(join(engine.paths.configDir, 'admin-session.key'));
+    expect(keyStat.mode & 0o777).toBe(0o600);
+
+    // Simulated server restart: new createAdminApp reuses persisted key, both sessions stay valid
+    const app2 = createAdminApp({ engine, requireUserSession: true });
+    expect((await app2.request('/', { headers: { Cookie: adminCookie } })).status).toBe(200);
+    expect((await app2.request('/', { headers: { Cookie: memberCookie } })).status).toBe(200);
+
+    // Updating u_member password invalidates ONLY u_member's old cookie; u_admin remains logged in
+    engine.controlDb.setUserAdminAuth('u_member', {
+      adminPasswordHash: hashAdminPassphrase('member-pass-2'),
+    });
+    expect((await app2.request('/', { headers: { Cookie: memberCookie } })).status).toBe(401);
+    expect((await app2.request('/', { headers: { Cookie: adminCookie } })).status).toBe(200);
+  });
+
+  it('跨源及跨端口 POST 写请求一律 403 拦截，同源与无 Origin CLI 请求正常放行', async () => {
+    const app = createAdminApp({ engine, adminPassphrase: 'admin-csrf-pass' });
+    const blockedHeaders: Array<Record<string, string>> = [
+      { Host: '127.0.0.1:8788', Origin: 'https://evil.example' },
+      { Host: '127.0.0.1:8788', Origin: 'http://127.0.0.1:3000' },
+      { Host: '127.0.0.1:8788', Origin: 'null' },
+      { Host: '127.0.0.1:8788', 'Sec-Fetch-Site': 'cross-site' },
+      { Host: '127.0.0.1:8788', 'Sec-Fetch-Site': 'same-site' },
+    ];
+    for (const extraHeaders of blockedHeaders) {
+      const res = await app.request('/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...extraHeaders },
+        body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-csrf-pass' }),
+      });
+      expect(res.status, JSON.stringify(extraHeaders)).toBe(403);
+    }
+
+    // Same-origin browser request succeeds
+    const sameOrigin = await app.request('/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: '127.0.0.1:8788',
+        Origin: 'http://127.0.0.1:8788',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-csrf-pass' }),
+    });
+    expect(sameOrigin.status).toBe(200);
+  });
+
+  it('普通成员会话首屏不暴露全局审计与附件计数，管理员治理页实时校验审计链', async () => {
+    engine.controlDb.upsertUser({
+      user_id: 'u_member',
+      display_name: '成员',
+      role: 'member',
+      allowed_workspaces_json: '[]',
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: engine.currentTime().toISOString(),
+      admin_password_hash: hashAdminPassphrase('member-stats-pass'),
+    });
+    const ym = new Date().toISOString().slice(0, 7);
+    engine.auditStore.append({
+      timestamp: `${ym}-14T10:00:00+08:00`,
+      actor_user_id: 'u_admin',
+      actor_client_id: 'c_admin_daily',
+      action: 'PATROL',
+      target_ids: [],
+      result: 'OK',
+    });
+
+    const app = createAdminApp({ engine, adminPassphrase: 'admin-stats-pass' });
+    const memberLogin = await app.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_member', passphrase: 'member-stats-pass' }),
+    });
+    const adminLogin = await app.request('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-stats-pass' }),
+    });
+    const memberCookie = memberLogin.headers.get('Set-Cookie')!.split(';')[0]!;
+    const adminCookie = adminLogin.headers.get('Set-Cookie')!.split(';')[0]!;
+
+    const memberHtml = await (await app.request('/', { headers: { Cookie: memberCookie } })).text();
+    expect(memberHtml).toContain('完整 (0 条)');
+    const adminHtml = await (
+      await app.request('/?tab=governance', { headers: { Cookie: adminCookie } })
+    ).text();
+    expect(adminHtml).toContain('完整 (1 条)');
   });
 });

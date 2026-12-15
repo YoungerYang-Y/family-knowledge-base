@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { FkbCoreEngine } from '@fkb/core';
 import type { UserRow } from '@fkb/storage';
 import type { Context, Hono } from 'hono';
@@ -34,6 +34,52 @@ export function verifyAdminPassphrase(passphrase: string, storedHash: string): b
   return derived.length === expected.length && timingSafeEqual(derived, expected);
 }
 
+/** 计算单用户凭据指纹（仅参与 Cookie HMAC 摘要计算，口令/TOTP/角色变更立即令该用户旧会话失效） */
+function computeUserSessionBinding(user: UserRow): string {
+  return createHash('sha256')
+    .update(`${user.role}\0${user.admin_password_hash ?? ''}\0${user.totp_secret ?? ''}`)
+    .digest('hex');
+}
+
+/** 判断跨源管理面写请求：当浏览器携带 Sec-Fetch-Site 或 Origin 时强制同源校验，防御跨站与本机跨端口 CSRF */
+function isBlockedCrossOriginMutation(c: Context): boolean {
+  const method = c.req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return false;
+  }
+
+  const secFetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return true;
+  }
+
+  const origin = c.req.header('origin')?.trim();
+  if (origin) {
+    if (origin.toLowerCase() === 'null') return true;
+    let originHost: string;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      return true;
+    }
+    const forwardedHost = c.req.header('x-forwarded-host')?.split(',')[0]?.trim();
+    const directHost = c.req.header('host')?.trim();
+    let expectedHost = (forwardedHost || directHost || '').toLowerCase();
+    if (!expectedHost) {
+      try {
+        expectedHost = new URL(c.req.url).host.toLowerCase();
+      } catch {
+        return true;
+      }
+    }
+    if (!originHost || originHost !== expectedHost) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /** 挂载绑定 user_id 的管理面会话认证，并返回 TOTP 与会话校验工具 */
 export function registerAdminAuth(
   app: Hono,
@@ -46,11 +92,19 @@ export function registerAdminAuth(
   },
 ): AdminAuthTools {
   const { guard, totpSecret, adminPassphrase, requireUserSession } = opts;
-  const sessionSecret = randomBytes(32);
+  const sessionSecret = engine.controlDb.resolveAdminSessionSecret(engine.paths.configDir);
 
   if (Boolean(adminPassphrase) || Boolean(requireUserSession)) {
     engine.controlDb.markAdminSessionAuthEnabled();
   }
+
+  // 所有管理面写接口（含 /login 与 /logout）优先执行跨源请求拦截
+  app.use('*', async (c, next) => {
+    if (isBlockedCrossOriginMutation(c)) {
+      return c.json({ error: 'Cross-origin request blocked' }, 403);
+    }
+    return next();
+  });
 
   /**
    * 统一计算登录与票据审批的有效 TOTP 密钥 (P1-09)：
@@ -66,14 +120,16 @@ export function registerAdminAuth(
     return undefined;
   };
 
-  const signSessionCookie = (userId: string, expiresAtMs: number): string => {
-    const encodedUser = encodeURIComponent(userId);
+  const signSessionCookie = (user: UserRow, expiresAtMs: number): string => {
+    const encodedUser = encodeURIComponent(user.user_id);
     const payload = `${encodedUser}.${expiresAtMs}`;
-    const sig = createHmac('sha256', sessionSecret).update(payload).digest('hex');
+    const binding = computeUserSessionBinding(user);
+    const sig = createHmac('sha256', sessionSecret).update(`${payload}.${binding}`).digest('hex');
     return `${payload}.${sig}`;
   };
 
-  const verifySessionCookie = (raw: string | null): string | null => {
+  const getSessionUser = (c: Context): UserRow | null => {
+    const raw = parseCookie(c.req.header('cookie'), 'fkb_admin_sess');
     if (!raw) return null;
     const parts = raw.split('.');
     if (parts.length < 3) return null;
@@ -84,24 +140,24 @@ export function registerAdminAuth(
     if (!encodedUser || !expStr || !sig) return null;
     const expMs = Number(expStr);
     if (!Number.isFinite(expMs) || expMs <= Date.now()) return null;
-    const payload = `${encodedUser}.${expStr}`;
-    const expected = createHmac('sha256', sessionSecret).update(payload).digest('hex');
-    const a = Buffer.from(sig, 'utf8');
-    const b = Buffer.from(expected, 'utf8');
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+
+    let userId: string;
     try {
-      return decodeURIComponent(encodedUser);
+      userId = decodeURIComponent(encodedUser);
     } catch {
       return null;
     }
-  };
-
-  const getSessionUser = (c: Context): UserRow | null => {
-    const token = parseCookie(c.req.header('cookie'), 'fkb_admin_sess');
-    const userId = verifySessionCookie(token);
-    if (!userId) return null;
     const user = engine.controlDb.getUser(userId);
     if (!user || user.status !== 'ACTIVE') return null;
+
+    const payload = `${encodedUser}.${expStr}`;
+    const binding = computeUserSessionBinding(user);
+    const expected = createHmac('sha256', sessionSecret)
+      .update(`${payload}.${binding}`)
+      .digest('hex');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
     return user;
   };
 
@@ -188,7 +244,7 @@ export function registerAdminAuth(
     }
 
     guard.recordSuccess(ip);
-    const cookieVal = signSessionCookie(authenticatedUser.user_id, Date.now() + 8 * 60 * 60 * 1000);
+    const cookieVal = signSessionCookie(authenticatedUser, Date.now() + 8 * 60 * 60 * 1000);
     c.header('Set-Cookie', `fkb_admin_sess=${cookieVal}; HttpOnly; SameSite=Strict; Path=/`);
     if (prefersHtml(c)) return c.redirect('/', 303);
     return c.json({ status: 'LOGGED_IN', user_id: authenticatedUser.user_id, role: authenticatedUser.role });

@@ -73,6 +73,7 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
     // Populate the rebuilt index inside a single SQLite transaction to eliminate per-row WAL fsync overhead
     const populate = tmpIndexDb.db.transaction(() => {
       const earliestValidFromById = new Map<string, string>();
+      const indexedHistoryKeys = new Set<string>();
       for (const [entryId, versions] of historyByEntry.entries()) {
         let previous: Parameters<typeof nextFirstValidFrom>[0];
         for (const { frontmatter: fm } of versions) {
@@ -88,13 +89,17 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
           if (ver.frontmatter.sensitivity !== 'L1' || ver.frontmatter.stage === 'deleted') continue;
           seq++;
           tmpIndexDb.upsertHistoryRevision(ver.frontmatter, ver.body, ver.commitSha, seq);
+          indexedHistoryKeys.add(`${ver.frontmatter.id}:${ver.frontmatter.version}:${ver.commitSha}`);
         }
       }
 
       for (const parsed of headEntries) {
         const bodyPlain = parsed.frontmatter.sensitivity === 'L2' ? null : parsed.body;
+        const headHistKey = `${parsed.frontmatter.id}:${parsed.frontmatter.version}:${parsed.commitSha}`;
         tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha, {
           firstValidFrom: earliestValidFromById.get(parsed.frontmatter.id) ?? parsed.frontmatter.valid_from,
+          bulkRebuild: true,
+          skipHistoryUpsert: indexedHistoryKeys.has(headHistKey),
         });
         for (const cid of parsed.frontmatter.source.capture_ids) {
           consolidatedCaptureIds.add(cid);
