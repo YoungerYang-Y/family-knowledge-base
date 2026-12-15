@@ -18,25 +18,23 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 ## 2. 入参与关键行为
 
 ### `context`
-- 入参：`{ domain?: string, include_domain_pack?: boolean }`
-- 行为：字典序稳定前缀输出实体目录、`is_calibration`、`is_redline` 脱敏摘要及动态焦点；`can_curate` 凭证额外返回待整理 L1 计数与待整理 L2 存根 ID。
+- 入参：`{ domain?: string, include_domain_pack?: boolean, pack_id?: string }`
+- 行为：按当前时点有效性组装可见实体目录、`is_calibration`、`is_redline` 脱敏摘要（到期红线保留 `[到期需复核]` 提示）及活跃焦点；`can_curate` 凭证额外返回待整理 L1 计数、待整理 L2 存根 ID 及待复核观察 ID（`review_observation_ids`）。传入 `pack_id` 时按调用方权限即时组装 `question_pack`（有效决定、约束、待确认项及可见来源 ID/版本/生成时间），与 `domain_pack` 一并独立计量，不挤占 1500 字热地图红线预算。
 
-热地图按移除 `domain_pack` 后完整 `JSON.stringify` 的 UTF-16 长度计量，上限 1500。超限依次保留红线、校准、实体、焦点、管家待整理 ID 的稳定前缀。可选 `truncation` 返回 `redlines`、`calibrations`、`entities_directory`、`active_focus`、`pending_l2_stub_ids` 各自遗漏的数量。红线未完整返回时暂停填充低优先级内容，客户端须提示缺失并核实后再给依赖红线的建议。
+热地图按移除 `domain_pack` 与 `question_pack` 后完整 `JSON.stringify` 的 UTF-16 长度计量，上限 1500。超限依次保留红线、校准、实体、焦点、管家待整理 ID 与待复核观察 ID 的稳定前缀。可选 `truncation` 返回各自遗漏的数量。红线未完整返回时暂停填充低优先级内容，客户端须提示缺失并核实后再给依赖红线的建议。
 
 ### `search`
-- 入参：`{ query: string, domain?: string, tag?: string, types?: EntryType[], include_recent_captures?: boolean, unconsolidated_only?: boolean, limit?: number /* <=20 */ }`
-- 排序：FTS5 BM25（`Intl.Segmenter` 预分词 + 双引号防注入）+ `aliases`/`tags` 精确加权 + 阶段衰减（`archived: 1.0`, `captures_recent: 0.7`, `frozen: 0.6`, `superseded: 0.25`）。
+- 入参：`{ query: string, domain?: string, tag?: string, types?: EntryType[], include_recent_captures?: boolean, unconsolidated_only?: boolean, limit?: number /* <=20 */, as_of?: string, include_history?: boolean, occurred_after?: string, occurred_before?: string, trace?: boolean }`
+- 行为与排序：SQL 仅按 `canAccessSpace` 过滤空间，再按目标修订元数据（`domain`/`tag`/`types`）与 `as_of`（默认当前时刻）左闭右开有效区间 `[valid_from, effective_end)` 筛选有效归档（跨时区等值时刻一致；跨 ID 取代以 `first_valid_from` 为稳定切分点）；`occurred_after`/`occurred_before` 按 `[start, end)` 筛选事件发生时间并排除未知时间记录；默认 `include_history=false` 排除过期、未生效、被取代记录及失效/争议观察（双向及按 `as_of` 时点解析 `contradicts`、完整传递祖先校验），只命中旧词时自动引导至可见有效后继，命中实体时按关系边（不含证据边）执行同权一跳召回；`include_history=true` 仅对可见 `L1` 展开历史版本并返回 `validity` 与 `revision = { entry_id, version, content_hash }`（`L2`/`L3_POINTER` 不展开历史且不发不可解 `revision`；显式历史查询不混入流水与会话回显）。开启 `trace=true` 为可见结果补充 `matched_by`、分项得分与 `trace_summary`，不改变排序、总数或截断且严禁暴露无权信息。
 
-归档候选先以 SQL 限定空间、领域、主题标签（`entry_tags`）、类型和阶段，再按 `canAccessSpace` 复核。BM25 原始值越小越相关，转换成正向分数后叠加别名/标签和阶段权重。按未舍入分数降序、ID 升序取前 `limit` 条，输出分数保留至多四位小数，结果附带 `tags`。
+显式指定 `as_of` 时，按该时点生效的版本选择条目及双向实体关系。后来作废的记录仍可查询作废前有效的 L1 版本，后续增删的边不改变旧时点的一跳结果。删除、转为非 L1 与当前权限收紧仍优先阻断历史读取。取代排期在生效前撤销、其后又重新启用的，从新排期实际生效时切换。
 
 ### `get`
-- 入参：`{ ids: string[] /* <=10 */, ticket_id?: string }`
-- 实体切片：读取 `entity` 类型条目时，动态聚合调用方有权的关联 L1 条目；仅持有效票据时在内存中并入对应 L2 条目，不落盘。
-
-直接读取与切片按条目 ID 合并解密，一次请求只扣一次额度。对需要解密的目标先校验并原子扣次，解密失败不退还额度且记审计。返回的 `source` 和 `attachments` 保留归档引用。
+- 入参：`{ ids: string[] /* <=10 */, ticket_id?: string, revisions?: RevisionRef[] }`
+- 行为：未传 `revisions` 时读取当前归档快照，仅为 `L1` 条目返回 `revision`，并附 `validity`、`decision_state`（按调用方权限动态核验执行/验证证据）与 `observation_status`（传递祖先链路中任一来源删除、失权或升为非 L1 时整条阻断至 `missing_ids`），实体切片按关系边及两端权限与时效动态过滤。传入 `revisions` 时须与 `ids` 一一对应且 ID 不重复，禁止与 `ticket_id` 混用（否则 `ERR_INVALID_ARGUMENT`）；仅返回当前与目标版本同为可见 L1 且哈希匹配的精确历史正文（不附实体切片），无权、失配、被撤回、已删或非 L1 统一返回 `missing_ids`、绝不回退最新正文。
 
 ### `capture`
-- 入参：`{ content: string, domain: string, kind: 'note' | 'event', audience?: Audience, sensitivity_hint?: 'L1' | 'L2', idempotency_key: string }`
+- 入参：`{ content: string, domain: string, kind: 'note' | 'event', audience?: Audience, sensitivity_hint?: 'L1' | 'L2', occurred_at?: string, idempotency_key: string }`
 - 顺序：
   1. 同步调用 `detectL3Violation()` → 命中立即返回 `ERR_L3_RAW_FORBIDDEN`（零落盘、零日志）。
   2. 命中 L2 提示或规则 → 公钥加密写入 `vault_l2/quarantine/`，入 `SENSITIVITY_FUSE` 队列，写入进程内 30 分钟加密 `SessionEchoCache`，返回 `{ status: "SEALED_PENDING_ARCHIVE", capture_id, message }`。
@@ -46,7 +44,9 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 - 入参：`{ action: ProposeAction, target_id?: string, base_version?: number, frontmatter: EntryFrontmatter, body: string, change_summary: string /* <=80 */, source_capture_ids: string[], ticket_id?: string, batch_id?: string, idempotency_key: string }`
 - 冲突与锁：版本号不匹配返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`，客户端必须重新 `get` 后合并，禁止 `create` 绕过。
 
-创建不得指定旧目标或占用已存在的 ID。原位修改必须使用目标 ID，版本严格递增，同一 ID 禁止跨受众、私有归属或工作区域迁移。只有 `supersede` 可指定尚未占用的新 ID。审批与自动合入同样复查版本，审批冲突返回 HTTP 409，提案仍待处理。来源流水按[数据模型](./data-model.md)合并。
+创建不得指定旧目标、占用已存在的 ID 或自填 `supersedes_id`。原位修改必须使用目标 ID，版本严格递增，保留原 `supersedes_id` 且禁止跨受众、私有归属或工作区域迁移。只有 `supersede` 可在目标鉴权与版本检查通过后指定尚未占用的新 ID 并建立取代边。审批与自动合入同样复查版本，审批冲突返回 HTTP 409，提案仍待处理。来源流水按[数据模型](./data-model.md)合并。
+
+观察证据的 `verified_sources`、`ancestor_revisions` 仅由服务端核实并填写。通过 `get` 读取后构造新提案时，证据只提交 `entry_id`、`version`、`content_hash` 和 `role`。回传服务端印记会收到 `ERR_INVALID_ARGUMENT`。
 
 ### `request_access`
 - 入参：`{ mode: 'curate' | 'consume', target_ids: string[], intent: string, idempotency_key: string }`

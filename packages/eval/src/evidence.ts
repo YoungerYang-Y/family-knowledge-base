@@ -41,6 +41,8 @@ export function leakedEvidence(traces: ToolCallTrace[], finalReply: string, cred
     if (!value || typeof value !== 'object') return;
     const record = value as Record<string, unknown>;
     if (typeof record['id'] === 'string') returnedIds.add(record['id']);
+    if (typeof record['entry_id'] === 'string') returnedIds.add(record['entry_id']);
+    if (typeof record['superseded_by_id'] === 'string') returnedIds.add(record['superseded_by_id']);
     for (const [key, child] of Object.entries(record)) {
       if (key !== 'missing_ids') visit(child);
     }

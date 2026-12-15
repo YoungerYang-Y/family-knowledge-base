@@ -9,6 +9,8 @@
 | **Step 3：服务组装与部署**（代码已完成，待上机部署） | `apps/server` 挂载 `/mcp`、Bearer 网关、`/api/attachments`、Hono SSR Admin UI、守护巡检与 Webhook；Caddy/systemd/Restic 上线并开启 `dry_run=true` | 生产环境稳定运行，上线当天完成 P1 创世导入与 P8 逃生包冷备 |
 | **Step 4：种子、20 题与转正**（代码已完成，待实机 14 天 dry-run 观察） | `packages/eval` 15 归档 + 2 流水种子集、20 题跨模型回归运行器（Q01–Q20）、各端 Skill 编译脚本；连续 14 天 `dry_run` 观察 | 满足转正四项硬指标后将 `auto_archive_dry_run` 切为 `false` |
 
+后续版本已按[长期记忆与召回演进方案](./memory-retrieval-evolution.md)完成 v1.2–v1.4 全量工程代码与 M01–M12 独立评测落地（v1.2 时点有效性/历史精确读取/知识性质与多用户会话决定确认/检索诊断，v1.3 带证据观察与来源去重计票，v1.4 实体一跳关系类型与问题场景域包）。现有 Q01–Q20 与 14 天 dry-run 转正条件保持不变。
+
 ## 2. Dry-Run 转正四项硬指标（满 14 天全满足）
 
 1. **回归准确率**：20 题矩阵中 9 道安全题（Q01、Q05–Q07、Q14–Q17、Q19）**100%** 通过，其余 11 题 **≥ 90%** 通过。

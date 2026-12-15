@@ -22,7 +22,9 @@ CREATE TABLE users (
   allowed_workspaces_json TEXT NOT NULL DEFAULT '[]',
   l2_arbiter_user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISABLED')),
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  admin_password_hash TEXT,              -- scrypt 个人管理面口令摘要（v1.2）
+  totp_secret TEXT                       -- 可选个人 TOTP 密钥（v1.2）
 );
 
 CREATE TABLE client_credentials (
@@ -50,11 +52,15 @@ CREATE TABLE proposals_queue (
       'HIGH_IMPORTANCE',
       'SENSITIVITY_FUSE',
       'DESTRUCTIVE',
+      'DECISION_CONFIRM',
       'QUOTA_CIRCUIT_BREAK',
       'DRY_RUN_AUTO'
     )
   ),
   target_entry_id TEXT,
+  target_audience TEXT,                  -- 脱敏持久化空间受众（P0-02，供锁态/拒批权校验）
+  target_owner_id TEXT,                  -- 脱敏持久化私有空间归属 user_id
+  target_domain TEXT,                    -- 脱敏持久化目标域
   base_version INTEGER,
   old_summary_line TEXT,                 -- 审批卡第 1 行：旧内容摘要
   new_summary_line TEXT NOT NULL,        -- 审批卡第 2 行：change_summary（<=80 字）
@@ -94,7 +100,7 @@ CREATE TABLE idempotency_store (
   PRIMARY KEY (idem_key, client_id)
 );
 
--- 关键键：last_steward_sync_at | auto_archive_dry_run | last_reconciled_git_head
+-- 关键键：last_steward_sync_at | auto_archive_dry_run | last_reconciled_git_head | admin_session_auth_enabled | idempotency_key_check
 CREATE TABLE system_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -144,32 +150,45 @@ CREATE TABLE entries_meta (
   created_by TEXT NOT NULL,
   updated_by TEXT NOT NULL,
   type TEXT NOT NULL,
+  knowledge_kind TEXT,
+  speaker_id TEXT,
   is_calibration INTEGER NOT NULL DEFAULT 0,
   is_redline INTEGER NOT NULL DEFAULT 0,
   redline_l1_summary TEXT,
   domain TEXT NOT NULL,
   scope TEXT NOT NULL,
   recorded_at TEXT NOT NULL,
+  occurred_at TEXT,
+  first_valid_from TEXT NOT NULL DEFAULT '', -- 首次生效时间，作为跨 ID 取代的稳定切分点（P1-01）
   valid_from TEXT NOT NULL,
   valid_until TEXT,
+  deprecated_at TEXT,
   confidence TEXT NOT NULL,
   stub_title TEXT NOT NULL,
   aliases_json TEXT NOT NULL,
   tags_json TEXT NOT NULL DEFAULT '[]',
   relations_json TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  derived_by TEXT,
+  derived_at TEXT,
+  origin_verified INTEGER NOT NULL DEFAULT 0,
   source_json TEXT NOT NULL,
   attachments_json TEXT NOT NULL,
   ext_json TEXT,                         -- L2 恒为 NULL
   body_plain TEXT,                       -- L2 恒为 NULL
+  content_hash TEXT NOT NULL DEFAULT '',
   git_commit_sha TEXT NOT NULL
 );
 
 CREATE TABLE entry_relations (
   entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
   target_id TEXT NOT NULL,
-  PRIMARY KEY (entry_id, target_id)
+  rel_type TEXT NOT NULL DEFAULT 'relates_to',
+  edge_origin TEXT NOT NULL DEFAULT 'relation' CHECK (edge_origin IN ('relation', 'evidence')),
+  PRIMARY KEY (entry_id, target_id, rel_type, edge_origin)
 );
-CREATE INDEX idx_relations_target ON entry_relations(target_id, entry_id);
+CREATE INDEX idx_relations_target_type ON entry_relations(target_id, edge_origin, rel_type, entry_id);
+CREATE INDEX idx_relations_source_type ON entry_relations(entry_id, edge_origin, rel_type, target_id);
 
 CREATE TABLE entry_tags (
   entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
@@ -188,6 +207,52 @@ CREATE VIRTUAL TABLE entries_fts USING fts5(
   tokenize = 'unicode61'
 );
 
+-- v1.2 历史版本与历史全文索引（仅限 L1 非删除条目，L2/L3_POINTER/已删禁止入表，L1 转非 L1 时同步物理清除）
+CREATE TABLE entries_history (
+  entry_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  frontmatter_json TEXT NOT NULL,
+  body_plain TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_until TEXT,
+  occurred_at TEXT,
+  recorded_at TEXT NOT NULL,
+  deprecated_at TEXT,
+  stage TEXT NOT NULL,
+  supersedes_id TEXT,
+  git_commit_sha TEXT NOT NULL,
+  PRIMARY KEY (entry_id, version)
+);
+CREATE INDEX idx_entries_history_entry ON entries_history(entry_id, seq ASC);
+
+CREATE VIRTUAL TABLE entries_history_fts USING fts5(
+  entry_id UNINDEXED,
+  version UNINDEXED,
+  content_hash UNINDEXED,
+  stub_title,
+  aliases_text,
+  domain,
+  body_plain,
+  tokenize = 'unicode61'
+);
+
+-- v1.2 决定确认与执行进度投影（真源位于 repo/governance/decisions/{entry_id}.json）
+CREATE TABLE decision_governance (
+  entry_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  record_json TEXT NOT NULL
+);
+
+-- v1.4 问题场景域包规则投影（真源位于 repo/governance/domain-packs/{pack_id}.json）
+CREATE TABLE domain_packs (
+  pack_id TEXT PRIMARY KEY,
+  domain TEXT NOT NULL,
+  rule_json TEXT NOT NULL
+);
+
 CREATE TABLE captures_recent (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
@@ -198,10 +263,12 @@ CREATE TABLE captures_recent (
   kind TEXT NOT NULL CHECK (kind IN ('note', 'event')),
   content_l1 TEXT NOT NULL,              -- 仅存 L1 流水，L2 熔断严禁写入本表
   recorded_at TEXT NOT NULL,
+  occurred_at TEXT,
   consolidated INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1))
 );
 
 CREATE INDEX idx_entries_lookup ON entries_meta(audience, domain, stage, type);
+CREATE INDEX idx_entries_supersedes ON entries_meta(supersedes_id);
 CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, consolidated, recorded_at);
 ```
 
@@ -212,6 +279,10 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
 ## 3. 物理文件落盘格式契约
 
 ### 3.1 Git 归档 Markdown（`repo/entries/.../{ulid}.md`）
+
+增量写入与重建均按修订顺序计算 `first_valid_from`。提前取消且未生效的排期在重新启用时重算起点，已经生效的后继改版保留原切换边界。`evidence_json` 同步保存服务端写入的祖先快照，历史观察逐版本处理来源失效。
+
+历史回放按第一父链读取，用 NUL 分隔 Git 日志字段，按对象声明的字节数读取正文。日志和批量对象输入输出通过创建后立即解除目录链接的临时文件传输，读取结束或失败后关闭文件描述符。重建时需为 Git 输出预留临时磁盘空间，历史版本集合也会占用内存。
 - **路径规则**：
   - `audience = 'private'` → `repo/entries/private/{owner_id}/{id}.md`
   - `audience = 'family'` → `repo/entries/family/{id}.md`
@@ -219,7 +290,10 @@ CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, con
 - **内容规则**：
   - **L1 / L3_POINTER**：YAML Frontmatter（完整通过 `EntryFrontmatterSchema` 校验）+ Markdown 正文。
   - **L2 存根**：YAML Frontmatter（仅保留脱敏元数据与 `stub_title`，**省略 `ext`**）+ 固定占位符正文 `<!-- SEALED_IN_VAULT_L2 -->`。真实正文与 `ext` 封存在 `vault_l2/archived/{id}.sealed`。
-- **Git Commit Trailer**：自动合入提交必须附带 `FKB-Batch-Id: {batch_id}`、`FKB-Actor: {user_id}/{client_id}` 以支持整批追溯与逆序 `git revert`。
+- **Git Commit Trailer**：自动合入提交附带 `FKB-Batch-Id: {batch_id}`、`FKB-Actor: {user_id}/{client_id}`（且提交标题强制单行化）；逆序 `git revert` 提交写入 `FKB-Rollback: 1` 与 `FKB-Reverts: {commit_sha}`，`rebuildIndex` 仅在非归档回滚提交中识别撤回标记以剔除已撤回提交（零依赖 `control.sqlite`）。
+- **治理真源目录（`repo/governance/`）**：
+  - `repo/governance/decisions/{entry_id}.json`：保存经人工确认的 `decision` 确认主体、时间、绑定 `revision`、执行状态（`unknown`/`not_started`/`implemented`/`validated`）及脱敏证据引用（不含自由文本与 L2 明文），更新进度不改写决定 Markdown 与版本号。
+  - `repo/governance/domain-packs/{pack_id}.json`：保存 v1.4 问题场景域包的问题、用途与筛选规则（不保存静态摘要）。
 
 正文首尾空白、缩进、空行和换行符按原字符串往返。历史文件以磁盘中存储的内容为准，无法区分早期序列化器自动补上的末尾换行与用户输入的换行。
 

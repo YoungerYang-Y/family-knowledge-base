@@ -50,6 +50,8 @@
 - [step-3-server.md](./plans/step-3-server.md) — Step 3 服务组装、管理面与运维 CLI（已完成）
 - [step-4-eval.md](./plans/step-4-eval.md) — Step 4 15+2 种子归档集与 Q01–Q20 跨模型回归运行器（已完成）
 - [v1.1-resilience-patches.md](./plans/v1.1-resilience-patches.md) — v1.1 韧性补丁（P1–P8）落点与状态追踪
+- [memory-retrieval-evolution.md](./plans/memory-retrieval-evolution.md) — v1.2–v1.4 长期记忆与召回规划草案，涵盖时间有效性、知识性质、观察证据与 M01–M12 评测
+- [memory-retrieval-review.md](./plans/memory-retrieval-review.md) — 长期记忆与召回实施复核，含审批与管理端问题、证据和修复验收条件
 
 ### 运维与接入手册（`runbooks/`）
 - [deployment-2c2g.md](./runbooks/deployment-2c2g.md) — 阿里云 2C2G 部署、内存防 OOM、systemd 与 Caddy 配置

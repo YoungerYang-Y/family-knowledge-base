@@ -64,6 +64,9 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 │   │   ├── private/{user_id}/{ulid}.md
 │   │   ├── family/{ulid}.md
 │   │   └── workspace/{domain}/{ulid}.md
+│   ├── governance/
+│   │   ├── decisions/{ulid}.json  # v1.2 决定确认与执行进度真源（无 L2 明文）
+│   │   └── domain-packs/{id}.json # v1.4 问题场景域包规则真源
 │   └── tombstones/
 ├── vault_l2/
 │   ├── archived/{ulid}.sealed     # 已归档 L2 正文与 ext（age 密文）
@@ -84,8 +87,8 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 
 | 角色 | 日常 MCP 空间上限 | L2 / L3 | 管理面 |
 |---|---|---|---|
-| `member` | 自身 `private`、`family`、已授权 `workspace` | L3 仅指针卡；L2 只见存根，熔断路由至 `l2_arbiter_user_id` | 无 |
-| `admin` | 自身 `private`、`family`、已授权 `workspace`（日常同样禁跨读他人 `private`） | 同上；消费/整理 L2 须走 `request_access` 票据 | 独占：解锁私钥、裁决队列、批票据、管凭证、整批回滚 |
+| `member` | 自身 `private`、`family`、已授权 `workspace` | L3 仅指针卡；L2 只见存根，熔断路由至 `l2_arbiter_user_id` | 仅限本人登录确认自身 `private` 提案与决定进度（无系统运维权限） |
+| `admin` | 自身 `private`、`family`、已授权 `workspace`（日常与管理面均禁跨读或代批他人 `private`） | 同上；消费/整理 L2 须走 `request_access` 票据 | 独占系统运维（解锁私钥、批票据、管凭证、整批回滚、域包规则）与家庭/工作区裁决 |
 
 `users.l2_arbiter_user_id` 将归属者与裁决者解耦，未来将另一半敏感数据裁决权下放时仅修改字段与管理视图，无需迁移文件或 Git 历史。
 
@@ -110,12 +113,16 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 - `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；强制大小上限（≤ 20MB）、MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
 - `GET /health`：最小存活探针（不含敏感状态）。
 
-### 6.2 管理面端口（默认 `127.0.0.1:8788`，仅本地 SSH 隧道；若公网暴露强制主口令 + RFC 6238 TOTP + 5 次失败封 IP）
-采用 Hono SSR 直出 HTML（零前端打包构建），固定四大模块：
+### 6.2 管理面端口（默认 `127.0.0.1:8788`，仅本地 SSH 隧道；绑定 `user_id` 会话 + 可选个人 TOTP + 5 次失败封 IP）
+采用 Hono SSR 直出 HTML（零前端打包构建）；高容量知识列表（`entries`、`captures`）在服务端先完成会话空间与观察可见性投影后再执行筛选与真分页切片，并通过受同一会话中间件保护的 `GET /partials/entries`、`GET /partials/captures`（`Cache-Control: no-store`）支持无整页刷新的局部翻页与筛选，其余低频审批与治理表格保留本地筛选联动分页与每页条数切换；管理面会话 Cookie 绑定 `users.user_id` 并在全视图执行 `private` 空间隔离（`decision` 采纳与 `POST /decisions/:id/execution` 强制已登录授权本人确认，废止匿名回环直接裁决），固定核心模块：
 1. **L2 密钥环控制台**：查看 `LOCKED / UNLOCKED` 状态、输入主口令内存挂载私钥、一键锁定清零内存掩码。
 2. **三行例外审批台**：展示 `old_summary_line → new_summary_line (change_summary) → source_line`，附服务端 Diff 折叠兜底，提供“同意 / 拒绝”两键裁决。
 3. **L2 访问票据放行台**：展示申领用户、客户端、模式（`curate / consume`）、意图与目标存根清单；验证 TOTP 后签发默认 **15 分钟有效期、限次（默认 `max_reads=3`）** 票据。
 4. **成员凭证与批次治理台**：签发/吊销静态 Bearer 凭证、切换 `auto_archive_dry_run` 开关、按 `batch_id` 一键逆序回滚管家自动合入批次。
+
+所有看板列表、摘要及统计先执行会话空间投影；观察还须复用 MCP 的 `evaluateObservationAtRead`，来源链删除、升为 L2 或失权时整条隐藏。待审和历史提案对新观察及 Diff 旧目标执行相同检查，不保留派生摘要或计数。无法从可信信息确定空间的旧密文提案对所有身份默认隐藏，指派裁决人或兼容模式均不豁免。
+
+匿名登录页可显示动态码输入框，但不按全局配置将其标为必填；服务端按最终身份统一校验，个人 TOTP 优先，仅管理员回落到全局 TOTP。成员录入的用户与裁决人 ID 复用 `SafeActorIdSchema`（1–64 位字母、数字、下划线或连字符）；存量含点号 ID 仍可登录并使用经过签名的会话。
 
 ### 6.3 进程内/定时守护巡检
 

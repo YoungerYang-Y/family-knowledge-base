@@ -8,9 +8,10 @@
 
 ## 1. 召回纪律：先看地图，再查原文，严禁脑补
 - **开场对齐**：涉及家庭成员、房屋设备、饮食健康、出行规划、进行中目标或编码规范且未加载热地图时，第一步先调 `context`（编码传 `domain:"coding"`）。
-- **地图截断**：`truncation` 表示各类遗漏数量。若 `truncation.redlines > 0`，须明确提示红线不完整，核实前暂停给出依赖红线的建议。
-- **按图索骥**：`context` 仅目录存根、红线与活跃焦点，不含正文；相关时必须 `search`/`get` 读正文再答。
-- **版本优先级**：`archived` 高于 `captures_recent`；`superseded` 仅溯源，采信最新 `version`。
+- **地图截断与到期红线**：`truncation` 表示各类遗漏数量。若 `truncation.redlines > 0` 或红线带 `[到期需复核]` 标识，须明确提示并在人工核实前暂停给出依赖该红线的建议。
+- **按图索骥**：`context` 仅目录存根、红线与活跃焦点，不含正文（可按 `pack_id` 加载问题域包）；相关时必须 `search`/`get` 读正文再答。
+- **时点与版本采信**：按所问时点的 `validity` 采信有效记录，严禁仅凭最大 `version` 或 `stage=archived` 判断。历史问答用 `search(as_of/include_history)` 并核对 `search` 与 `get(revisions)` 的 `revision`（`entry_id + version + content_hash`），历史缺失或失配时如实说明证据不足，禁止用最新正文冒充旧版。
+- **知识性质与决定状态**：区分 `reference`（外部参考，非本地已实施）、`suggestion`（未采纳建议，不代表用户决定）、`observation`（归纳观察；遇 `stale`/`contested` 或 `proof_count=0` 须回查已确认归档）与人工确认的 `decision`（核对 `decision_state.confirmed` 及 `execution_status`）。
 - **空间边界**：检索空或无权限如实告知"当前凭证可见范围内无此记录"，严禁猜测跨空间试探。
 
 ## 2. 写入分流：日常 capture，定稿 propose
@@ -38,4 +39,5 @@
 - **真源唯一**：平台原生记忆仅临时会话状态；家庭事实决策实体目标必须经 MCP 落 FKB。
 - **每日整理**：只查待整理流水时用 `search(query:"", unconsolidated_only:true, include_recent_captures:true)`。需要同时定位目标和敏感存根时用 `search(query:"", include_recent_captures:true, limit:20)`，核实目标版本及来源后再归档。对齐实体 `aliases`，`propose` 附 `source_capture_ids`，随后 `capture(event)` 刷新心跳。若需申请整理票据，以 `request_access` 收尾。收到 `PENDING` 后立即停用工具并告知真实单号。
 - **L2 受控整理**：见待整理 L2 存根严禁臆测；`request_access(mode:"curate")` 汇总报批，获批窗口内读取产提案。
+- **观察归纳与复核**：提交 `knowledge_kind:"observation"` 须附同 L1 空间有效源的 `evidence[]`（禁正反双报、禁观察互证）；留意 `steward_summary.review_observation_ids` 及时复核失效或有争议的观察。
 <!-- [STEWARD_EXTENSION_END] -->
