@@ -8,6 +8,9 @@ export interface FkbDataPaths {
   repoDir: string;
   repoEntriesDir: string;
   repoTombstonesDir: string;
+  repoGovernanceDir: string;
+  repoDecisionsDir: string;
+  repoDomainPacksDir: string;
   vaultL2Dir: string;
   vaultL2ArchivedDir: string;
   vaultL2QuarantineDir: string;
@@ -37,6 +40,9 @@ export function resolveDataPaths(dataDir: string): FkbDataPaths {
     repoDir,
     repoEntriesDir: join(repoDir, 'entries'),
     repoTombstonesDir: join(repoDir, 'tombstones'),
+    repoGovernanceDir: join(repoDir, 'governance'),
+    repoDecisionsDir: join(repoDir, 'governance', 'decisions'),
+    repoDomainPacksDir: join(repoDir, 'governance', 'domain-packs'),
     vaultL2Dir,
     vaultL2ArchivedDir: join(vaultL2Dir, 'archived'),
     vaultL2QuarantineDir: join(vaultL2Dir, 'quarantine'),
@@ -59,6 +65,9 @@ export function ensureDataLayout(dataDir: string): FkbDataPaths {
     paths.repoDir,
     paths.repoEntriesDir,
     paths.repoTombstonesDir,
+    paths.repoGovernanceDir,
+    paths.repoDecisionsDir,
+    paths.repoDomainPacksDir,
     paths.vaultL2Dir,
     paths.vaultL2ArchivedDir,
     paths.vaultL2QuarantineDir,

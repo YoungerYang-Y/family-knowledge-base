@@ -15,6 +15,7 @@ import type { Audience } from '@fkb/schema';
 export interface CaptureStreamRecord {
   id: string;
   recorded_at: string;
+  occurred_at?: string;
   user_id: string;
   client_id: string;
   audience: Audience;
@@ -151,6 +152,20 @@ export class CaptureStreamStore {
       .split('\n')
       .filter((l) => l.trim().length > 0)
       .map((l) => JSON.parse(l) as CaptureTombstoneRecord);
+  }
+
+  hasCompactedTombstone(captureId: string): boolean {
+    if (!existsSync(this.capturesDir)) return false;
+    const files = readdirSync(this.capturesDir)
+      .filter((f) => /^captures-\d{4}-\d{2}\.tombstone\.jsonl$/.test(f))
+      .sort();
+    for (const file of files) {
+      const ym = file.slice('captures-'.length, 'captures-'.length + 7);
+      if (this.readTombstones(ym).some((t) => t.capture_id === captureId)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 

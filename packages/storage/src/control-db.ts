@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { Audience } from '@fkb/schema';
 import Database from 'better-sqlite3';
 
 export interface UserRow {
@@ -11,6 +12,8 @@ export interface UserRow {
   l2_arbiter_user_id: string;
   status: 'ACTIVE' | 'DISABLED';
   created_at: string;
+  admin_password_hash?: string | null;
+  totp_secret?: string | null;
 }
 
 export interface ClientCredentialRow {
@@ -37,9 +40,13 @@ export interface ProposalQueueRow {
     | 'HIGH_IMPORTANCE'
     | 'SENSITIVITY_FUSE'
     | 'DESTRUCTIVE'
+    | 'DECISION_CONFIRM'
     | 'QUOTA_CIRCUIT_BREAK'
     | 'DRY_RUN_AUTO';
   target_entry_id: string | null;
+  target_audience: Audience | null;
+  target_owner_id: string | null;
+  target_domain: string | null;
   base_version: number | null;
   old_summary_line: string | null;
   new_summary_line: string;
@@ -93,7 +100,9 @@ CREATE TABLE IF NOT EXISTS users (
   allowed_workspaces_json TEXT NOT NULL DEFAULT '[]',
   l2_arbiter_user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISABLED')),
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  admin_password_hash TEXT,
+  totp_secret TEXT
 );
 
 CREATE TABLE IF NOT EXISTS client_credentials (
@@ -121,11 +130,15 @@ CREATE TABLE IF NOT EXISTS proposals_queue (
       'HIGH_IMPORTANCE',
       'SENSITIVITY_FUSE',
       'DESTRUCTIVE',
+      'DECISION_CONFIRM',
       'QUOTA_CIRCUIT_BREAK',
       'DRY_RUN_AUTO'
     )
   ),
   target_entry_id TEXT,
+  target_audience TEXT,
+  target_owner_id TEXT,
+  target_domain TEXT,
   base_version INTEGER,
   old_summary_line TEXT,
   new_summary_line TEXT NOT NULL,
@@ -201,6 +214,73 @@ export class ControlDatabase {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(CONTROL_DDL);
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+    if (!userCols.some((c) => c.name === 'admin_password_hash')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN admin_password_hash TEXT');
+    }
+    if (!userCols.some((c) => c.name === 'totp_secret')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN totp_secret TEXT');
+    }
+
+    const pq = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proposals_queue'")
+      .get() as { sql: string } | undefined;
+    if (pq && !pq.sql.includes("'DECISION_CONFIRM'")) {
+      const migrate = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE proposals_queue_v12 (
+            proposal_id TEXT PRIMARY KEY,
+            proposer_user_id TEXT NOT NULL,
+            proposer_client_id TEXT NOT NULL,
+            exception_type TEXT NOT NULL CHECK (
+              exception_type IN (
+                'CONFLICT',
+                'HIGH_IMPORTANCE',
+                'SENSITIVITY_FUSE',
+                'DESTRUCTIVE',
+                'DECISION_CONFIRM',
+                'QUOTA_CIRCUIT_BREAK',
+                'DRY_RUN_AUTO'
+              )
+            ),
+            target_entry_id TEXT,
+            base_version INTEGER,
+            old_summary_line TEXT,
+            new_summary_line TEXT NOT NULL,
+            source_line TEXT NOT NULL,
+            payload_ref TEXT NOT NULL,
+            arbiter_user_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+          );
+          INSERT INTO proposals_queue_v12 SELECT * FROM proposals_queue;
+          DROP TABLE proposals_queue;
+          ALTER TABLE proposals_queue_v12 RENAME TO proposals_queue;
+          CREATE INDEX IF NOT EXISTS idx_proposals_pending ON proposals_queue(status, created_at);
+        `);
+      });
+      migrate();
+    }
+
+    const pqCols = new Set(
+      (this.db.prepare('PRAGMA table_info(proposals_queue)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!pqCols.has('target_audience')) {
+      this.db.exec('ALTER TABLE proposals_queue ADD COLUMN target_audience TEXT');
+    }
+    if (!pqCols.has('target_owner_id')) {
+      this.db.exec('ALTER TABLE proposals_queue ADD COLUMN target_owner_id TEXT');
+    }
+    if (!pqCols.has('target_domain')) {
+      this.db.exec('ALTER TABLE proposals_queue ADD COLUMN target_domain TEXT');
+    }
   }
 
   getState(key: string): string | null {
@@ -305,16 +385,91 @@ export class ControlDatabase {
   upsertUser(row: UserRow): void {
     this.db
       .prepare(
-        `INSERT INTO users (user_id, display_name, role, allowed_workspaces_json, l2_arbiter_user_id, status, created_at)
-         VALUES (@user_id, @display_name, @role, @allowed_workspaces_json, @l2_arbiter_user_id, @status, @created_at)
-         ON CONFLICT(user_id) DO UPDATE SET
-           display_name = excluded.display_name,
-           role = excluded.role,
-           allowed_workspaces_json = excluded.allowed_workspaces_json,
-           l2_arbiter_user_id = excluded.l2_arbiter_user_id,
-           status = excluded.status`,
+        `INSERT INTO users (
+          user_id, display_name, role, allowed_workspaces_json, l2_arbiter_user_id,
+          status, created_at, admin_password_hash, totp_secret
+        ) VALUES (
+          @user_id, @display_name, @role, @allowed_workspaces_json, @l2_arbiter_user_id,
+          @status, @created_at, @admin_password_hash, @totp_secret
+        )
+        ON CONFLICT(user_id) DO UPDATE SET
+          display_name = excluded.display_name,
+          role = excluded.role,
+          allowed_workspaces_json = excluded.allowed_workspaces_json,
+          l2_arbiter_user_id = excluded.l2_arbiter_user_id,
+          status = excluded.status,
+          admin_password_hash = COALESCE(excluded.admin_password_hash, users.admin_password_hash),
+          totp_secret = COALESCE(excluded.totp_secret, users.totp_secret)`,
       )
-      .run(row);
+      .run({
+        ...row,
+        admin_password_hash: row.admin_password_hash ?? null,
+        totp_secret: row.totp_secret ?? null,
+      });
+    if (row.admin_password_hash || row.totp_secret) {
+      this.markAdminSessionAuthEnabled();
+    }
+  }
+
+  getUser(userId: string): UserRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE user_id = ?')
+      .get(userId) as UserRow | undefined;
+    return row ?? null;
+  }
+
+  setUserAdminAuth(
+    userId: string,
+    opts: { adminPasswordHash?: string | null; totpSecret?: string | null },
+  ): void {
+    if (opts.adminPasswordHash !== undefined) {
+      this.db
+        .prepare('UPDATE users SET admin_password_hash = ? WHERE user_id = ?')
+        .run(opts.adminPasswordHash, userId);
+      if (opts.adminPasswordHash) {
+        this.markAdminSessionAuthEnabled();
+      }
+    }
+    if (opts.totpSecret !== undefined) {
+      this.db
+        .prepare('UPDATE users SET totp_secret = ? WHERE user_id = ?')
+        .run(opts.totpSecret, userId);
+      if (opts.totpSecret) {
+        this.markAdminSessionAuthEnabled();
+      }
+    }
+  }
+
+  markAdminSessionAuthEnabled(): void {
+    if (this.getState('admin_session_auth_enabled') !== 'true') {
+      this.setState('admin_session_auth_enabled', 'true');
+    }
+  }
+
+  isAdminSessionAuthPersisted(): boolean {
+    if (this.getState('admin_session_auth_enabled') === 'true') {
+      return true;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS ok FROM users WHERE (admin_password_hash IS NOT NULL AND TRIM(admin_password_hash) != '') OR (totp_secret IS NOT NULL AND TRIM(totp_secret) != '') LIMIT 1",
+      )
+      .get() as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  hasAnyUserAdminPassword(): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM users WHERE status = 'ACTIVE' AND admin_password_hash IS NOT NULL LIMIT 1")
+      .get() as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  hasAnyUserTotpSecret(): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM users WHERE status = 'ACTIVE' AND totp_secret IS NOT NULL AND TRIM(totp_secret) != '' LIMIT 1")
+      .get() as { ok: number } | undefined;
+    return Boolean(row);
   }
 
   upsertClientCredential(row: ClientCredentialRow): void {
@@ -338,20 +493,36 @@ export class ControlDatabase {
       .run(row);
   }
 
-  insertProposal(row: Omit<ProposalQueueRow, 'status' | 'resolved_at'>): void {
+  insertProposal(
+    row: Omit<
+      ProposalQueueRow,
+      'status' | 'resolved_at' | 'target_audience' | 'target_owner_id' | 'target_domain'
+    > & {
+      target_audience?: Audience | null;
+      target_owner_id?: string | null;
+      target_domain?: string | null;
+    },
+  ): void {
     this.db
       .prepare(
         `INSERT INTO proposals_queue (
           proposal_id, proposer_user_id, proposer_client_id, exception_type,
-          target_entry_id, base_version, old_summary_line, new_summary_line,
+          target_entry_id, target_audience, target_owner_id, target_domain,
+          base_version, old_summary_line, new_summary_line,
           source_line, payload_ref, arbiter_user_id, status, created_at
         ) VALUES (
           @proposal_id, @proposer_user_id, @proposer_client_id, @exception_type,
-          @target_entry_id, @base_version, @old_summary_line, @new_summary_line,
+          @target_entry_id, @target_audience, @target_owner_id, @target_domain,
+          @base_version, @old_summary_line, @new_summary_line,
           @source_line, @payload_ref, @arbiter_user_id, 'PENDING', @created_at
         )`,
       )
-      .run(row);
+      .run({
+        ...row,
+        target_audience: row.target_audience ?? null,
+        target_owner_id: row.target_owner_id ?? null,
+        target_domain: row.target_domain ?? null,
+      });
   }
 
   getProposal(proposalId: string): ProposalQueueRow | null {
@@ -384,6 +555,19 @@ export class ControlDatabase {
     this.db
       .prepare('UPDATE proposals_queue SET status = ?, resolved_at = ? WHERE proposal_id = ?')
       .run(status, resolvedAt, proposalId);
+  }
+
+  resolveProposalStatusIfPending(
+    proposalId: string,
+    status: 'APPROVED' | 'REJECTED',
+    resolvedAt = new Date().toISOString(),
+  ): boolean {
+    const info = this.db
+      .prepare(
+        "UPDATE proposals_queue SET status = ?, resolved_at = ? WHERE proposal_id = ? AND status = 'PENDING'",
+      )
+      .run(status, resolvedAt, proposalId);
+    return info.changes > 0;
   }
 
   insertAccessTicket(

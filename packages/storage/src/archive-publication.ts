@@ -3,7 +3,12 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import type { EntryFrontmatter } from '@fkb/schema';
 import { ControlDatabase } from './control-db.js';
-import { GitArchiveRepo, resolveEntryRelPath, type CommitEntryOptions } from './git-repo.js';
+import {
+  GitArchiveRepo,
+  resolveEntryRelPath,
+  type CommitEntryOptions,
+  type RepoExtraFile,
+} from './git-repo.js';
 import type { IndexDatabase } from './index-db.js';
 import type { FkbDataPaths } from './paths.js';
 
@@ -39,18 +44,27 @@ function restore(paths: FkbDataPaths, repo: GitArchiveRepo, pending: PendingPubl
   }
 }
 
+const RECOVERABLE_FILE_REGEX =
+  /^(?:entries\/(family|(?:private|workspace)\/[a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9]{26}\.md|governance\/decisions\/[a-zA-Z0-9]{26}\.json|governance\/domain-packs\/[a-z0-9-]{1,64}\.json)$/;
+
 /** 进程中断后，依据与审批/幂等同一控制库事务的完成标记决定保留或撤销。 */
 export function recoverPublication(paths: FkbDataPaths): void {
   const journal = journalPath(paths);
   if (!existsSync(journal)) return;
   const pending = JSON.parse(readFileSync(journal, 'utf8')) as PendingPublication;
-  if (!existsSync(paths.controlDbFile) || !/^[a-f0-9-]{36}$/.test(pending.id) ||
-      (pending.parent !== null && !/^[a-f0-9]{40,64}$/.test(pending.parent)) ||
-      !pending.files.length || !pending.files.every(f =>
-        /^entries\/(family|(?:private|workspace)\/[a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9]{26}\.md$/.test(f)) ||
-      !pending.previous.every(p => /^[a-zA-Z0-9]{26}$/.test(p.id) &&
-        pending.files.some(f => f.endsWith('/' + p.id + '.md')) &&
-        (p.ciphertext === null || p.ciphertext.startsWith('-----BEGIN AGE ENCRYPTED FILE-----')))) {
+  if (
+    !existsSync(paths.controlDbFile) ||
+    !/^[a-f0-9-]{36}$/.test(pending.id) ||
+    (pending.parent !== null && !/^[a-f0-9]{40,64}$/.test(pending.parent)) ||
+    !pending.files.length ||
+    !pending.files.every((f) => RECOVERABLE_FILE_REGEX.test(f)) ||
+    !pending.previous.every(
+      (p) =>
+        /^[a-zA-Z0-9]{26}$/.test(p.id) &&
+        pending.files.some((f) => f.endsWith('/' + p.id + '.md')) &&
+        (p.ciphertext === null || p.ciphertext.startsWith('-----BEGIN AGE ENCRYPTED FILE-----')),
+    )
+  ) {
     throw new Error('ERR_ARCHIVE_RECOVERY_INVALID');
   }
   const control = new ControlDatabase(paths.controlDbFile);
@@ -71,6 +85,8 @@ export function publishArchive(
   actor: CommitEntryOptions,
   finalize: (sha: string) => void,
   writeSealed?: () => void,
+  extraFiles: RepoExtraFile[] = [],
+  afterIndexUpsert?: (sha: string) => void,
 ): string {
   const { paths, gitRepo, controlDb, indexDb } = stores;
   const journal = journalPath(paths);
@@ -79,11 +95,16 @@ export function publishArchive(
   const pending: PendingPublication = {
     id: randomUUID(),
     parent: gitRepo.getHeadSha(),
-    files: entries.map(e => resolveEntryRelPath(e.frontmatter)),
-    previous: entries.filter(e => e.frontmatter.sensitivity === 'L2' && writeSealed).map(({ frontmatter }) => {
-      const path = sealedPath(paths, frontmatter.id);
-      return { id: frontmatter.id, ciphertext: existsSync(path) ? readFileSync(path, 'utf8') : null };
-    }),
+    files: [
+      ...entries.map((e) => resolveEntryRelPath(e.frontmatter)),
+      ...extraFiles.map((f) => f.relPath),
+    ],
+    previous: entries
+      .filter((e) => e.frontmatter.sensitivity === 'L2' && writeSealed)
+      .map(({ frontmatter }) => {
+        const path = sealedPath(paths, frontmatter.id);
+        return { id: frontmatter.id, ciphertext: existsSync(path) ? readFileSync(path, 'utf8') : null };
+      }),
   };
   writeFileSync(journal + '.tmp', JSON.stringify(pending), { mode: 0o600, flush: true });
   renameSync(journal + '.tmp', journal);
@@ -92,11 +113,12 @@ export function publishArchive(
   try {
     sha = controlDb.db.transaction(() => {
       const committed = indexDb.db.transaction(() => {
-        const head = gitRepo.commitEntries(entries, { ...actor, transactionId: pending.id });
+        const head = gitRepo.commitEntries(entries, { ...actor, transactionId: pending.id }, extraFiles);
         for (const { frontmatter, body } of entries) {
           indexDb.upsertEntry(frontmatter, body, head);
           indexDb.markCapturesConsolidated(frontmatter.source.capture_ids);
         }
+        afterIndexUpsert?.(head);
         finalize(head);
         controlDb.setState('last_reconciled_git_head', head);
         controlDb.setState(CHECKPOINT, pending.id);
@@ -119,5 +141,8 @@ export function publishArchive(
     throw err;
   }
   rmSync(journal);
+  if (entries.some((e) => e.frontmatter.sensitivity === 'L2' || e.frontmatter.stage === 'deleted')) {
+    indexDb.scrubDeletedPlaintext();
+  }
   return sha;
 }

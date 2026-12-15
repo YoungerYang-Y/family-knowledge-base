@@ -1,12 +1,20 @@
 import { z } from 'zod';
 import {
   AudienceEnum,
+  DecisionStateViewSchema,
   EntryFrontmatterSchema,
   EntryTypeEnum,
   ExceptionTypeEnum,
+  ExecutionStatusEnum,
+  ImportanceEnum,
+  KnowledgeKindEnum,
+  ObservationStatusViewSchema,
   ProposeActionEnum,
+  RevisionRefSchema,
   SensitivityEnum,
   StageEnum,
+  TagSchema,
+  ValidityStatusEnum,
 } from './entry.js';
 
 /** Hard architectural invariant: strictly 6 MCP tools, no 7th tool permitted. */
@@ -25,9 +33,50 @@ const IdempotencyKeySchema = z.string().min(1).max(128);
 
 /* ----------------------------- 1. context ----------------------------- */
 
+export const DomainPackRuleSchema = z.object({
+  pack_id: z.string().regex(/^[a-z0-9-]+$/),
+  domain: DomainSchema,
+  question: z.string().min(1).max(160),
+  purpose: z.string().min(1).max(200),
+  filter: z.object({
+    tags: z.array(TagSchema).max(5).optional(),
+    types: z.array(EntryTypeEnum).max(8).optional(),
+    importances: z.array(ImportanceEnum).max(3).optional(),
+    include_pending_confirmations: z.boolean().default(true),
+    max_items: z.number().int().min(1).max(30).default(15),
+    max_chars: z.number().int().min(200).max(8000).default(2400),
+  }),
+});
+export type DomainPackRule = z.infer<typeof DomainPackRuleSchema>;
+
+export const QuestionPackItemSchema = z.object({
+  category: z.enum(['decision', 'constraint', 'pending_confirmation']),
+  id: z.string().ulid(),
+  version: z.number().int().min(1).optional(),
+  revision: RevisionRefSchema.optional(),
+  stub_title: z.string(),
+  summary: z.string(),
+  visible_source_ids: z.array(z.string().ulid()).default([]),
+  confirmed: z.boolean().optional(),
+  execution_status: ExecutionStatusEnum.optional(),
+});
+export type QuestionPackItem = z.infer<typeof QuestionPackItemSchema>;
+
+export const QuestionPackOutputSchema = z.object({
+  pack_id: z.string().regex(/^[a-z0-9-]+$/),
+  domain: DomainSchema,
+  question: z.string(),
+  purpose: z.string(),
+  generated_at: z.string().datetime({ offset: true }),
+  truncated: z.boolean().default(false),
+  items: z.array(QuestionPackItemSchema),
+});
+export type QuestionPackOutput = z.infer<typeof QuestionPackOutputSchema>;
+
 export const ContextInputSchema = z.object({
   domain: DomainSchema.optional(),
   include_domain_pack: z.boolean().default(false),
+  pack_id: z.string().regex(/^[a-z0-9-]+$/).optional(),
 });
 export type ContextInput = z.infer<typeof ContextInputSchema>;
 
@@ -78,10 +127,12 @@ export const ContextOutputSchema = z.object({
       }),
     )
     .optional(),
+  question_pack: QuestionPackOutputSchema.optional(),
   steward_summary: z
     .object({
       unconsolidated_l1_count: z.number().int().min(0),
       pending_l2_stub_ids: z.array(z.string().ulid()),
+      review_observation_ids: z.array(z.string().ulid()).optional(),
     })
     .optional(),
   // 被预算排除的条目数；红线有遗漏时，调用方不得将热地图视为完整红线集合。
@@ -91,9 +142,10 @@ export const ContextOutputSchema = z.object({
     redlines: z.number().int().min(0),
     active_focus: z.number().int().min(0),
     pending_l2_stub_ids: z.number().int().min(0),
+    review_observation_ids: z.number().int().min(0).optional(),
   }).optional(),
 }).superRefine((data, ctx) => {
-  const { domain_pack: _domainPack, ...heatMap } = data;
+  const { domain_pack: _domainPack, question_pack: _questionPack, ...heatMap } = data;
   if (JSON.stringify(heatMap).length > 1500) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: '热地图序列化JSON不得超过1500个UTF-16代码单元（域包单独计量）' });
   }
@@ -102,53 +154,157 @@ export type ContextOutput = z.infer<typeof ContextOutputSchema>;
 
 /* ----------------------------- 2. search ------------------------------ */
 
-export const SearchInputSchema = z.object({
-  query: z.string().max(500),
-  domain: DomainSchema.optional(),
-  tag: z.string().trim().min(1).max(32).optional(),
-  types: z.array(EntryTypeEnum).max(8).optional(),
-  include_recent_captures: z.boolean().default(false),
-  unconsolidated_only: z.boolean().default(false),
-  limit: z.number().int().min(1).max(20).default(10),
+export const MatchedByChannelEnum = z.enum([
+  'fts_bm25',
+  'alias_exact',
+  'tag_exact',
+  'filter_scan',
+  'predecessor_guidance',
+  'observation_fallback',
+  'entity_one_hop',
+  'recent_capture',
+  'session_echo',
+]);
+export type MatchedByChannel = z.infer<typeof MatchedByChannelEnum>;
+
+export const SearchItemTraceSchema = z.object({
+  matched_by: z.array(MatchedByChannelEnum).min(1),
+  fts_rank: z.number().nullable(),
+  base_score: z.number(),
+  alias_bonus: z.number(),
+  hop_bonus: z.number().default(0),
+  stage_decay: z.number(),
+  final_score: z.number(),
 });
-export type SearchInput = z.infer<typeof SearchInputSchema>;
+export type SearchItemTrace = z.infer<typeof SearchItemTraceSchema>;
+
+export const SearchTraceSummarySchema = z.object({
+  as_of: z.string().datetime({ offset: true }),
+  returned_count: z.number().int().min(0),
+  total_visible_candidates: z.number().int().min(0),
+  limit: z.number().int().min(1),
+  truncated: z.boolean(),
+  truncation_reason: z.enum(['none', 'limit_reached']),
+});
+export type SearchTraceSummary = z.infer<typeof SearchTraceSummarySchema>;
+
+export const SearchInputSchema = z
+  .object({
+    query: z.string().max(500),
+    domain: DomainSchema.optional(),
+    tag: z.string().trim().min(1).max(32).optional(),
+    types: z.array(EntryTypeEnum).max(8).optional(),
+    include_recent_captures: z.boolean().default(false),
+    unconsolidated_only: z.boolean().default(false),
+    limit: z.number().int().min(1).max(20).default(10),
+    as_of: z.string().datetime({ offset: true }).optional(),
+    include_history: z.boolean().default(false),
+    occurred_after: z.string().datetime({ offset: true }).optional(),
+    occurred_before: z.string().datetime({ offset: true }).optional(),
+    trace: z.boolean().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.occurred_after !== undefined &&
+      data.occurred_before !== undefined &&
+      !(Date.parse(data.occurred_before) > Date.parse(data.occurred_after))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['occurred_before'],
+        message: 'occurred_before must be strictly after occurred_after',
+      });
+    }
+  });
+export type SearchInput = z.input<typeof SearchInputSchema>;
 
 export const SearchResultItemSchema = z.object({
   id: z.string().ulid(),
   source_kind: z.enum(['archived', 'capture', 'session_echo']),
   version: z.number().int().min(1).optional(),
   stage: StageEnum.optional(),
+  validity: ValidityStatusEnum.optional(),
+  revision: RevisionRefSchema.optional(),
+  superseded_by_id: z.string().ulid().optional(),
   sensitivity: SensitivityEnum,
   audience: AudienceEnum,
   domain: DomainSchema,
   type: EntryTypeEnum.optional(),
+  knowledge_kind: KnowledgeKindEnum.optional(),
+  speaker_id: z.string().optional(),
+  occurred_at: z.string().datetime({ offset: true }).optional(),
   stub_title: z.string(),
   snippet: z.string(),
   score: z.number(),
   locked_l2: z.boolean().default(false),
   tags: z.array(z.string()).default([]),
   related_entity_ids: z.array(z.string().ulid()).default([]),
+  decision_state: DecisionStateViewSchema.optional(),
+  observation_status: ObservationStatusViewSchema.optional(),
+  trace: SearchItemTraceSchema.optional(),
 });
 
 export const SearchOutputSchema = z.object({
   results: z.array(SearchResultItemSchema),
   total: z.number().int().min(0),
+  trace_summary: SearchTraceSummarySchema.optional(),
 });
 export type SearchOutput = z.infer<typeof SearchOutputSchema>;
 
 /* ------------------------------- 3. get ------------------------------- */
 
-export const GetInputSchema = z.object({
-  ids: z.array(z.string().ulid()).min(1).max(10),
-  ticket_id: z.string().ulid().optional(),
-});
+export const GetInputSchema = z
+  .object({
+    ids: z.array(z.string().ulid()).min(1).max(10),
+    ticket_id: z.string().ulid().optional(),
+    revisions: z.array(RevisionRefSchema).min(1).max(10).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.revisions !== undefined) {
+      if (data.ticket_id !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['ticket_id'],
+          message: 'revisions cannot be combined with ticket_id',
+        });
+      }
+      if (data.revisions.length !== data.ids.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['revisions'],
+          message: 'revisions must match ids length 1-to-1',
+        });
+      }
+      if (new Set(data.ids).size !== data.ids.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['ids'],
+          message: 'ids must not contain duplicates when revisions is provided',
+        });
+      }
+      data.revisions.forEach((rev, idx) => {
+        if (data.ids[idx] !== rev.entry_id) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['revisions', idx, 'entry_id'],
+            message: 'revisions[i].entry_id must equal ids[i]',
+          });
+        }
+      });
+    }
+  });
 export type GetInput = z.infer<typeof GetInputSchema>;
 
 export const GetEntryItemSchema = z.object({
   id: z.string().ulid(),
+  revision: RevisionRefSchema.optional(),
+  validity: ValidityStatusEnum.optional(),
+  superseded_by_id: z.string().ulid().optional(),
   frontmatter: EntryFrontmatterSchema,
   body: z.string().nullable(),
   locked_l2: z.boolean().default(false),
+  decision_state: DecisionStateViewSchema.optional(),
+  observation_status: ObservationStatusViewSchema.optional(),
   slice_entries: z
     .array(
       z.object({
@@ -178,6 +334,7 @@ export const CaptureInputSchema = z.object({
   kind: z.enum(['note', 'event']).default('note'),
   audience: AudienceEnum.optional(),
   sensitivity_hint: z.enum(['L1', 'L2']).optional(),
+  occurred_at: z.string().datetime({ offset: true }).optional(),
   idempotency_key: IdempotencyKeySchema,
 });
 export type CaptureInput = z.infer<typeof CaptureInputSchema>;

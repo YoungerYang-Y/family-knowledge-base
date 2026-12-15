@@ -1,17 +1,23 @@
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { fstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VaultKeyring } from '@fkb/crypto';
 import type { EntryFrontmatter } from '@fkb/schema';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CasAttachmentStore } from './cas-store.js';
 import { computeIdempotencyHmac, ControlDatabase } from './control-db.js';
 import { GitArchiveRepo, L2_STUB_BODY_PLACEHOLDER, parseEntryMarkdown, serializeEntryMarkdown } from './git-repo.js';
+import { withGitOutput } from './git-output.js';
 import { IndexDatabase } from './index-db.js';
 import { AuditStreamStore, CaptureStreamStore } from './jsonl-streams.js';
 import { ensureDataLayout } from './paths.js';
 import { rebuildIndex } from './reconcile.js';
 import { VaultL2Store } from './vault-store.js';
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...await importOriginal<typeof childProcess>(),
+}));
 
 const l1Entry: EntryFrontmatter = {
   id: '01J00000000000000000000004',
@@ -414,4 +420,214 @@ describe('@fkb/storage foundation', () => {
     expect(controlCheck.getState('last_reconciled_git_head')).toBe(stats.gitHead);
     controlCheck.close();
   });
+
+  it('P0-05: revertCommits rejects dirty repo before touching git and preserves uncommitted edits', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+    const sha1 = repo.commitEntry(l1Entry, '版本1正文', {
+      message: 'seed v1',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    const entryPath = join(paths.repoDir, 'entries', 'family', `${l1Entry.id}.md`);
+    const dirtyContent = `${readFileSync(entryPath, 'utf8')}\n# UNCOMMITTED_USER_EDIT`;
+    writeFileSync(entryPath, dirtyContent, 'utf8');
+
+    expect(() => repo.revertCommits([sha1])).toThrow('ERR_ARCHIVE_DIRTY');
+    expect(readFileSync(entryPath, 'utf8')).toContain('# UNCOMMITTED_USER_EDIT');
+  });
+
+  it('P1-04: normal archive commit message mentioning FKB-Reverts or git revert text never excludes valid commits', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+
+    const sha1 = repo.commitEntry({ ...l1Entry, version: 1 }, '初版正文 v1', {
+      message: 'create v1',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    const sha2 = repo.commitEntry({ ...l1Entry, version: 2 }, '改版正文 v2', {
+      message: `update summary\n\nFKB-Reverts: ${sha1}\nThis reverts commit ${sha1}.`,
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+
+    const surviving = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+    expect(surviving.map((v) => v.frontmatter.version)).toEqual([1, 2]);
+    expect(surviving.map((v) => v.commitSha)).toEqual([sha1, sha2]);
+
+    // Real rollback via revertCommits still excludes sha2
+    const rev = repo.revertCommits([sha2]);
+    expect(rev.revertedShas).toEqual([sha2]);
+    const afterRevert = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+    expect(afterRevert.map((v) => v.frontmatter.version)).toEqual([1]);
+  });
+
+  it.each(['===FKB_COMMIT_START===', '===FKB_COMMIT_BODY_END==='])(
+    'history preserves rollback trailers when the summary contains %s',
+    (marker) => {
+      const paths = ensureDataLayout(sandboxDir);
+      const repo = new GitArchiveRepo(paths.repoDir);
+      repo.init();
+      const opts = { actorUserId: 'u_admin', actorClientId: 'c_admin_daily' };
+      const sha1 = repo.commitEntry({ ...l1Entry, version: 1 }, '初版正文', {
+        ...opts, message: 'create v1',
+      });
+      const sha2 = repo.commitEntry({ ...l1Entry, version: 2 }, '撤回正文', {
+        ...opts, message: `合法摘要 ${marker}`,
+      });
+
+      const beforeRevert = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+      expect(beforeRevert.map((v) => v.commitSha)).toEqual([sha1, sha2]);
+      expect(repo.revertCommits([sha2]).revertedShas).toEqual([sha2]);
+      const afterRevert = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+      expect(afterRevert.map((v) => v.frontmatter.version)).toEqual([1]);
+      expect(afterRevert[0]?.commitSha).toBe(sha1);
+    },
+  );
+
+  it.each(['log', 'cat-file'])(
+    'history reads %s beyond the child-process capture budget without truncating revisions',
+    (command) => {
+      const paths = ensureDataLayout(sandboxDir);
+      const repo = new GitArchiveRepo(paths.repoDir);
+      repo.init();
+      const bodies = [1, 2, 3].map((version) => `版本 ${version}\n${'中文正文\n'.repeat(4000)}\n`);
+      const shas = bodies.map((body, index) => repo.commitEntry({ ...l1Entry, version: index + 1 }, body, {
+        message: `version ${index + 1}`,
+        actorUserId: 'u_admin',
+        actorClientId: 'c_admin_daily',
+      }));
+
+      // 只收紧进程边界的捕获预算，以小样本验证累计输出不会触发 maxBuffer。
+      const runGit = childProcess.execFileSync;
+      const captureLimit = vi.spyOn(childProcess, 'execFileSync').mockImplementation((file, args, options) =>
+        runGit(file, args, args?.includes(command) ? { ...options, maxBuffer: 512 } : options),
+      );
+      try {
+        const history = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+        expect(history.map((revision) => revision.frontmatter.version)).toEqual([1, 2, 3]);
+        expect(history.map((revision) => revision.commitSha)).toEqual(shas);
+        expect(history.map((revision) => revision.body)).toEqual(bodies);
+      } finally {
+        captureLimit.mockRestore();
+      }
+    },
+  );
+
+  it('history keeps multiline legacy commits and standard git revert compatibility', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+    const sha1 = repo.commitEntry({ ...l1Entry, version: 1 }, '初版正文', {
+      message: 'create v1', actorUserId: 'u_admin', actorClientId: 'c_admin_daily',
+    });
+    const path = join(paths.repoDir, 'entries', 'family', `${l1Entry.id}.md`);
+    const body = '\r\n  旧版正文\r\n\r\n';
+    writeFileSync(path, serializeEntryMarkdown({ ...l1Entry, version: 2 }, body));
+    withGitOutput(paths.repoDir, ['add', '--', path], () => undefined);
+    const message = `旧版多行摘要\n\n===FKB_COMMIT_START===\n${'旧日志正文'.repeat(15000)}\n===FKB_COMMIT_BODY_END===\n`;
+    withGitOutput(paths.repoDir, ['commit', '--quiet', '-F', '-'], () => undefined, message);
+    const sha2 = repo.getHeadSha()!;
+    const beforeRevert = repo.readSurvivingEntryHistory().get(l1Entry.id) ?? [];
+    expect(beforeRevert.map((revision) => revision.commitSha)).toEqual([sha1, sha2]);
+    expect(beforeRevert[1]?.body).toBe(body);
+
+    withGitOutput(paths.repoDir, ['revert', '--no-edit', sha2], () => undefined);
+    expect(repo.readSurvivingEntryHistory().get(l1Entry.id)?.map((revision) => revision.commitSha)).toEqual([sha1]);
+  });
+
+  it.each(['success', 'git failure', 'consumer failure'])(
+    'git transfer releases anonymous private files after %s',
+    (scenario) => {
+      const paths = ensureDataLayout(sandboxDir);
+      const repo = new GitArchiveRepo(paths.repoDir);
+      repo.init();
+      const descriptors = new Set<number>();
+      const runGit = childProcess.execFileSync;
+      const observeFiles = vi.spyOn(childProcess, 'execFileSync').mockImplementation((file, args, options) => {
+        if (Array.isArray(options?.stdio)) {
+          for (const fd of options.stdio.slice(0, 2)) {
+            if (typeof fd !== 'number') continue;
+            descriptors.add(fd);
+            expect(fstatSync(fd).nlink).toBe(0);
+            expect(fstatSync(fd).mode & 0o777).toBe(0o600);
+          }
+        }
+        return runGit(file, args, options);
+      });
+      try {
+        const readGit = () => withGitOutput(
+          paths.repoDir,
+          scenario === 'git failure' ? ['rev-parse', '--verify', 'refs/heads/not-present'] : ['hash-object', '--stdin'],
+          (output) => {
+            expect(output.readUntil(0x0a)?.toString()).toMatch(/^[0-9a-f]{40}$/);
+            if (scenario === 'consumer failure') throw new Error('consumer failure');
+            return 'read';
+          },
+          '隔离测试输入',
+        );
+        if (scenario === 'success') expect(readGit()).toBe('read');
+        else expect(readGit).toThrow();
+        expect(descriptors.size).toBe(2);
+        for (const fd of descriptors) expect(() => fstatSync(fd)).toThrow();
+      } finally {
+        observeFiles.mockRestore();
+      }
+    },
+  );
+
+  it('P1-11: IndexDatabase migrates legacy entry_relations without edge_origin cleanly', () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const legacy = new Database(paths.indexDbFile);
+    legacy.exec(`
+      CREATE TABLE entries_meta (
+        id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        supersedes_id TEXT,
+        stage TEXT NOT NULL,
+        sensitivity TEXT NOT NULL,
+        importance TEXT NOT NULL,
+        audience TEXT NOT NULL,
+        owner_id TEXT,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        type TEXT NOT NULL,
+        is_calibration INTEGER NOT NULL DEFAULT 0,
+        is_redline INTEGER NOT NULL DEFAULT 0,
+        redline_l1_summary TEXT,
+        domain TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        valid_from TEXT NOT NULL,
+        valid_until TEXT,
+        confidence TEXT NOT NULL,
+        stub_title TEXT NOT NULL,
+        aliases_json TEXT NOT NULL,
+        relations_json TEXT NOT NULL,
+        source_json TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        ext_json TEXT,
+        body_plain TEXT,
+        git_commit_sha TEXT NOT NULL
+      );
+      CREATE TABLE entry_relations (
+        entry_id TEXT NOT NULL REFERENCES entries_meta(id) ON DELETE CASCADE,
+        target_id TEXT NOT NULL,
+        PRIMARY KEY (entry_id, target_id)
+      );
+    `);
+    legacy.close();
+
+    const migrated = new IndexDatabase(paths.indexDbFile);
+    const relCols = (
+      migrated.db.prepare('PRAGMA table_info(entry_relations)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(relCols).toContain('edge_origin');
+    expect(relCols).toContain('rel_type');
+    migrated.close();
+  });
 });
+import * as childProcess from 'node:child_process';

@@ -39,10 +39,75 @@ export const ExceptionTypeEnum = z.enum([
   'HIGH_IMPORTANCE',
   'SENSITIVITY_FUSE',
   'DESTRUCTIVE',
+  'DECISION_CONFIRM',
   'QUOTA_CIRCUIT_BREAK',
   'DRY_RUN_AUTO',
 ]);
 export type ExceptionType = z.infer<typeof ExceptionTypeEnum>;
+
+export const KnowledgeKindEnum = z.enum([
+  'assertion',
+  'reference',
+  'suggestion',
+  'observation',
+]);
+export type KnowledgeKind = z.infer<typeof KnowledgeKindEnum>;
+
+export const RevisionRefSchema = z.object({
+  entry_id: z.string().ulid(),
+  version: z.number().int().min(1),
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type RevisionRef = z.infer<typeof RevisionRefSchema>;
+
+export const EvidenceRoleEnum = z.enum(['supports', 'contradicts']);
+export type EvidenceRole = z.infer<typeof EvidenceRoleEnum>;
+
+export const ObservationEvidenceItemSchema = z.object({
+  entry_id: z.string().ulid(),
+  version: z.number().int().min(1),
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/),
+  role: EvidenceRoleEnum,
+  // 归档时由服务端固定转述链，后续中间记录改版不能切断原始来源的删除传播。
+  ancestor_revisions: z.array(RevisionRefSchema).optional(),
+  verified_sources: z
+    .array(z.string().regex(/^(?:cap|entry):[a-zA-Z0-9_-]{1,64}$/))
+    .optional(),
+});
+export type ObservationEvidenceItem = z.infer<typeof ObservationEvidenceItemSchema>;
+
+export const ExecutionStatusEnum = z.enum([
+  'unknown',
+  'not_started',
+  'implemented',
+  'validated',
+]);
+export type ExecutionStatus = z.infer<typeof ExecutionStatusEnum>;
+
+export const ValidationScopeSchema = z.object({
+  environment: z.string().min(1).max(64),
+  coverage: z.string().min(1).max(160),
+});
+export type ValidationScope = z.infer<typeof ValidationScopeSchema>;
+
+export const RelationTypeEnum = z.enum([
+  'belongs_to',
+  'blocks',
+  'relates_to',
+  'derived_from',
+  'contradicts',
+]);
+export type RelationType = z.infer<typeof RelationTypeEnum>;
+
+export const ValidityStatusEnum = z.enum([
+  'effective',
+  'superseded',
+  'expired',
+  'not_yet_valid',
+  'deprecated',
+  'canceled',
+]);
+export type ValidityStatus = z.infer<typeof ValidityStatusEnum>;
 
 export const GoalExtSchema = z.object({
   horizon: z.enum(['short', 'mid', 'long']),
@@ -63,7 +128,43 @@ export const L3PointerExtSchema = z.object({
 });
 export type L3PointerExt = z.infer<typeof L3PointerExtSchema>;
 
-const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+export const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+
+export const DecisionGovernanceRecordSchema = z.object({
+  entry_id: z.string().ulid(),
+  revision: RevisionRefSchema,
+  confirmed_by: SafeActorIdSchema,
+  confirmed_at: z.string().datetime({ offset: true }),
+  execution_status: ExecutionStatusEnum.default('unknown'),
+  status_updated_by: SafeActorIdSchema.optional(),
+  status_updated_at: z.string().datetime({ offset: true }).optional(),
+  implementation_evidence: z.array(RevisionRefSchema).default([]),
+  validation_evidence: z.array(RevisionRefSchema).default([]),
+  validation_scope: ValidationScopeSchema.optional(),
+});
+export type DecisionGovernanceRecord = z.infer<typeof DecisionGovernanceRecordSchema>;
+
+export const DecisionStateViewSchema = z.object({
+  confirmed: z.boolean(),
+  confirmed_by: SafeActorIdSchema.optional(),
+  confirmed_at: z.string().datetime({ offset: true }).optional(),
+  confirmed_revision: RevisionRefSchema.optional(),
+  execution_status: ExecutionStatusEnum,
+  implementation_evidence: z.array(RevisionRefSchema).optional(),
+  validation_evidence: z.array(RevisionRefSchema).optional(),
+  validation_scope: ValidationScopeSchema.optional(),
+});
+export type DecisionStateView = z.infer<typeof DecisionStateViewSchema>;
+
+export const ObservationStatusViewSchema = z.object({
+  stale: z.boolean(),
+  contested: z.boolean(),
+  proof_count: z.number().int().min(0),
+  recheck_pending_captures: z.boolean().default(false),
+  active_support_ids: z.array(z.string().ulid()).default([]),
+  active_contradict_ids: z.array(z.string().ulid()).default([]),
+});
+export type ObservationStatusView = z.infer<typeof ObservationStatusViewSchema>;
 
 export const TagSchema = z
   .string()
@@ -85,14 +186,18 @@ const EntryFrontmatterBaseSchema = z.object({
   created_by: SafeActorIdSchema,
   updated_by: SafeActorIdSchema,
   type: EntryTypeEnum,
+  knowledge_kind: KnowledgeKindEnum.optional(),
+  speaker_id: SafeActorIdSchema.optional(),
   is_calibration: z.boolean().default(false),
   is_redline: z.boolean().default(false),
   redline_l1_summary: z.string().max(120).optional(),
   domain: z.string().regex(/^[a-z0-9-]+$/),
   scope: z.string().max(120).default('global'),
   recorded_at: z.string().datetime({ offset: true }),
+  occurred_at: z.string().datetime({ offset: true }).optional(),
   valid_from: z.string().datetime({ offset: true }),
   valid_until: z.string().datetime({ offset: true }).optional(),
+  deprecated_at: z.string().datetime({ offset: true }).optional(),
   source: z.object({
     user_id: SafeActorIdSchema,
     client_id: SafeActorIdSchema,
@@ -110,10 +215,14 @@ const EntryFrontmatterBaseSchema = z.object({
     .array(
       z.object({
         target_id: z.string().ulid(),
-        rel: z.enum(['belongs_to', 'blocks', 'relates_to', 'derived_from']),
+        rel: RelationTypeEnum,
       }),
     )
     .default([]),
+  evidence: z.array(ObservationEvidenceItemSchema).max(50).optional(),
+  derived_by: SafeActorIdSchema.optional(),
+  derived_at: z.string().datetime({ offset: true }).optional(),
+  origin_verified: z.boolean().optional(),
   attachments: z.array(z.string().regex(/^[a-f0-9]{64}$/)).default([]),
   stub_title: z.string().min(1).max(100),
   ext: z.record(z.unknown()).optional(),
@@ -147,6 +256,54 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
       path: ['stage'],
       message: 'redline entries cannot be frozen',
     });
+  }
+  if (data.valid_until !== undefined && !(Date.parse(data.valid_until) > Date.parse(data.valid_from))) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['valid_until'],
+      message: 'valid_until must be strictly after valid_from',
+    });
+  }
+  if (
+    data.type === 'decision' &&
+    (data.knowledge_kind === 'suggestion' ||
+      data.knowledge_kind === 'reference' ||
+      data.knowledge_kind === 'observation')
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['knowledge_kind'],
+      message: 'suggestion, reference, or observation cannot be typed as decision',
+    });
+  }
+  if (data.knowledge_kind === 'observation') {
+    if (data.sensitivity !== 'L1') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sensitivity'],
+        message: 'observations are restricted to L1 sensitivity',
+      });
+    }
+    const ev = data.evidence ?? [];
+    if (ev.length === 0 || !ev.some((item) => item.role === 'supports')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['evidence'],
+        message: 'observation must include at least one supports evidence item',
+      });
+    }
+    const seenIds = new Set<string>();
+    for (const item of ev) {
+      if (seenIds.has(item.entry_id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['evidence'],
+          message: 'duplicate or dual-role evidence entry_id is forbidden',
+        });
+        break;
+      }
+      seenIds.add(item.entry_id);
+    }
   }
 
   // Discriminated ext validation by sensitivity × type

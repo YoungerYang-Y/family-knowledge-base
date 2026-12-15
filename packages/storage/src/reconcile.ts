@@ -2,7 +2,7 @@ import { existsSync, renameSync, unlinkSync } from 'node:fs';
 import { recoverPublication } from './archive-publication.js';
 import { ControlDatabase } from './control-db.js';
 import { GitArchiveRepo } from './git-repo.js';
-import { IndexDatabase } from './index-db.js';
+import { IndexDatabase, nextFirstValidFrom } from './index-db.js';
 import { CaptureStreamStore } from './jsonl-streams.js';
 import { ensureDataLayout } from './paths.js';
 
@@ -46,6 +46,7 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
   let failed = false;
   try {
     const entryFiles = gitRepo.listEntryFiles();
+    const headEntries: Array<ReturnType<GitArchiveRepo['readEntryFile']>> = [];
     for (const relPath of entryFiles) {
       const parsed = gitRepo.readEntryFile(relPath);
       const previousPath = entryPathsById.get(parsed.frontmatter.id);
@@ -53,12 +54,57 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
         throw new Error(`ERR_DUPLICATE_ENTRY_ID: ${parsed.frontmatter.id} in ${previousPath} and ${relPath}`);
       }
       entryPathsById.set(parsed.frontmatter.id, relPath);
+      headEntries.push(parsed);
+    }
+
+    // Determine which entries are currently eligible for historical L1 indexing (INV-03/INV-08/P1-03)
+    const eligibleHistoryIds = new Set<string>(
+      headEntries
+        .filter((e) => e.frontmatter.sensitivity === 'L1' && e.frontmatter.stage !== 'deleted')
+        .map((e) => e.frontmatter.id),
+    );
+
+    // Replay surviving non-reverted Git history purely from Git trailers (INV-10)
+    const historyByEntry = gitRepo.readSurvivingEntryHistory();
+    const earliestValidFromById = new Map<string, string>();
+    for (const [entryId, versions] of historyByEntry.entries()) {
+      let previous: Parameters<typeof nextFirstValidFrom>[0];
+      for (const { frontmatter: fm } of versions) {
+        previous = {
+          stage: fm.stage, recorded_at: fm.recorded_at, deprecated_at: fm.deprecated_at ?? null,
+          first_valid_from: nextFirstValidFrom(previous, fm),
+        };
+      }
+      if (previous) earliestValidFromById.set(entryId, previous.first_valid_from);
+      if (!eligibleHistoryIds.has(entryId)) continue;
+      let seq = 0;
+      for (const ver of versions) {
+        if (ver.frontmatter.sensitivity !== 'L1' || ver.frontmatter.stage === 'deleted') continue;
+        seq++;
+        tmpIndexDb.upsertHistoryRevision(ver.frontmatter, ver.body, ver.commitSha, seq);
+      }
+    }
+
+    for (const parsed of headEntries) {
       const bodyPlain = parsed.frontmatter.sensitivity === 'L2' ? null : parsed.body;
-      tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha);
+      tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha, {
+        firstValidFrom: earliestValidFromById.get(parsed.frontmatter.id) ?? parsed.frontmatter.valid_from,
+      });
       for (const cid of parsed.frontmatter.source.capture_ids) {
         consolidatedCaptureIds.add(cid);
       }
       entriesIndexed++;
+    }
+
+    // Re-purge observation FTS rows (current & per-version historical) for any deleted/non-L1/missing source lineage (P1-05/P1-08)
+    tmpIndexDb.purgeInvalidatedObservationFts({ treatMissingAsInvalid: true });
+
+    // Rebuild decision governance & domain pack rules from repo/governance/ (INV-10)
+    for (const gov of gitRepo.listDecisionGovernanceFiles()) {
+      tmpIndexDb.upsertDecisionGovernance(gov);
+    }
+    for (const pack of gitRepo.listDomainPackFiles()) {
+      tmpIndexDb.upsertDomainPack(pack);
     }
 
     gitRepo.assertClean();
@@ -74,6 +120,7 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
         kind: cap.kind,
         content_l1: cap.content,
         recorded_at: cap.recorded_at,
+        occurred_at: cap.occurred_at ?? null,
         consolidated: consolidatedCaptureIds.has(cap.id) ? 1 : 0,
       });
       capturesIndexed++;

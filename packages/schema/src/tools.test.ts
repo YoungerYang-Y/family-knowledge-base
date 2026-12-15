@@ -111,4 +111,56 @@ describe('MCP 6-tool contracts & errors', () => {
       details: { rule: 'BANK_CARD_PAN' },
     });
   });
+
+  it('validates v1.2-v1.4 get revisions, search event range, and capture occurred_at', () => {
+    const id1 = '01J00000000000000000000001';
+    const id2 = '01J00000000000000000000002';
+    const hash = 'b'.repeat(64);
+    expect(
+      GetInputSchema.safeParse({
+        ids: [id1],
+        revisions: [{ entry_id: id1, version: 1, content_hash: hash }],
+      }).success,
+    ).toBe(true);
+    // Cannot mix revisions and ticket_id
+    expect(
+      GetInputSchema.safeParse({
+        ids: [id1],
+        ticket_id: id2,
+        revisions: [{ entry_id: id1, version: 1, content_hash: hash }],
+      }).success,
+    ).toBe(false);
+    // Duplicate ids or mismatched entry_id rejected
+    expect(
+      GetInputSchema.safeParse({
+        ids: [id1, id1],
+        revisions: [
+          { entry_id: id1, version: 1, content_hash: hash },
+          { entry_id: id1, version: 2, content_hash: hash },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      GetInputSchema.safeParse({
+        ids: [id1],
+        revisions: [{ entry_id: id2, version: 1, content_hash: hash }],
+      }).success,
+    ).toBe(false);
+
+    // Search occurred_before <= occurred_after rejected
+    expect(
+      SearchInputSchema.safeParse({
+        query: 'x',
+        occurred_after: '2026-12-14T10:00:00+08:00',
+        occurred_before: '2026-12-14T10:00:00+08:00',
+      }).success,
+    ).toBe(false);
+    expect(
+      SearchInputSchema.safeParse({
+        query: 'x',
+        occurred_after: '2026-12-14T10:00:00+08:00',
+        occurred_before: '2026-12-15T10:00:00+08:00',
+      }).success,
+    ).toBe(true);
+  });
 });

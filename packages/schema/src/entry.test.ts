@@ -94,4 +94,67 @@ describe('EntryFrontmatterSchema', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('enforces valid_until > valid_from, decision vs knowledge_kind, and observation evidence rules', () => {
+    // valid_until <= valid_from -> rejected
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        valid_until: baseEntry.valid_from,
+      }).success,
+    ).toBe(false);
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        valid_until: '2026-12-14T10:00:00+08:00',
+      }).success,
+    ).toBe(true);
+
+    // suggestion/reference/observation cannot be typed as decision
+    for (const kind of ['suggestion', 'reference', 'observation'] as const) {
+      expect(
+        EntryFrontmatterSchema.safeParse({
+          ...baseEntry,
+          type: 'decision',
+          knowledge_kind: kind,
+        }).success,
+      ).toBe(false);
+    }
+
+    const hash = 'a'.repeat(64);
+    const srcId = '01J00000000000000000000002';
+    // observation requires L1, >= 1 supports, and no duplicate/dual-role entry_id
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        knowledge_kind: 'observation',
+        evidence: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        sensitivity: 'L2',
+        knowledge_kind: 'observation',
+        evidence: [{ entry_id: srcId, version: 1, content_hash: hash, role: 'supports' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        knowledge_kind: 'observation',
+        evidence: [
+          { entry_id: srcId, version: 1, content_hash: hash, role: 'supports' },
+          { entry_id: srcId, version: 1, content_hash: hash, role: 'contradicts' },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        knowledge_kind: 'observation',
+        evidence: [{ entry_id: srcId, version: 1, content_hash: hash, role: 'supports' }],
+      }).success,
+    ).toBe(true);
+  });
 });
