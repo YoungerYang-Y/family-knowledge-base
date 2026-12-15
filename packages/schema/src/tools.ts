@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   AudienceEnum,
   DecisionStateViewSchema,
+  EntryFrontmatterReadSchema,
   EntryFrontmatterSchema,
   EntryTypeEnum,
   ExceptionTypeEnum,
@@ -11,9 +12,13 @@ import {
   ObservationStatusViewSchema,
   ProposeActionEnum,
   RevisionRefSchema,
+  SafeActorIdSchema,
   SensitivityEnum,
   StageEnum,
   TagSchema,
+  TodoPriorityEnum,
+  TodoQuadrantEnum,
+  TodoStatusEnum,
   ValidityStatusEnum,
 } from './entry.js';
 
@@ -40,7 +45,7 @@ export const DomainPackRuleSchema = z.object({
   purpose: z.string().min(1).max(200),
   filter: z.object({
     tags: z.array(TagSchema).max(5).optional(),
-    types: z.array(EntryTypeEnum).max(8).optional(),
+    types: z.array(EntryTypeEnum).max(EntryTypeEnum.options.length).optional(),
     importances: z.array(ImportanceEnum).max(3).optional(),
     include_pending_confirmations: z.boolean().default(true),
     max_items: z.number().int().min(1).max(30).default(15),
@@ -188,12 +193,43 @@ export const SearchTraceSummarySchema = z.object({
 });
 export type SearchTraceSummary = z.infer<typeof SearchTraceSummarySchema>;
 
+export const TodoMetaViewSchema = z.object({
+  status: TodoStatusEnum,
+  quadrant: TodoQuadrantEnum,
+  priority: TodoPriorityEnum,
+  project_id: z.string().ulid().optional(),
+  assignee_id: SafeActorIdSchema.optional(),
+  due_at: z.string().datetime({ offset: true }).optional(),
+  scheduled_at: z.string().datetime({ offset: true }).optional(),
+  completed_at: z.string().datetime({ offset: true }).optional(),
+  is_blocked: z.boolean(),
+});
+export type TodoMetaView = z.infer<typeof TodoMetaViewSchema>;
+
 export const SearchInputSchema = z
   .object({
     query: z.string().max(500),
     domain: DomainSchema.optional(),
     tag: TagSchema.optional(),
-    types: z.array(EntryTypeEnum).max(8).optional(),
+    types: z.array(EntryTypeEnum).max(EntryTypeEnum.options.length).optional(),
+    todo_statuses: z
+      .array(TodoStatusEnum)
+      .min(1)
+      .max(TodoStatusEnum.options.length)
+      .transform((arr) => Array.from(new Set(arr)))
+      .optional(),
+    todo_quadrants: z
+      .array(TodoQuadrantEnum)
+      .min(1)
+      .max(TodoQuadrantEnum.options.length)
+      .transform((arr) => Array.from(new Set(arr)))
+      .optional(),
+    project_id: z.string().ulid().optional(),
+    without_project: z.boolean().optional(),
+    assignee_id: SafeActorIdSchema.optional(),
+    unassigned: z.boolean().optional(),
+    due_after: z.string().datetime({ offset: true }).optional(),
+    due_before: z.string().datetime({ offset: true }).optional(),
     include_recent_captures: z.boolean().default(false),
     unconsolidated_only: z.boolean().default(false),
     limit: z.number().int().min(1).max(20).default(10),
@@ -213,6 +249,58 @@ export const SearchInputSchema = z
         code: z.ZodIssueCode.custom,
         path: ['occurred_before'],
         message: 'occurred_before must be strictly after occurred_after',
+      });
+    }
+    if (data.project_id !== undefined && data.without_project === true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['without_project'],
+        message: 'project_id and without_project are mutually exclusive',
+      });
+    }
+    if (data.assignee_id !== undefined && data.unassigned === true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['unassigned'],
+        message: 'assignee_id and unassigned are mutually exclusive',
+      });
+    }
+    if (
+      data.due_after !== undefined &&
+      data.due_before !== undefined &&
+      !(Date.parse(data.due_before) > Date.parse(data.due_after))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['due_before'],
+        message: 'due_before must be strictly after due_after',
+      });
+    }
+    const hasTodoSpecificFilter = Boolean(
+      data.todo_statuses?.length ||
+        data.todo_quadrants?.length ||
+        data.project_id !== undefined ||
+        data.without_project === true ||
+        data.assignee_id !== undefined ||
+        data.unassigned === true ||
+        data.due_after !== undefined ||
+        data.due_before !== undefined,
+    );
+    const isTodoOnlyTypes = Boolean(
+      data.types && data.types.length === 1 && data.types[0] === 'todo',
+    );
+    if (hasTodoSpecificFilter && data.types && !data.types.includes('todo')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['types'],
+        message: 'todo filters cannot be combined with types excluding "todo"',
+      });
+    }
+    if ((hasTodoSpecificFilter || isTodoOnlyTypes) && data.unconsolidated_only) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['unconsolidated_only'],
+        message: 'todo-scoped search cannot be combined with unconsolidated_only=true',
       });
     }
   });
@@ -241,6 +329,7 @@ export const SearchResultItemSchema = z.object({
   related_entity_ids: z.array(z.string().ulid()).default([]),
   decision_state: DecisionStateViewSchema.optional(),
   observation_status: ObservationStatusViewSchema.optional(),
+  todo_meta: TodoMetaViewSchema.optional(),
   trace: SearchItemTraceSchema.optional(),
 });
 
@@ -305,7 +394,7 @@ export const GetEntryItemSchema = z.object({
   revision: RevisionRefSchema.optional(),
   validity: ValidityStatusEnum.optional(),
   superseded_by_id: z.string().ulid().optional(),
-  frontmatter: EntryFrontmatterSchema,
+  frontmatter: EntryFrontmatterReadSchema,
   body: z.string().nullable(),
   locked_l2: z.boolean().default(false),
   decision_state: DecisionStateViewSchema.optional(),
@@ -404,6 +493,29 @@ export const ProposeInputSchema = z
           code: z.ZodIssueCode.custom,
           path: ['base_version'],
           message: `base_version is required for action "${data.action}"`,
+        });
+      }
+    }
+    if (data.frontmatter.type === 'todo') {
+      if (data.frontmatter.ext === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['frontmatter', 'ext'],
+          message: 'ext is required for todo proposals',
+        });
+      }
+      if (data.action === 'merge_entity') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['action'],
+          message: 'todo entries do not support merge_entity',
+        });
+      }
+      if (data.frontmatter.stage === 'deleted' || data.frontmatter.stage === 'superseded') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['frontmatter', 'stage'],
+          message: 'client cannot specify deleted or superseded stage for todo entries',
         });
       }
     }

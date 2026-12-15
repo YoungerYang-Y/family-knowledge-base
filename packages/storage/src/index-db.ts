@@ -1,14 +1,15 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type {
-  Audience,
-  DecisionGovernanceRecord,
-  DomainPackRule,
-  EntryFrontmatter,
-  ObservationEvidenceItem,
+import {
+  TodoExtSchema,
+  type Audience,
+  type DecisionGovernanceRecord,
+  type DomainPackRule,
+  type EntryFrontmatter,
+  type ObservationEvidenceItem,
 } from '@fkb/schema';
 import Database from 'better-sqlite3';
-import { computeEntryContentHash } from './content-hash.js';
+import { computeEntryContentHash, projectPublicFrontmatter } from './content-hash.js';
 import { buildSafeFtsMatchQuery, tokenizeForFtsIndex } from './fts-segmenter.js';
 
 /** 增量写入和 Git 回放共用。提前撤销的排期没有切断前版，重新启用时从新日期算起。 */
@@ -65,6 +66,19 @@ export interface EntryMetaRow {
   body_plain: string | null;
   content_hash: string;
   git_commit_sha: string;
+}
+
+export interface EntryTodoRow {
+  entry_id: string;
+  status: string;
+  quadrant: string;
+  priority: string;
+  project_id: string | null;
+  assignee_id: string | null;
+  due_at: number | null;
+  scheduled_at: number | null;
+  completed_at: number | null;
+  is_blocked: number;
 }
 
 export interface EntryHistoryRow {
@@ -167,6 +181,22 @@ CREATE TABLE IF NOT EXISTS entry_tags (
   PRIMARY KEY (entry_id, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag, entry_id);
+
+CREATE TABLE IF NOT EXISTS entry_todos (
+  entry_id TEXT PRIMARY KEY REFERENCES entries_meta(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  quadrant TEXT NOT NULL,
+  priority TEXT NOT NULL,
+  project_id TEXT,
+  assignee_id TEXT,
+  due_at INTEGER,
+  scheduled_at INTEGER,
+  completed_at INTEGER,
+  is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_entry_todos_board ON entry_todos(status, quadrant, due_at, entry_id);
+CREATE INDEX IF NOT EXISTS idx_entry_todos_assignee ON entry_todos(assignee_id, status, entry_id);
+CREATE INDEX IF NOT EXISTS idx_entry_todos_project ON entry_todos(project_id, status, entry_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
   id UNINDEXED,
@@ -450,15 +480,16 @@ export class IndexDatabase {
     gitCommitSha: string,
     opts?: { firstValidFrom?: string },
   ): void {
-    const isL2 = frontmatter.sensitivity === 'L2';
-    const isL1 = frontmatter.sensitivity === 'L1';
+    const pub = projectPublicFrontmatter(frontmatter);
+    const isL2 = pub.sensitivity === 'L2';
+    const isL1 = pub.sensitivity === 'L1';
     const safeBody = isL2 ? null : (bodyPlain ?? '');
-    const safeExtJson = isL2 ? null : frontmatter.ext ? JSON.stringify(frontmatter.ext) : null;
-    const contentHash = computeEntryContentHash(frontmatter, safeBody ?? '');
+    const safeExtJson = isL2 ? null : pub.ext ? JSON.stringify(pub.ext) : null;
+    const contentHash = computeEntryContentHash(pub, safeBody ?? '');
 
     const tx = this.db.transaction(() => {
       const firstValidFrom = opts?.firstValidFrom ??
-        nextFirstValidFrom(this.getEntryMeta(frontmatter.id) ?? undefined, frontmatter);
+        nextFirstValidFrom(this.getEntryMeta(pub.id) ?? undefined, pub);
 
       this.db
         .prepare(
@@ -539,60 +570,62 @@ export class IndexDatabase {
           valid_from: frontmatter.valid_from,
           valid_until: frontmatter.valid_until ?? null,
           deprecated_at: frontmatter.deprecated_at ?? null,
-          confidence: frontmatter.confidence,
-          stub_title: frontmatter.stub_title,
-          aliases_json: JSON.stringify(frontmatter.aliases),
-          tags_json: JSON.stringify(frontmatter.tags ?? []),
-          relations_json: JSON.stringify(frontmatter.relations),
-          evidence_json: JSON.stringify(frontmatter.evidence ?? []),
-          derived_by: frontmatter.derived_by ?? null,
-          derived_at: frontmatter.derived_at ?? null,
-          origin_verified: frontmatter.origin_verified ? 1 : 0,
-          source_json: JSON.stringify(frontmatter.source),
-          attachments_json: JSON.stringify(frontmatter.attachments),
+          confidence: pub.confidence,
+          stub_title: pub.stub_title,
+          aliases_json: JSON.stringify(pub.aliases),
+          tags_json: JSON.stringify(pub.tags ?? []),
+          relations_json: JSON.stringify(pub.relations),
+          evidence_json: JSON.stringify(pub.evidence ?? []),
+          derived_by: pub.derived_by ?? null,
+          derived_at: pub.derived_at ?? null,
+          origin_verified: pub.origin_verified ? 1 : 0,
+          source_json: JSON.stringify(pub.source),
+          attachments_json: JSON.stringify(pub.attachments),
           ext_json: safeExtJson,
           body_plain: safeBody,
           content_hash: contentHash,
           git_commit_sha: gitCommitSha,
         });
 
-      this.db.prepare('DELETE FROM entries_fts WHERE id = ?').run(frontmatter.id);
+      this.db.prepare('DELETE FROM entries_fts WHERE id = ?').run(pub.id);
 
-      this.db.prepare('DELETE FROM entry_relations WHERE entry_id = ?').run(frontmatter.id);
-      if (frontmatter.stage !== 'deleted') {
+      this.db.prepare('DELETE FROM entry_relations WHERE entry_id = ?').run(pub.id);
+      if (pub.stage !== 'deleted') {
         const insertRel = this.db.prepare(
           'INSERT OR IGNORE INTO entry_relations (entry_id, target_id, rel_type, edge_origin) VALUES (?, ?, ?, ?)',
         );
-        for (const rel of frontmatter.relations) {
-          insertRel.run(frontmatter.id, rel.target_id, rel.rel, 'relation');
+        for (const rel of pub.relations) {
+          insertRel.run(pub.id, rel.target_id, rel.rel, 'relation');
         }
-        if (frontmatter.stage !== 'deprecated' && frontmatter.evidence?.length) {
-          for (const ev of frontmatter.evidence) {
-            insertRel.run(frontmatter.id, ev.entry_id, ev.role, 'evidence');
+        if (pub.stage !== 'deprecated' && pub.evidence?.length) {
+          for (const ev of pub.evidence) {
+            insertRel.run(pub.id, ev.entry_id, ev.role, 'evidence');
           }
         }
       }
 
-      this.db.prepare('DELETE FROM entry_tags WHERE entry_id = ?').run(frontmatter.id);
-      const tags = frontmatter.tags ?? [];
+      this.db.prepare('DELETE FROM entry_tags WHERE entry_id = ?').run(pub.id);
+      const tags = pub.tags ?? [];
       if (tags.length) {
         const insertTag = this.db.prepare('INSERT OR IGNORE INTO entry_tags (entry_id, tag) VALUES (?, ?)');
-        for (const tag of tags) insertTag.run(frontmatter.id, tag);
+        for (const tag of tags) insertTag.run(pub.id, tag);
       }
+
+      this.syncEntryTodoProjection(pub);
 
       // Check whether an observation has any already-deleted or non-L1 ancestor in its evidence lineage
       const hasInvalidEvidenceSource =
-        frontmatter.knowledge_kind === 'observation' &&
-        Boolean(frontmatter.evidence?.length) &&
+        pub.knowledge_kind === 'observation' &&
+        Boolean(pub.evidence?.length) &&
         this.hasInvalidObservationLineage(
-          this.evidenceDependencyIds(frontmatter.evidence!),
+          this.evidenceDependencyIds(pub.evidence!),
           { treatMissingAsInvalid: false },
         );
 
       // Deleted/deprecated entries are purged from FTS5 (INV-08)
       if (
-        frontmatter.stage !== 'deleted' &&
-        frontmatter.stage !== 'deprecated' &&
+        pub.stage !== 'deleted' &&
+        pub.stage !== 'deprecated' &&
         !hasInvalidEvidenceSource
       ) {
         this.db
@@ -601,38 +634,98 @@ export class IndexDatabase {
              VALUES (?, ?, ?, ?, ?)`,
           )
           .run(
-            frontmatter.id,
-            tokenizeForFtsIndex(frontmatter.stub_title),
-            tokenizeForFtsIndex([...frontmatter.aliases, ...tags].join(' ')),
-            tokenizeForFtsIndex(frontmatter.domain),
+            pub.id,
+            tokenizeForFtsIndex(pub.stub_title),
+            tokenizeForFtsIndex([...pub.aliases, ...tags].join(' ')),
+            tokenizeForFtsIndex(pub.domain),
             isL2 ? '' : tokenizeForFtsIndex(safeBody ?? ''),
           );
       }
 
       // Historical index & INV-03 / INV-08 / P1-03 enforcement
-      if (!isL1 || frontmatter.stage === 'deleted') {
+      if (!isL1 || pub.stage === 'deleted') {
         const hadHist = Boolean(
-          this.db.prepare('SELECT 1 FROM entries_history WHERE entry_id = ? LIMIT 1').get(frontmatter.id),
+          this.db.prepare('SELECT 1 FROM entries_history WHERE entry_id = ? LIMIT 1').get(pub.id),
         );
-        this.db.prepare('DELETE FROM entries_history WHERE entry_id = ?').run(frontmatter.id);
-        this.db.prepare('DELETE FROM entries_history_fts WHERE entry_id = ?').run(frontmatter.id);
+        this.db.prepare('DELETE FROM entries_history WHERE entry_id = ?').run(pub.id);
+        this.db.prepare('DELETE FROM entries_history_fts WHERE entry_id = ?').run(pub.id);
         if (hadHist) {
           this.db.exec("INSERT INTO entries_fts(entries_fts) VALUES('optimize')");
           this.db.exec("INSERT INTO entries_history_fts(entries_history_fts) VALUES('optimize')");
         }
       } else if (!hasInvalidEvidenceSource) {
-        this.upsertHistoryRevision(frontmatter, safeBody ?? '', gitCommitSha);
+        this.upsertHistoryRevision(pub, safeBody ?? '', gitCommitSha);
       }
 
-      if (frontmatter.stage === 'deleted' || !isL1) {
+      if (pub.stage === 'deleted' || !isL1) {
         this.purgeInvalidatedObservationFts({ treatMissingAsInvalid: false });
       }
     });
 
     tx();
-    if ((isL2 || frontmatter.stage === 'deleted') && !this.db.inTransaction) {
+    if ((isL2 || pub.stage === 'deleted') && !this.db.inTransaction) {
       this.scrubDeletedPlaintext();
     }
+  }
+
+  /** 在线发布与索引重建共用：仅 L1 且处于 archived/frozen 的 todo 写入子表，其余一律显式清理。 */
+  private syncEntryTodoProjection(pub: EntryFrontmatter): void {
+    if (
+      pub.type === 'todo' &&
+      pub.sensitivity === 'L1' &&
+      (pub.stage === 'archived' || pub.stage === 'frozen') &&
+      pub.ext
+    ) {
+      const parsed = TodoExtSchema.safeParse(pub.ext);
+      if (parsed.success) {
+        const ext = parsed.data;
+        this.db
+          .prepare(
+            `INSERT INTO entry_todos (
+              entry_id, status, quadrant, priority, project_id, assignee_id,
+              due_at, scheduled_at, completed_at, is_blocked
+            ) VALUES (
+              @entry_id, @status, @quadrant, @priority, @project_id, @assignee_id,
+              @due_at, @scheduled_at, @completed_at, @is_blocked
+            )
+            ON CONFLICT(entry_id) DO UPDATE SET
+              status = excluded.status,
+              quadrant = excluded.quadrant,
+              priority = excluded.priority,
+              project_id = excluded.project_id,
+              assignee_id = excluded.assignee_id,
+              due_at = excluded.due_at,
+              scheduled_at = excluded.scheduled_at,
+              completed_at = excluded.completed_at,
+              is_blocked = excluded.is_blocked`,
+          )
+          .run({
+            entry_id: pub.id,
+            status: ext.status,
+            quadrant: ext.quadrant,
+            priority: ext.priority,
+            project_id: ext.project_id ?? null,
+            assignee_id: ext.assignee_id ?? null,
+            due_at: ext.due_at !== undefined ? Date.parse(ext.due_at) : null,
+            scheduled_at: ext.scheduled_at !== undefined ? Date.parse(ext.scheduled_at) : null,
+            completed_at: ext.completed_at !== undefined ? Date.parse(ext.completed_at) : null,
+            is_blocked: ext.blocked_reason ? 1 : 0,
+          });
+        return;
+      }
+    }
+    this.db.prepare('DELETE FROM entry_todos WHERE entry_id = ?').run(pub.id);
+  }
+
+  getEntryTodo(entryId: string): EntryTodoRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM entry_todos WHERE entry_id = ?')
+      .get(entryId) as EntryTodoRow | undefined;
+    return row ?? null;
+  }
+
+  listEntryTodos(): EntryTodoRow[] {
+    return this.db.prepare('SELECT * FROM entry_todos ORDER BY entry_id ASC').all() as EntryTodoRow[];
   }
 
   /** Physically scrubs deleted L1/FTS5 freelist pages from index.sqlite (INV-03/INV-08). */

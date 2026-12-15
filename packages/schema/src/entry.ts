@@ -21,8 +21,18 @@ export const EntryTypeEnum = z.enum([
   'project',
   'entity',
   'procedure',
+  'todo',
 ]);
 export type EntryType = z.infer<typeof EntryTypeEnum>;
+
+export const TodoStatusEnum = z.enum(['backlog', 'todo', 'doing', 'done', 'canceled']);
+export type TodoStatus = z.infer<typeof TodoStatusEnum>;
+
+export const TodoQuadrantEnum = z.enum(['q1', 'q2', 'q3', 'q4']);
+export type TodoQuadrant = z.infer<typeof TodoQuadrantEnum>;
+
+export const TodoPriorityEnum = z.enum(['high', 'medium', 'low']);
+export type TodoPriority = z.infer<typeof TodoPriorityEnum>;
 
 export const ProposeActionEnum = z.enum([
   'create',
@@ -129,6 +139,32 @@ export const L3PointerExtSchema = z.object({
 export type L3PointerExt = z.infer<typeof L3PointerExtSchema>;
 
 export const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+
+const TodoTimeSchema = z.string().datetime({ offset: true });
+
+export const TodoExtSchema = z
+  .object({
+    status: TodoStatusEnum,
+    quadrant: TodoQuadrantEnum,
+    priority: TodoPriorityEnum.default('medium'),
+    project_id: z.string().ulid().optional(),
+    assignee_id: SafeActorIdSchema.optional(),
+    due_at: TodoTimeSchema.optional(),
+    scheduled_at: TodoTimeSchema.optional(),
+    completed_at: TodoTimeSchema.optional(),
+    blocked_reason: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type TodoExt = z.infer<typeof TodoExtSchema>;
+
+/** 客户端写入契约：不含服务端托管的 completed_at。 */
+export const TodoExtWriteSchema = TodoExtSchema.omit({ completed_at: true }).strict();
+export type TodoExtWrite = z.infer<typeof TodoExtWriteSchema>;
+
+/** 跨成员读取视图：为不可信文本包装边界预留 blocked_reason 长度余量。 */
+export const TodoExtReadSchema = TodoExtSchema.extend({
+  blocked_reason: z.string().trim().min(1).max(360).optional(),
+}).strict();
 
 export const DecisionGovernanceRecordSchema = z.object({
   entry_id: z.string().ulid(),
@@ -308,7 +344,47 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
 
   // Discriminated ext validation by sensitivity × type
   // Note: L2 Git stubs omit ext (sealed in vault_l2), so ext is optional when sensitivity === 'L2'.
-  if (data.sensitivity === 'L3_POINTER') {
+  if (data.type === 'todo') {
+    if (data.sensitivity === 'L3_POINTER') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sensitivity'],
+        message: 'todo entries only support L1 or L2 sensitivity',
+      });
+    }
+    if (data.knowledge_kind !== undefined && data.knowledge_kind !== 'assertion') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['knowledge_kind'],
+        message: 'todo entries only accept assertion or omitted knowledge_kind',
+      });
+    }
+    if (data.valid_until !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['valid_until'],
+        message: 'todo entries must not use valid_until; use ext.due_at instead',
+      });
+    }
+    if (data.sensitivity !== 'L2' || data.ext !== undefined) {
+      const parsed = TodoExtSchema.safeParse(data.ext);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        }
+      } else if (
+        data.audience === 'private' &&
+        parsed.data.assignee_id !== undefined &&
+        parsed.data.assignee_id !== data.owner_id
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['ext', 'assignee_id'],
+          message: 'private todo assignee_id must match owner_id',
+        });
+      }
+    }
+  } else if (data.sensitivity === 'L3_POINTER') {
     const parsed = L3PointerExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
@@ -324,6 +400,9 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
     }
   }
 }).transform((data) => {
+  if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
+    return { ...data, ext: TodoExtSchema.parse(data.ext) };
+  }
   if (data.sensitivity === 'L3_POINTER') {
     return { ...data, ext: L3PointerExtSchema.parse(data.ext) };
   }
@@ -334,3 +413,46 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
 });
 
 export type EntryFrontmatter = z.infer<typeof EntryFrontmatterSchema>;
+
+/** 供 get 输出校验使用：允许跨成员读取时对 todo ext.blocked_reason 包裹不可信边界后的长度。 */
+export const EntryFrontmatterReadSchema = EntryFrontmatterBaseSchema.superRefine((data, ctx) => {
+  if (data.audience === 'private' && !data.owner_id) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['owner_id'], message: 'owner_id is required when audience is private' });
+  }
+  if (data.audience !== 'private' && data.owner_id !== undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['owner_id'], message: 'owner_id must be omitted unless audience is private' });
+  }
+  if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
+    const parsed = TodoExtReadSchema.safeParse(data.ext);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+      }
+    }
+  } else if (data.sensitivity === 'L3_POINTER') {
+    const parsed = L3PointerExtSchema.safeParse(data.ext);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+      }
+    }
+  } else if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
+    const parsed = GoalExtSchema.safeParse(data.ext);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+      }
+    }
+  }
+}).transform((data) => {
+  if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
+    return { ...data, ext: TodoExtReadSchema.parse(data.ext) };
+  }
+  if (data.sensitivity === 'L3_POINTER') {
+    return { ...data, ext: L3PointerExtSchema.parse(data.ext) };
+  }
+  if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
+    return { ...data, ext: GoalExtSchema.parse(data.ext) };
+  }
+  return data;
+});

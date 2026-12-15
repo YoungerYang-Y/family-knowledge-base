@@ -7,6 +7,8 @@ export interface SealedArchivedL2Payload {
   version: number;
   body: string;
   ext?: Record<string, unknown>;
+  stub_title?: string;
+  tags?: string[];
 }
 
 const SAFE_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;

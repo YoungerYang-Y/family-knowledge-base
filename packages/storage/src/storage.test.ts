@@ -629,5 +629,115 @@ describe('@fkb/storage foundation', () => {
     expect(relCols).toContain('rel_type');
     migrated.close();
   });
+
+  it('projects L1 todos into entry_todos, clears on soft-delete/L2, isolates L2 todo stubs, and rebuilds losslessly', async () => {
+    const paths = ensureDataLayout(sandboxDir);
+    const repo = new GitArchiveRepo(paths.repoDir);
+    repo.init();
+    const index = new IndexDatabase(paths.indexDbFile);
+
+    const todoId = '01J00000000000000000000901';
+    const l2TodoId = '01J00000000000000000000902';
+    const dueIso = '2026-12-20T18:00:00+08:00';
+    const l1Todo: EntryFrontmatter = {
+      ...l1Entry,
+      id: todoId,
+      type: 'todo',
+      tags: ['厨房', '待确认'],
+      stub_title: '确认橱柜尺寸',
+      ext: {
+        status: 'doing',
+        quadrant: 'q1',
+        priority: 'high',
+        project_id: '01J00000000000000000000013',
+        assignee_id: 'u_admin',
+        due_at: dueIso,
+        blocked_reason: '等设计师复尺',
+      },
+    };
+    const l2Todo: EntryFrontmatter = {
+      ...l1Entry,
+      id: l2TodoId,
+      type: 'todo',
+      sensitivity: 'L2',
+      tags: ['机密标签'],
+      stub_title: '房贷尾款 25 万支付',
+      ext: {
+        status: 'todo',
+        quadrant: 'q1',
+        priority: 'high',
+      },
+    };
+
+    const sha1 = repo.commitEntry(l1Todo, '核对台面高度', {
+      message: 'todo: create l1',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    index.upsertEntry(l1Todo, '核对台面高度', sha1);
+
+    const sha2 = repo.commitEntry(l2Todo, '银行转账 25 万', {
+      message: 'todo: create l2',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    index.upsertEntry(l2Todo, null, sha2);
+
+    const todoRow = index.getEntryTodo(todoId);
+    expect(todoRow).toMatchObject({
+      entry_id: todoId,
+      status: 'doing',
+      quadrant: 'q1',
+      priority: 'high',
+      project_id: '01J00000000000000000000013',
+      assignee_id: 'u_admin',
+      due_at: Date.parse(dueIso),
+      is_blocked: 1,
+    });
+
+    // L2 todo stub replaces title, clears tags, omits ext, and never writes entry_todos
+    expect(index.getEntryTodo(l2TodoId)).toBeNull();
+    const l2Meta = index.getEntryMeta(l2TodoId);
+    expect(l2Meta?.stub_title).toBe('[L2 受控待办]');
+    expect(l2Meta?.tags_json).toBe('[]');
+    expect(l2Meta?.ext_json).toBeNull();
+    const rawL2TodoMd = readFileSync(join(paths.repoDir, `entries/family/${l2TodoId}.md`), 'utf8');
+    expect(rawL2TodoMd).not.toContain('房贷尾款');
+    expect(rawL2TodoMd).not.toContain('机密标签');
+
+    // Soft-delete explicitly removes entry_todos even though entries_meta parent row remains
+    const deletedTodo: EntryFrontmatter = { ...l1Todo, version: 2, stage: 'deleted' };
+    index.upsertEntry(deletedTodo, '', 'sha-del');
+    expect(index.getEntryMeta(todoId)?.stage).toBe('deleted');
+    expect(index.getEntryTodo(todoId)).toBeNull();
+    index.close();
+
+    // Rebuild index from Git restores L1 todo row and keeps L2 todo absent
+    rmSync(paths.indexDbFile, { force: true });
+    rebuildIndex(sandboxDir);
+    const rebuilt = new IndexDatabase(paths.indexDbFile);
+    expect(rebuilt.getEntryTodo(todoId)?.due_at).toBe(Date.parse(dueIso));
+    expect(rebuilt.getEntryTodo(l2TodoId)).toBeNull();
+    expect(rebuilt.getEntryMeta(l2TodoId)?.stub_title).toBe('[L2 受控待办]');
+    rebuilt.close();
+
+    // VaultL2Store preserves optional stub_title & tags
+    const config = await VaultKeyring.initialize('todo-vault-passphrase');
+    const keyring = new VaultKeyring(config);
+    const vault = new VaultL2Store(paths.vaultL2Dir, keyring);
+    await vault.sealArchived({
+      id: l2TodoId,
+      version: 1,
+      stub_title: '房贷尾款 25 万支付',
+      tags: ['机密标签'],
+      body: '银行转账 25 万',
+      ext: { status: 'todo', quadrant: 'q1', priority: 'high' },
+    });
+    await keyring.unlock('todo-vault-passphrase');
+    const dec = await vault.unsealArchived(l2TodoId);
+    expect(dec.stub_title).toBe('房贷尾款 25 万支付');
+    expect(dec.tags).toEqual(['机密标签']);
+    keyring.lock();
+  });
 });
 import * as childProcess from 'node:child_process';

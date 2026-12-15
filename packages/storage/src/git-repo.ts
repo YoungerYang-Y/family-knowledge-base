@@ -19,7 +19,7 @@ import {
   type EntryFrontmatter,
 } from '@fkb/schema';
 import matter from 'gray-matter';
-import { computeEntryContentHash } from './content-hash.js';
+import { computeEntryContentHash, projectPublicFrontmatter } from './content-hash.js';
 import { withGitOutput } from './git-output.js';
 
 export const L2_STUB_BODY_PLACEHOLDER = '<!-- SEALED_IN_VAULT_L2 -->';
@@ -108,7 +108,7 @@ export function serializeEntryMarkdown(frontmatter: EntryFrontmatter, body: stri
   const validated = EntryFrontmatterSchema.parse(frontmatter);
   const isL2 = validated.sensitivity === 'L2';
   const serializableFm = stripUndefinedDeep(
-    isL2 ? { ...validated, ext: undefined } : validated,
+    projectPublicFrontmatter(validated),
   ) as Record<string, unknown>;
   const safeBody = isL2 ? L2_STUB_BODY_PLACEHOLDER : body;
   // 只让 gray-matter 生成头部，避免自动补尾换行或把正文中的 --- 解析为另一个头部。

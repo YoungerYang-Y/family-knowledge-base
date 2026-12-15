@@ -193,4 +193,76 @@ describe('MCP 6-tool contracts & errors', () => {
     expect(GetOutputSchema.safeParse(output([{ ...entry, body: '字'.repeat(4001 - baseSize) }])).success).toBe(false);
     expect(GetOutputSchema.safeParse(output([{ ...entry, body: null, body_truncated: true }])).success).toBe(true);
   });
+
+  it('validates v1.5 todo search filters, dynamic types max, and todo propose constraints', () => {
+    const parsedSearch = SearchInputSchema.parse({
+      query: '',
+      todo_statuses: ['todo', 'doing', 'todo'],
+      todo_quadrants: ['q1', 'q2', 'q1'],
+      types: ['fact', 'preference', 'decision', 'ledger', 'goal', 'project', 'entity', 'procedure', 'todo'],
+    });
+    expect(parsedSearch.todo_statuses).toEqual(['todo', 'doing']);
+    expect(parsedSearch.todo_quadrants).toEqual(['q1', 'q2']);
+
+    // Mutually exclusive project_id / without_project & assignee_id / unassigned
+    expect(
+      SearchInputSchema.safeParse({
+        query: '',
+        project_id: '01J00000000000000000000013',
+        without_project: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      SearchInputSchema.safeParse({
+        query: '',
+        assignee_id: 'u_admin',
+        unassigned: true,
+      }).success,
+    ).toBe(false);
+    // due_before <= due_after rejected
+    expect(
+      SearchInputSchema.safeParse({
+        query: '',
+        due_after: '2026-12-15T10:00:00+08:00',
+        due_before: '2026-12-15T10:00:00+08:00',
+      }).success,
+    ).toBe(false);
+    // Todo filters with types excluding todo or unconsolidated_only=true rejected
+    expect(
+      SearchInputSchema.safeParse({
+        query: '',
+        types: ['fact'],
+        todo_statuses: ['todo'],
+      }).success,
+    ).toBe(false);
+    expect(
+      SearchInputSchema.safeParse({
+        query: '',
+        types: ['todo'],
+        unconsolidated_only: true,
+      }).success,
+    ).toBe(false);
+
+    // Propose requires ext even for L2 todo, and rejects merge_entity / deleted / superseded
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'create',
+        frontmatter: { ...validFrontmatter, type: 'todo', sensitivity: 'L2' },
+        body: '敏感待办正文',
+        change_summary: '建敏感待办',
+        idempotency_key: 'todo-l2-no-ext',
+      }).success,
+    ).toBe(false);
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'merge_entity',
+        target_id: validFrontmatter.id,
+        base_version: 1,
+        frontmatter: { ...validFrontmatter, type: 'todo', ext: { status: 'todo', quadrant: 'q2' } },
+        body: 'x',
+        change_summary: '合并',
+        idempotency_key: 'todo-merge',
+      }).success,
+    ).toBe(false);
+  });
 });

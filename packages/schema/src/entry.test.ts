@@ -163,4 +163,76 @@ describe('EntryFrontmatterSchema', () => {
       }).success,
     ).toBe(true);
   });
+
+  it('validates v1.5 todo ext contract, private assignee, sensitivity, and L2 stub omission', () => {
+    const todoParsed = EntryFrontmatterSchema.parse({
+      ...baseEntry,
+      type: 'todo',
+      ext: { status: 'todo', quadrant: 'q2' },
+    });
+    expect(todoParsed.ext).toEqual({ status: 'todo', quadrant: 'q2', priority: 'medium' });
+
+    // L1 todo requires ext
+    expect(EntryFrontmatterSchema.safeParse({ ...baseEntry, type: 'todo' }).success).toBe(false);
+
+    // L2 Git stub may omit ext
+    expect(
+      EntryFrontmatterSchema.safeParse({ ...baseEntry, type: 'todo', sensitivity: 'L2' }).success,
+    ).toBe(true);
+
+    // L3_POINTER rejected for todo
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        type: 'todo',
+        sensitivity: 'L3_POINTER',
+        ext: {
+          asset_name: '护照',
+          holder_label: 'Evan',
+          masked_hint: '8821',
+          vault_pointer: '1Password://x',
+        },
+      }).success,
+    ).toBe(false);
+
+    // Private todo cannot assign to another user
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        type: 'todo',
+        audience: 'private',
+        owner_id: 'u_admin',
+        ext: { status: 'todo', quadrant: 'q1', assignee_id: 'u_member_01' },
+      }).success,
+    ).toBe(false);
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        type: 'todo',
+        audience: 'private',
+        owner_id: 'u_admin',
+        ext: { status: 'todo', quadrant: 'q1', assignee_id: 'u_admin' },
+      }).success,
+    ).toBe(true);
+
+    // Non-assertion knowledge_kind and valid_until rejected for todo
+    for (const kind of ['observation', 'suggestion', 'reference'] as const) {
+      expect(
+        EntryFrontmatterSchema.safeParse({
+          ...baseEntry,
+          type: 'todo',
+          knowledge_kind: kind,
+          ext: { status: 'todo', quadrant: 'q2' },
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      EntryFrontmatterSchema.safeParse({
+        ...baseEntry,
+        type: 'todo',
+        valid_until: '2026-12-20T10:00:00+08:00',
+        ext: { status: 'todo', quadrant: 'q2' },
+      }).success,
+    ).toBe(false);
+  });
 });
