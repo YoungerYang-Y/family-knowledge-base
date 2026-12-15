@@ -258,6 +258,8 @@ export const GetInputSchema = z
     ids: z.array(z.string().ulid()).min(1).max(10),
     ticket_id: z.string().ulid().optional(),
     revisions: z.array(RevisionRefSchema).min(1).max(10).optional(),
+    // 偏移仅针对每个实体当次可见的、按 ID 升序排列的切片。
+    slice_offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })
   .superRefine((data, ctx) => {
     if (data.revisions !== undefined) {
@@ -295,6 +297,9 @@ export const GetInputSchema = z
   });
 export type GetInput = z.infer<typeof GetInputSchema>;
 
+export const MAX_SLICE_ENTRIES = 8;
+export const MAX_SLICE_CHARS = 4000;
+
 export const GetEntryItemSchema = z.object({
   id: z.string().ulid(),
   revision: RevisionRefSchema.optional(),
@@ -315,9 +320,25 @@ export const GetEntryItemSchema = z.object({
         stub_title: z.string(),
         body: z.string().nullable(),
         locked_l2: z.boolean().default(false),
+        // 正文未内联时可用本条 ID 再调用 get；L2 仍需合法票据。
+        body_truncated: z.literal(true).optional(),
       }),
     )
+    .max(MAX_SLICE_ENTRIES)
+    .superRefine((entries, ctx) => {
+      if (JSON.stringify(entries).length > MAX_SLICE_CHARS) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `实体切片序列化JSON不得超过${MAX_SLICE_CHARS}个UTF-16代码单元` });
+      }
+    })
     .optional(),
+  slice_page: z.object({
+    offset: z.number().int().min(0),
+    total_visible: z.number().int().min(0),
+    returned_count: z.number().int().min(0).max(MAX_SLICE_ENTRIES),
+    truncated: z.boolean(),
+    has_more: z.boolean(),
+    next_offset: z.number().int().min(0).optional(),
+  }).optional(),
 });
 
 export const GetOutputSchema = z.object({

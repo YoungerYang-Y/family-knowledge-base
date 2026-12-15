@@ -4,6 +4,7 @@ import {
   CaptureInputSchema,
   ContextInputSchema,
   GetInputSchema,
+  GetOutputSchema,
   MCP_TOOL_NAMES,
   ProposeInputSchema,
   RequestAccessInputSchema,
@@ -162,5 +163,34 @@ describe('MCP 6-tool contracts & errors', () => {
         occurred_before: '2026-12-15T10:00:00+08:00',
       }).success,
     ).toBe(true);
+  });
+
+  it('实体切片偏移兼容旧输入，拒绝负数、小数与不安全整数', () => {
+    const ids = ['01J00000000000000000000001'];
+    expect(GetInputSchema.parse({ ids })).toEqual({ ids });
+    expect(GetInputSchema.parse({ ids, slice_offset: 8 }).slice_offset).toBe(8);
+    for (const slice_offset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity, '8']) {
+      expect(GetInputSchema.safeParse({ ids, slice_offset }).success).toBe(false);
+    }
+  });
+
+  it('实体切片输出保持旧响应兼容，并强制8条及序列化JSON的4000字符上限', () => {
+    const item = {
+      id: validFrontmatter.id, frontmatter: validFrontmatter, body: '实体正文', locked_l2: false,
+    };
+    const entry = {
+      id: validFrontmatter.id, version: 1, type: 'fact', sensitivity: 'L1', stub_title: '合成条目', body: '正文', locked_l2: false,
+    };
+    expect(GetOutputSchema.safeParse({ items: [item] }).success).toBe(true);
+    const output = (slice_entries: unknown[]) => ({ items: [{ ...item, slice_entries }] });
+    expect(GetOutputSchema.safeParse(output(Array.from({ length: 8 }, () => entry))).success).toBe(true);
+    expect(GetOutputSchema.safeParse(output(Array.from({ length: 9 }, () => entry))).success).toBe(false);
+    // 原文少于4000字，但 JSON 转义后已超限。
+    expect(GetOutputSchema.safeParse(output([{ ...entry, body: '"'.repeat(2000) }])).success).toBe(false);
+    expect(GetOutputSchema.safeParse(output([{ ...entry, body: '😀'.repeat(2000) }])).success).toBe(false);
+    const baseSize = JSON.stringify([{ ...entry, body: '' }]).length;
+    expect(GetOutputSchema.safeParse(output([{ ...entry, body: '字'.repeat(4000 - baseSize) }])).success).toBe(true);
+    expect(GetOutputSchema.safeParse(output([{ ...entry, body: '字'.repeat(4001 - baseSize) }])).success).toBe(false);
+    expect(GetOutputSchema.safeParse(output([{ ...entry, body: null, body_truncated: true }])).success).toBe(true);
   });
 });

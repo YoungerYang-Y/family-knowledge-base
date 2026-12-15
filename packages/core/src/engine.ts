@@ -64,6 +64,7 @@ import { isSuspectedL2 } from './l2-detector.js';
 import { evaluateObservationAtRead, verifyObservationProposal } from './observations.js';
 import { evaluateProposalRoute, type ExistingEntrySnapshot } from './rules-engine.js';
 import { SessionEchoCache } from './session-echo.js';
+import { completeEntitySlice, describeSlicePage, planEntitySlice } from './slice.js';
 import {
   createTimelineCache,
   evaluateDecisionState,
@@ -574,6 +575,7 @@ export class FkbCoreEngine {
     const ticket = input.ticket_id ? this.controlDb.getAccessTicket(input.ticket_id) : null;
     const allowed = new Set<string>(ticket ? JSON.parse(ticket.target_ids_json) : []);
     const targets = new Set(visibleRows.filter((r) => r.sensitivity === 'L2').map((r) => r.id));
+    const relatedL2Targets = new Set<string>();
 
     const relatedRows = this.indexDb.listRelatedEntries(entityIds, { edgeOrigin: 'relation' });
     preloadTimelineForRows(this.indexDb, timelineCache, relatedRows);
@@ -605,8 +607,14 @@ export class FkbCoreEngine {
       for (const id of new Set(relations.filter((r) => r.rel !== 'contradicts').map((r) => r.target_id))) {
         if (id === row.id || !related.has(id)) continue;
         related.get(id)!.push(row);
-        if (row.sensitivity === 'L2') targets.add(row.id);
+        if (row.sensitivity === 'L2') relatedL2Targets.add(row.id);
       }
+    }
+
+    const sliceOffset = input.slice_offset ?? 0;
+    const slicePlans = new Map([...related].map(([id, rows]) => [id, planEntitySlice(rows, sliceOffset, ctx.user.user_id)]));
+    for (const plan of slicePlans.values()) {
+      for (const row of plan.rows) if (row.sensitivity === 'L2') targets.add(row.id);
     }
 
     // 一整单只占用一次额度，直接读取和切片共用同一批解密结果。
@@ -636,6 +644,9 @@ export class FkbCoreEngine {
           result: `${success ? 'OK' : 'DECRYPT_FAILED'}:${input.ticket_id}`,
         });
       }
+    } else if (input.ticket_id && relatedL2Targets.size) {
+      // 页外 L2 也影响可见计数；先验票而不解密、不扣次，防止失效票据泄露计数。
+      this.validateTicketForTargets(ctx, input.ticket_id, [...relatedL2Targets]);
     }
 
     const bodyFor = (row: EntryMetaRow) =>
@@ -671,15 +682,8 @@ export class FkbCoreEngine {
       );
       const obsStatus = obsStatusById.get(row.id);
 
-      const slice = related.get(row.id)?.map((r) => ({
-        id: r.id,
-        version: r.version,
-        type: r.type as EntryFrontmatter['type'],
-        sensitivity: r.sensitivity as EntryFrontmatter['sensitivity'],
-        stub_title: r.stub_title,
-        body: bodyFor(r),
-        locked_l2: false,
-      }));
+      const slicePlan = slicePlans.get(row.id);
+      const slice = slicePlan ? completeEntitySlice(slicePlan, bodyFor) : undefined;
       return {
         id: row.id,
         ...(row.sensitivity === 'L1'
@@ -692,7 +696,10 @@ export class FkbCoreEngine {
         locked_l2: false,
         ...(decisionState ? { decision_state: decisionState } : {}),
         ...(obsStatus ? { observation_status: obsStatus } : {}),
-        ...(slice ? { slice_entries: slice } : {}),
+        ...(slice ? {
+          slice_entries: slice,
+          slice_page: describeSlicePage(slice, related.get(row.id)!.length, sliceOffset),
+        } : {}),
       };
     });
     return { items, missing_ids: missingIds };

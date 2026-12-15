@@ -34,8 +34,15 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 - 完整别名才获得别名加权。原查询与实体别名、标题或仅含实体名称的正文完全匹配，才沿可见的非反证关系补充最多 8 个不同邻居。普通正文提及、标签和问句回退不触发一跳。只在直接命中与引导候选之外补充，最终结果仍受 `limit` 约束。
 
 ### `get`
-- 入参：`{ ids: string[] /* <=10 */, ticket_id?: string, revisions?: RevisionRef[] }`
+- 入参：`{ ids: string[] /* <=10 */, ticket_id?: string, revisions?: RevisionRef[], slice_offset?: number }`
 - 行为：未传 `revisions` 时读取当前归档快照，仅为 `L1` 条目返回 `revision`，并附 `validity`、`decision_state`（按调用方权限动态核验执行/验证证据）与 `observation_status`（传递祖先链路中任一来源删除、失权或升为非 L1 时整条阻断至 `missing_ids`），实体切片按关系边及两端权限与时效动态过滤。传入 `revisions` 时须与 `ids` 一一对应且 ID 不重复，禁止与 `ticket_id` 混用（否则 `ERR_INVALID_ARGUMENT`）；仅返回当前与目标版本同为可见 L1 且哈希匹配的精确历史正文（不附实体切片），无权、失配、被撤回、已删或非 L1 统一返回 `missing_ids`、绝不回退最新正文。
+
+实体切片按可见条目 ID 升序分页。每个实体每页至多 8 条，`JSON.stringify(slice_entries).length` 上限 4000 个 UTF-16 单元，包含转义字符和完整的不可信文本包装。预算只计算关联切片，按 ID 直接读取的正文仍完整返回。
+
+- `slice_offset` 默认为 0，按当次可见集合计算。同一请求的多个实体分别应用相同偏移，精确历史读取忽略偏移且不返回切片。
+- `slice_page` 提供 `offset`、`total_visible`、`returned_count`、`truncated`、`has_more`。仅当 `has_more=true` 时，用 `next_offset` 作为下一次请求的 `slice_offset`。跨页期间记录有变动时，按 ID 去重或重新从第一页读取。
+- 单条正文无法内联时返回 `body:null` 和 `body_truncated:true`，用该条目 ID 单独读取。`truncated` 既可表示仍有下一页，也可表示本页存在未内联正文。
+- 无权限、无有效定向授权的 L2 不计入可见数量。每次请求只为实际读取的 L2 合并扣一次额度，后续翻页或单独读取仍须持有效票据。
 
 ### `capture`
 - 入参：`{ content: string, domain: string, kind: 'note' | 'event', audience?: Audience, sensitivity_hint?: 'L1' | 'L2', occurred_at?: string, idempotency_key: string }`
