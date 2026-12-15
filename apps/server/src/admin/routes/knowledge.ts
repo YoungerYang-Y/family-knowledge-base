@@ -1,6 +1,5 @@
 import {
   canAccessSpace,
-  getEffectiveVersionAt,
   rowToFrontmatterFromIndex,
   type FkbCoreEngine,
 } from '@fkb/core';
@@ -12,7 +11,7 @@ import {
   type Audience,
   type DomainPackRule,
 } from '@fkb/schema';
-import { generateUlid, type CaptureRecentRow, type ClientCredentialRow } from '@fkb/storage';
+import { generateUlid } from '@fkb/storage';
 import type { Hono } from 'hono';
 import {
   buildAdminAuthContext,
@@ -24,9 +23,11 @@ import {
   parseTagsInput,
   pickWritableFrontmatter,
   respondError,
+  respondFkbError,
   respondOrRedirect,
 } from '../helpers.js';
 import {
+  collectVisibleActiveProjects,
   filterAndPaginateCaptures,
   filterAndPaginateEntries,
   loadAuthorizedCaptures,
@@ -48,28 +49,20 @@ export function registerKnowledgeRoutes(
     const sessionUser = authTools.getSessionUser(c);
     return sessionUser ? buildUserAuthContext(sessionUser) : buildAdminAuthContext(engine);
   };
-  const loadClientLabels = (): Map<string, string> => {
-    const rows = engine.controlDb.db
-      .prepare(`SELECT client_id, label FROM client_credentials`)
-      .all() as Array<Pick<ClientCredentialRow, 'client_id' | 'label'>>;
-    return new Map(rows.map((r) => [r.client_id, r.label]));
-  };
+  const loadClientLabels = (): Map<string, string> =>
+    new Map(engine.controlDb.listClientCredentials().map((r) => [r.client_id, r.label]));
 
   /** 服务端真分页局部刷新：知识条目列表（严格先执行空间与观察可见性投影） */
   app.get('/partials/entries', (c) => {
     c.header('Cache-Control', 'no-store');
     const viewerCtx = resolveActorCtx(c);
     const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
-    const nowMs = engine.currentTime().getTime();
-    const visibleProjectTitles: Record<string, string> = {};
-    for (const row of visibleEntries) {
-      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
-        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
-        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
-          visibleProjectTitles[row.id] = eff.frontmatter.stub_title;
-        }
-      }
-    }
+    const { titleById: visibleProjectTitles } = collectVisibleActiveProjects(
+      engine,
+      viewerCtx,
+      visibleEntries,
+      timelineCache,
+    );
     const filter = parseEntryFilterQuery(c.req.query());
     const { items, meta } = filterAndPaginateEntries(visibleEntries, filter);
     const clientLabels = loadClientLabels();
@@ -85,21 +78,12 @@ export function registerKnowledgeRoutes(
     const viewerCtx = resolveActorCtx(c);
     const visibleCaptures = loadAuthorizedCaptures(engine, viewerCtx);
     const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
-    const nowMs = engine.currentTime().getTime();
-    const visibleProjects: Array<{ id: string; title: string; domain: string; audience: string }> = [];
-    for (const row of visibleEntries) {
-      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
-        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
-        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
-          visibleProjects.push({
-            id: row.id,
-            title: eff.frontmatter.stub_title,
-            domain: row.domain,
-            audience: row.audience,
-          });
-        }
-      }
-    }
+    const { projects: visibleProjects } = collectVisibleActiveProjects(
+      engine,
+      viewerCtx,
+      visibleEntries,
+      timelineCache,
+    );
     const filter = parseCaptureFilterQuery(c.req.query());
     const { items, meta } = filterAndPaginateCaptures(visibleCaptures, filter);
     const clientLabels = loadClientLabels();
@@ -134,20 +118,14 @@ export function registerKnowledgeRoutes(
           : `流水已记录（ID: ${res.capture_id}）`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
-      if (err instanceof FkbError) {
-        const status =
-          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
 
   app.post('/captures/:id/promote', async (c) => {
     const captureId = c.req.param('id');
-    const cap = engine.indexDb.db
-      .prepare('SELECT * FROM captures_recent WHERE id = ?')
-      .get(captureId) as CaptureRecentRow | undefined;
+    const cap = engine.indexDb.getCaptureRecent(captureId);
     if (!cap) {
       return respondError(c, { error: 'Capture not found' }, '未找到该流水记录', 404);
     }
@@ -252,11 +230,7 @@ export function registerKnowledgeRoutes(
             : `流水 ${captureId} 已提交归档提案 ${res.proposal_id}（待审批）`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
-      if (err instanceof FkbError) {
-        const status =
-          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
@@ -331,11 +305,7 @@ export function registerKnowledgeRoutes(
           : `条目提案 ${res.proposal_id} 已进入审批队列（${res.exception_type ?? '等待审批'}）`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
-      if (err instanceof FkbError) {
-        const status =
-          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN' ? 403 : 400;
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
@@ -403,15 +373,7 @@ export function registerKnowledgeRoutes(
           : `条目 ${entryId} 的${actionLabel}提案已提交审批（${res.proposal_id}）`;
       return respondOrRedirect(c, { ...res }, msg);
     } catch (err) {
-      if (err instanceof FkbError) {
-        const status =
-          err.code === 'ERR_SPACE_FORBIDDEN' || err.code === 'ERR_L3_RAW_FORBIDDEN'
-            ? 403
-            : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
-              ? 409
-              : 400;
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
@@ -476,15 +438,7 @@ export function registerKnowledgeRoutes(
           : `条目「${stubTitle}」的修改提案已提交审批（${res.proposal_id}）`;
       return respondOrRedirect(c, { ...res }, msg);
     } catch (err) {
-      if (err instanceof FkbError) {
-        const status =
-          err.code === 'ERR_L3_RAW_FORBIDDEN' || err.code === 'ERR_SPACE_FORBIDDEN'
-            ? 403
-            : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
-              ? 409
-              : 400;
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
@@ -562,9 +516,7 @@ export function registerKnowledgeRoutes(
       );
     } catch (err) {
       if (!(err instanceof FkbError)) throw err;
-      const status =
-        err.code === 'ERR_SPACE_FORBIDDEN' || err.code === 'ERR_L3_RAW_FORBIDDEN' ? 403 : 400;
-      return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
+      return respondFkbError(c, err);
     }
   });
 }

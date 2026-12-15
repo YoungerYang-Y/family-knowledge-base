@@ -1,6 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs';
 import type { FkbCoreEngine } from '@fkb/core';
-import type { EntryMetaRow } from '@fkb/storage';
 
 export type WebhookProvider = 'feishu' | 'wecom' | 'bark';
 
@@ -79,11 +78,10 @@ export function compactEligibleCaptureMonths(
     if (ageMonths < 12) continue;
 
     const records = engine.captureStore.readMonth(ym);
-    const getState = engine.indexDb.db.prepare('SELECT consolidated FROM captures_recent WHERE id = ?');
     let missingCount = 0;
     let hasPending = false;
     for (const record of records) {
-      const row = getState.get(record.id) as { consolidated: number } | undefined;
+      const row = engine.indexDb.getCaptureRecent(record.id);
       if (!row) missingCount++;
       else if (row.consolidated !== 1) hasPending = true;
     }
@@ -103,10 +101,7 @@ export function compactEligibleCaptureMonths(
 
     const res = engine.captureStore.compactMonthToTombstone(ym);
     if (res.compactedCount > 0) {
-      const deleteCapture = engine.indexDb.db.prepare('DELETE FROM captures_recent WHERE id = ? AND consolidated = 1');
-      engine.indexDb.db.transaction(() => {
-        for (const record of records) deleteCapture.run(record.id);
-      })();
+      engine.indexDb.deleteConsolidatedCaptures(records.map((r) => r.id));
       engine.auditStore.append({
         timestamp: now.toISOString(),
         actor_user_id: 'system',
@@ -159,11 +154,7 @@ export async function runMaintenancePatrol(
   }
 
   // 3. L3_POINTER expiry alerts
-  const pointers = engine.indexDb.db
-    .prepare(
-      `SELECT * FROM entries_meta WHERE sensitivity = 'L3_POINTER' AND stage = 'archived' AND ext_json IS NOT NULL`,
-    )
-    .all() as EntryMetaRow[];
+  const pointers = engine.indexDb.listActiveL3Pointers();
 
   for (const row of pointers) {
     const ext = JSON.parse(row.ext_json!) as {

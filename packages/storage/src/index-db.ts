@@ -1184,6 +1184,21 @@ export class IndexDatabase {
     return row ?? null;
   }
 
+  listNonDeletedEntries(orderBy: 'id_asc' | 'recorded_desc' = 'id_asc'): EntryMetaRow[] {
+    const orderClause = orderBy === 'recorded_desc' ? 'ORDER BY recorded_at DESC' : 'ORDER BY id ASC';
+    return this.db
+      .prepare(`SELECT * FROM entries_meta WHERE stage != 'deleted' ${orderClause}`)
+      .all() as EntryMetaRow[];
+  }
+
+  listActiveL3Pointers(): EntryMetaRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM entries_meta WHERE sensitivity = 'L3_POINTER' AND stage = 'archived' AND ext_json IS NOT NULL`,
+      )
+      .all() as EntryMetaRow[];
+  }
+
   searchFts(query: string, limit = 20): FtsSearchHit[] {
     const matchExpr = buildSafeFtsMatchQuery(query);
     if (!matchExpr) return [];
@@ -1238,6 +1253,24 @@ export class IndexDatabase {
       ? 'SELECT * FROM captures_recent WHERE consolidated = 0 ORDER BY recorded_at DESC'
       : 'SELECT * FROM captures_recent ORDER BY recorded_at DESC';
     return this.db.prepare(sql).all() as CaptureRecentRow[];
+  }
+
+  getCaptureRecent(id: string): CaptureRecentRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM captures_recent WHERE id = ?')
+      .get(id) as CaptureRecentRow | undefined;
+    return row ?? null;
+  }
+
+  deleteConsolidatedCaptures(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const stmt = this.db.prepare('DELETE FROM captures_recent WHERE id = ? AND consolidated = 1');
+    const tx = this.db.transaction((captureIds: readonly string[]) => {
+      for (const id of captureIds) {
+        stmt.run(id);
+      }
+    });
+    tx(ids);
   }
 
   close(): void {

@@ -350,10 +350,16 @@ describe('@fkb/server Step 3 integration', () => {
     expect(html).toContain('例外审批队列');
     expect(html).toContain('L2 访问票据放行台');
 
-    // Verify all inline <script> blocks in SSR HTML are syntactically valid JS
+    // Verify all inline <script> blocks in SSR Dashboard & Login HTML are syntactically valid JS
     const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g));
     expect(scriptMatches.length).toBeGreaterThan(0);
     for (const m of scriptMatches) {
+      expect(() => new Script(m[1] ?? '')).not.toThrow();
+    }
+    const loginHtml = await (await adminApp.request('/login')).text();
+    const loginScripts = Array.from(loginHtml.matchAll(/<script>([\s\S]*?)<\/script>/g));
+    expect(loginScripts.length).toBeGreaterThan(0);
+    for (const m of loginScripts) {
       expect(() => new Script(m[1] ?? '')).not.toThrow();
     }
 
@@ -821,8 +827,14 @@ describe('@fkb/server Step 3 integration', () => {
     expect(rotJson.bearer_token).toMatch(/^fkb_live_/);
 
     // 5. Ops reconcile & patrol + Dashboard HTML renders new visual overview & captures
+    // 故意清空内存持有的派生索引表，验证 POST /ops/reconcile 会安全重建并重新打开运行期 engine.indexDb 句柄
+    engine.indexDb.db.exec('DELETE FROM entries_meta');
+    expect(engine.indexDb.listNonDeletedEntries()).toHaveLength(0);
     const recRes = await adminApp.request('/ops/reconcile', { method: 'POST' });
     expect(recRes.status).toBe(200);
+    expect(
+      engine.indexDb.listNonDeletedEntries().some((e) => e.stub_title.includes('客厅加湿器滤芯型号')),
+    ).toBe(true);
     const patRes = await adminApp.request('/ops/patrol', { method: 'POST' });
     expect(patRes.status).toBe(200);
 

@@ -1,13 +1,22 @@
 import {
+  buildAdminUserAuthContext,
   canAccessSpace,
   evaluateObservationAtRead,
   getCachedEntryMeta,
+  parseJsonStringArray,
   rowToFrontmatterFromIndex,
   type AuthContext,
   type FkbCoreEngine,
   type TimelineCache,
 } from '@fkb/core';
-import { EntryFrontmatterSchema, type Audience, type EntryFrontmatter, type EntryType, type Importance } from '@fkb/schema';
+import {
+  EntryFrontmatterSchema,
+  FkbError,
+  type Audience,
+  type EntryFrontmatter,
+  type EntryType,
+  type Importance,
+} from '@fkb/schema';
 import type { EntryMetaRow, ProposalQueueRow, UserRow } from '@fkb/storage';
 import type { Context } from 'hono';
 
@@ -73,12 +82,7 @@ export function clampInt(raw: unknown, fallback: number, min: number, max: numbe
 
 /** 安全解析 JSON 字符串数组 */
 export function parseJsonArray(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
+  return parseJsonStringArray(raw);
 }
 
 /** 从条目 source_json 中提取来源客户端标识 */
@@ -178,24 +182,7 @@ export function formatBytes(bytes: number): string {
 
 /** 依据已登录用户构造管理面鉴权上下文 */
 export function buildUserAuthContext(user: UserRow): AuthContext {
-  const allowedWorkspaces = parseJsonArray(user.allowed_workspaces_json);
-  return {
-    user: {
-      user_id: user.user_id,
-      display_name: user.display_name,
-      role: user.role,
-      allowed_workspaces: allowedWorkspaces,
-      l2_arbiter_user_id: user.l2_arbiter_user_id,
-    },
-    client: {
-      client_id: 'admin-ui',
-      user_id: user.user_id,
-      label: 'Admin Console',
-      allowed_audiences: ['private', 'family', 'workspace'],
-      workspace_whitelist: null,
-      can_curate: false,
-    },
-  };
+  return buildAdminUserAuthContext(user);
 }
 
 /** 管理面与 MCP 共用观察读取阻断规则；过期或争议本身不影响人工复核。 */
@@ -239,35 +226,47 @@ export function canReadAdminProposalContent(
   }
 }
 
-/** 从提案持久化的脱敏空间列或 L1 明文载荷中提取目标空间，供管理面执行空间隔离 (P0-02) */
-export function parseProposalTargetSpace(
-  prop: ProposalQueueRow,
-): { audience: Audience; owner_id?: string; domain: string } | null {
-  if (prop.target_audience && prop.target_domain) {
-    if (prop.target_audience === 'private' && !prop.target_owner_id) {
-      return null;
-    }
-    return {
-      audience: prop.target_audience,
-      ...(prop.target_owner_id ? { owner_id: prop.target_owner_id } : {}),
-      domain: prop.target_domain,
-    };
+/** 兼容读取 JSON 或表单请求载荷 */
+export async function readJsonOrFormBody(c: Context): Promise<Record<string, unknown>> {
+  const ct = (c.req.header('content-type') ?? '').toLowerCase();
+  if (ct.includes('application/json')) {
+    const parsed = await c.req.json();
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
   }
-  if (!prop.payload_ref.endsWith('.sealed')) {
-    try {
-      const parsed = JSON.parse(prop.payload_ref) as {
-        frontmatter?: { audience?: Audience; owner_id?: string; domain?: string };
-      };
-      const fm = parsed.frontmatter;
-      if (fm?.audience && fm.domain) {
-        if (fm.audience === 'private' && !fm.owner_id) return null;
-        return { audience: fm.audience, owner_id: fm.owner_id, domain: fm.domain };
-      }
-    } catch {
-      return null;
-    }
+  const parsed = await c.req.parseBody();
+  return parsed as Record<string, unknown>;
+}
+
+/** 统一将内核 FkbError 映射为管理面 HTTP 状态码 */
+export function mapFkbErrorStatus(err: FkbError): 400 | 401 | 403 | 404 | 409 | 423 | 429 {
+  switch (err.code) {
+    case 'ERR_UNAUTHORIZED':
+      return 401;
+    case 'ERR_SPACE_FORBIDDEN':
+    case 'ERR_L3_RAW_FORBIDDEN':
+      return 403;
+    case 'ERR_NOT_FOUND':
+      return 404;
+    case 'ERR_OPTIMISTIC_LOCK_CONFLICT':
+    case 'ERR_IDEMPOTENCY_CONFLICT':
+      return 409;
+    case 'ERR_VAULT_LOCKED':
+      return 423;
+    case 'ERR_QUOTA_EXCEEDED':
+      return 429;
+    default:
+      return 400;
   }
-  return null;
+}
+
+/** 统一处理并响应 FkbError（浏览器表单走 303 错误提示，API 返回对应状态码 JSON） */
+export function respondFkbError(c: Context, err: FkbError, customMessage?: string) {
+  return respondError(
+    c,
+    err.toPayload(),
+    customMessage ?? `${err.code}: ${err.message}`,
+    mapFkbErrorStatus(err),
+  );
 }
 
 /**
@@ -309,9 +308,7 @@ export function pickWritableFrontmatter(
 /** 构造管理控制台专用的管理员鉴权上下文 */
 export function buildAdminAuthContext(engine: FkbCoreEngine): AuthContext {
   const adminUser =
-    (engine.controlDb.db
-      .prepare(`SELECT * FROM users WHERE role = 'admin' AND status = 'ACTIVE' ORDER BY created_at ASC LIMIT 1`)
-      .get() as UserRow | undefined) ??
+    engine.controlDb.getFirstActiveAdmin() ??
     ({
       user_id: 'u_admin',
       display_name: 'Admin',
@@ -322,24 +319,7 @@ export function buildAdminAuthContext(engine: FkbCoreEngine): AuthContext {
       created_at: new Date().toISOString(),
     } satisfies UserRow);
 
-  const allowedWorkspaces = parseJsonArray(adminUser.allowed_workspaces_json);
-  return {
-    user: {
-      user_id: adminUser.user_id,
-      display_name: adminUser.display_name,
-      role: 'admin',
-      allowed_workspaces: allowedWorkspaces.length ? allowedWorkspaces : ['coding'],
-      l2_arbiter_user_id: adminUser.l2_arbiter_user_id,
-    },
-    client: {
-      client_id: 'admin-ui',
-      user_id: adminUser.user_id,
-      label: 'Admin Console',
-      allowed_audiences: ['private', 'family', 'workspace'],
-      workspace_whitelist: null,
-      can_curate: false,
-    },
-  };
+  return buildAdminUserAuthContext(adminUser, { fallbackWorkspaces: ['coding'] });
 }
 
 /** 成功响应：浏览器表单走 303 重定向，API 请求返回 JSON */

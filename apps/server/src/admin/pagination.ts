@@ -1,13 +1,22 @@
 import {
   canAccessSpace,
   createTimelineCache,
+  getEffectiveVersionAt,
   type AuthContext,
   type FkbCoreEngine,
   type TimelineCache,
 } from '@fkb/core';
+import type { Audience } from '@fkb/schema';
 import type { CaptureRecentRow, EntryMetaRow } from '@fkb/storage';
 import { canReadAdminEntry, parseJsonArray, parseSourceClientId } from './helpers.js';
 import type { CaptureFilterQuery, EntryFilterQuery, ServerPageMeta } from './types.js';
+
+export interface VisibleActiveProject {
+  id: string;
+  title: string;
+  domain: string;
+  audience: Audience;
+}
 
 export const ENTRY_PAGE_SIZES = [15, 30, 50, 100] as const;
 export const CAPTURE_PAGE_SIZES = [12, 25, 50, 100] as const;
@@ -22,18 +31,74 @@ function parsePositivePage(raw: string | undefined): number {
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
 }
 
+/** 通用服务端分页切片计算，供条目、流水与待办看板共用 */
+export function paginateList<T>(
+  list: readonly T[],
+  totalItems: number,
+  requestedPage: number,
+  size: number,
+): { items: T[]; meta: ServerPageMeta } {
+  const matchedCount = list.length;
+  const totalPages = Math.max(1, Math.ceil(matchedCount / size));
+  const page = Math.min(Math.max(1, requestedPage), totalPages);
+  const start = (page - 1) * size;
+  return {
+    items: list.slice(start, start + size),
+    meta: {
+      totalItems,
+      matchedCount,
+      page,
+      size,
+      totalPages,
+    },
+  };
+}
+
 /** 先完成空间与观察可见性投影，再供统计、筛选与分页复用（INV-04 / P0-01） */
 export function loadAuthorizedEntries(
   engine: FkbCoreEngine,
   viewerCtx: AuthContext,
   sharedCache?: TimelineCache,
-): { entries: EntryMetaRow[]; timelineCache: TimelineCache } {
-  const rows = engine.indexDb.db
-    .prepare(`SELECT * FROM entries_meta WHERE stage != 'deleted' ORDER BY recorded_at DESC`)
-    .all() as EntryMetaRow[];
-  const timelineCache = sharedCache ?? createTimelineCache(engine.indexDb, true, rows);
-  const entries = rows.filter((e) => canReadAdminEntry(engine, viewerCtx, e, timelineCache));
-  return { entries, timelineCache };
+): { entries: EntryMetaRow[]; allRows: EntryMetaRow[]; timelineCache: TimelineCache } {
+  const allRows = engine.indexDb.listNonDeletedEntries('recorded_desc');
+  const timelineCache = sharedCache ?? createTimelineCache(engine.indexDb, true, allRows);
+  const entries = allRows.filter((e) => canReadAdminEntry(engine, viewerCtx, e, timelineCache));
+  return { entries, allRows, timelineCache };
+}
+
+/** 统一投影当前时点对调用方可见、已归档且 L1 有效的项目清单与标题映射 */
+export function collectVisibleActiveProjects(
+  engine: FkbCoreEngine,
+  viewerCtx: AuthContext,
+  rows: readonly EntryMetaRow[],
+  timelineCache: TimelineCache,
+): { projects: VisibleActiveProject[]; titleById: Record<string, string> } {
+  const nowMs = engine.currentTime().getTime();
+  const projects: VisibleActiveProject[] = [];
+  const titleById: Record<string, string> = {};
+  for (const row of rows) {
+    if (row.type !== 'project' || row.sensitivity !== 'L1' || row.stage !== 'archived') continue;
+    if (
+      !canAccessSpace(viewerCtx, {
+        audience: row.audience as Audience,
+        owner_id: row.owner_id ?? undefined,
+        domain: row.domain,
+      })
+    ) {
+      continue;
+    }
+    const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
+    if (!eff || eff.frontmatter.type !== 'project' || eff.frontmatter.sensitivity !== 'L1') continue;
+    projects.push({
+      id: row.id,
+      title: eff.frontmatter.stub_title,
+      domain: row.domain,
+      audience: row.audience as Audience,
+    });
+    titleById[row.id] = eff.frontmatter.stub_title;
+  }
+  projects.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  return { projects, titleById };
 }
 
 /** 加载调用方空间内可见的全部日常流水 */
@@ -41,9 +106,7 @@ export function loadAuthorizedCaptures(
   engine: FkbCoreEngine,
   viewerCtx: AuthContext,
 ): CaptureRecentRow[] {
-  const rows = engine.indexDb.db
-    .prepare(`SELECT * FROM captures_recent ORDER BY recorded_at DESC`)
-    .all() as CaptureRecentRow[];
+  const rows = engine.indexDb.listRecentCaptures(false);
   return rows.filter((cap) =>
     canAccessSpace(viewerCtx, {
       audience: cap.audience,
@@ -106,23 +169,7 @@ export function filterAndPaginateEntries(
       })
     : visibleEntries;
 
-  const totalItems = visibleEntries.length;
-  const matchedCount = matched.length;
-  const totalPages = Math.max(1, Math.ceil(matchedCount / filter.size));
-  const page = Math.min(Math.max(1, filter.page), totalPages);
-  const start = (page - 1) * filter.size;
-  const items = matched.slice(start, start + filter.size);
-
-  return {
-    items,
-    meta: {
-      totalItems,
-      matchedCount,
-      page,
-      size: filter.size,
-      totalPages,
-    },
-  };
+  return paginateList(matched, visibleEntries.length, filter.page, filter.size);
 }
 
 /** 解析日常流水筛选与分页 URL 查询参数 */
@@ -167,21 +214,5 @@ export function filterAndPaginateCaptures(
       })
     : visibleCaptures;
 
-  const totalItems = visibleCaptures.length;
-  const matchedCount = matched.length;
-  const totalPages = Math.max(1, Math.ceil(matchedCount / filter.size));
-  const page = Math.min(Math.max(1, filter.page), totalPages);
-  const start = (page - 1) * filter.size;
-  const items = matched.slice(start, start + filter.size);
-
-  return {
-    items,
-    meta: {
-      totalItems,
-      matchedCount,
-      page,
-      size: filter.size,
-      totalPages,
-    },
-  };
+  return paginateList(matched, visibleCaptures.length, filter.page, filter.size);
 }

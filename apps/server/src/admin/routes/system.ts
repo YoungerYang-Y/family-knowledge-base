@@ -1,6 +1,5 @@
 import type { FkbCoreEngine } from '@fkb/core';
 import { SafeActorIdSchema, type Audience } from '@fkb/schema';
-import { rebuildIndex, type ClientCredentialRow } from '@fkb/storage';
 import type { Hono } from 'hono';
 import { generateBearerToken, hashBearerToken } from '../../auth-gateway.js';
 import { runMaintenancePatrol } from '../../patrol.js';
@@ -152,15 +151,9 @@ export function registerSystemRoutes(
     const userId = c.req.param('userId');
     const body = await c.req.parseBody();
     const nextStatus = body['status'] === 'DISABLED' ? 'DISABLED' : 'ACTIVE';
-    const user = engine.controlDb.db
-      .prepare('SELECT user_id FROM users WHERE user_id = ?')
-      .get(userId) as { user_id: string } | undefined;
-    if (!user) {
+    if (!engine.controlDb.setUserStatus(userId, nextStatus)) {
       return respondError(c, { error: 'User not found' }, '成员不存在', 404);
     }
-    engine.controlDb.db
-      .prepare('UPDATE users SET status = ? WHERE user_id = ?')
-      .run(nextStatus, userId);
     return respondOrRedirect(
       c,
       { user_id: userId, status: nextStatus },
@@ -260,16 +253,12 @@ export function registerSystemRoutes(
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
     const clientId = c.req.param('clientId');
-    const existing = engine.controlDb.db
-      .prepare('SELECT * FROM client_credentials WHERE client_id = ?')
-      .get(clientId) as ClientCredentialRow | undefined;
+    const existing = engine.controlDb.getClientCredential(clientId);
     if (!existing) {
       return respondError(c, { error: 'Credential not found' }, '凭证不存在', 404);
     }
     const rawToken = generateBearerToken();
-    engine.controlDb.db
-      .prepare('UPDATE client_credentials SET secret_hash = ?, revoked_at = NULL WHERE client_id = ?')
-      .run(hashBearerToken(rawToken), clientId);
+    engine.controlDb.rotateClientCredentialSecret(clientId, hashBearerToken(rawToken));
     return respondOrRedirect(
       c,
       { client_id: clientId, bearer_token: rawToken },
@@ -283,9 +272,7 @@ export function registerSystemRoutes(
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
     const clientId = c.req.param('clientId');
-    engine.controlDb.db
-      .prepare('UPDATE client_credentials SET revoked_at = ? WHERE client_id = ?')
-      .run(new Date().toISOString(), clientId);
+    engine.controlDb.revokeClientCredential(clientId, new Date().toISOString());
     return respondOrRedirect(
       c,
       { status: 'REVOKED', client_id: clientId },
@@ -308,7 +295,7 @@ export function registerSystemRoutes(
   app.post('/ops/reconcile', (c) => {
     const denied = denyIfNotAdmin(c);
     if (denied) return denied;
-    const res = rebuildIndex(engine.paths.root);
+    const res = engine.reconcileIndex();
     return respondOrRedirect(
       c,
       { status: 'RECONCILED', ...res },

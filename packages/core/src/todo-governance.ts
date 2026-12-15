@@ -9,7 +9,7 @@ import {
   type TodoQuadrant,
 } from '@fkb/schema';
 import type { ControlDatabase, EntryMetaRow, IndexDatabase, UserRow } from '@fkb/storage';
-import { canAccessSpace, type AuthContext } from './authz.js';
+import { canAccessSpace, parseJsonStringArray, type AuthContext } from './authz.js';
 import { getCachedEntryMeta, getEffectiveVersionAt, type TimelineCache } from './temporal.js';
 
 export const TODO_FREEZE_MIN_AGE_MS = 90 * 24 * 60 * 60 * 1000;
@@ -71,12 +71,7 @@ export function buildTodoBoardSortKey(
 }
 
 export function parseUserWorkspaces(raw: string): string[] {
-  try {
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.map(String) : [];
-  } catch {
-    return [];
-  }
+  return parseJsonStringArray(raw);
 }
 
 export function isEligibleTodoAssignee(

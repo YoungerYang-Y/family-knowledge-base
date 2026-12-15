@@ -168,9 +168,7 @@ export function registerAdminAuth(
         }
       }
     } else if (adminPassphrase) {
-      const primaryAdmin = engine.controlDb.db
-        .prepare("SELECT * FROM users WHERE role = 'admin' AND status = 'ACTIVE' ORDER BY created_at ASC LIMIT 1")
-        .get() as UserRow | undefined;
+      const primaryAdmin = engine.controlDb.getFirstActiveAdmin();
       if (primaryAdmin) {
         const passA = createHmac('sha256', sessionSecret).update(pass).digest();
         const passB = createHmac('sha256', sessionSecret).update(adminPassphrase).digest();

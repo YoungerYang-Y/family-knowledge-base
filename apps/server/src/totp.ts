@@ -80,7 +80,11 @@ export function verifyTotpCode(
 
 /** Tracks failed admin login/TOTP attempts per IP and bans for 15 minutes after 5 consecutive failures. */
 export class AdminAttemptGuard {
-  private readonly failures = new Map<string, { count: number; bannedUntilMs: number }>();
+  private static readonly PRUNE_THRESHOLD = 256;
+  private readonly failures = new Map<
+    string,
+    { count: number; bannedUntilMs: number; lastFailedAtMs: number }
+  >();
   private readonly maxFailures: number;
   private readonly banDurationMs: number;
 
@@ -89,23 +93,44 @@ export class AdminAttemptGuard {
     this.banDurationMs = opts?.banDurationMs ?? 15 * 60 * 1000;
   }
 
+  private pruneExpired(nowMs: number): void {
+    if (this.failures.size <= AdminAttemptGuard.PRUNE_THRESHOLD) return;
+    for (const [key, rec] of this.failures.entries()) {
+      const banExpired = rec.bannedUntilMs > 0 && rec.bannedUntilMs <= nowMs;
+      const staleUnbanned = rec.bannedUntilMs === 0 && nowMs - rec.lastFailedAtMs >= this.banDurationMs;
+      if (banExpired || staleUnbanned) {
+        this.failures.delete(key);
+      }
+    }
+  }
+
   isBanned(ip: string, nowMs = Date.now()): boolean {
     const rec = this.failures.get(ip);
     if (!rec) return false;
     if (rec.bannedUntilMs > nowMs) return true;
-    if (rec.bannedUntilMs > 0 && rec.bannedUntilMs <= nowMs) {
+    if (
+      (rec.bannedUntilMs > 0 && rec.bannedUntilMs <= nowMs) ||
+      (rec.bannedUntilMs === 0 && nowMs - rec.lastFailedAtMs >= this.banDurationMs)
+    ) {
       this.failures.delete(ip);
     }
     return false;
   }
 
   recordFailure(ip: string, nowMs = Date.now()): { banned: boolean; count: number } {
-    const rec = this.failures.get(ip) ?? { count: 0, bannedUntilMs: 0 };
+    this.pruneExpired(nowMs);
+    const existing = this.failures.get(ip);
+    const isStale =
+      existing !== undefined &&
+      ((existing.bannedUntilMs > 0 && existing.bannedUntilMs <= nowMs) ||
+        (existing.bannedUntilMs === 0 && nowMs - existing.lastFailedAtMs >= this.banDurationMs));
+    const rec = existing && !isStale ? existing : { count: 0, bannedUntilMs: 0, lastFailedAtMs: nowMs };
     const nextCount = rec.count + 1;
     const banned = nextCount >= this.maxFailures;
     this.failures.set(ip, {
       count: nextCount,
       bannedUntilMs: banned ? nowMs + this.banDurationMs : 0,
+      lastFailedAtMs: nowMs,
     });
     return { banned, count: nextCount };
   }

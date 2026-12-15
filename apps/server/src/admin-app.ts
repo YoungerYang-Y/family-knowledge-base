@@ -1,13 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canAccessSpace, getEffectiveVersionAt, type FkbCoreEngine } from '@fkb/core';
-import type {
-  AccessTicketRow,
-  ClientCredentialRow,
-  ProposalQueueRow,
-  UserRow,
-} from '@fkb/storage';
+import { canAccessSpace, type FkbCoreEngine } from '@fkb/core';
+import type { ProposalQueueRow } from '@fkb/storage';
 import { Hono } from 'hono';
 import { registerAdminAuth } from './admin/routes/auth.js';
 import { registerKnowledgeRoutes } from './admin/routes/knowledge.js';
@@ -21,6 +16,7 @@ import {
   parseSourceClientId,
 } from './admin/helpers.js';
 import {
+  collectVisibleActiveProjects,
   filterAndPaginateCaptures,
   filterAndPaginateEntries,
   loadAuthorizedCaptures,
@@ -94,7 +90,7 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     const viewerCtx = sessionUser ? buildUserAuthContext(sessionUser) : buildAdminAuthContext(engine);
 
     // 空间与观察证据投影须先于分页、摘要和统计，避免派生正文及数量泄露。
-    const { entries: visibleEntries, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
+    const { entries: visibleEntries, allRows, timelineCache } = loadAuthorizedEntries(engine, viewerCtx);
     const visibleCaptures = loadAuthorizedCaptures(engine, viewerCtx);
 
     const canSeeProposal = (p: ProposalQueueRow): boolean => {
@@ -127,26 +123,17 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
       .map((row, idx) => ({ row, previewHtml: proposalPreviews[idx] ?? '' }))
       .filter(({ row }) => canSeeProposal(row));
 
-    const resolvedProposals = (
-      engine.controlDb.db
-        .prepare(
-          `SELECT * FROM proposals_queue WHERE status != 'PENDING' ORDER BY COALESCE(resolved_at, created_at) DESC`,
-        )
-        .all() as ProposalQueueRow[]
-    )
+    const resolvedProposals = engine.controlDb
+      .listResolvedProposals()
       .filter(canSeeProposal)
       .slice(0, 200);
 
     const pendingTickets = isMemberSession
       ? []
-      : (engine.controlDb.db
-          .prepare(`SELECT * FROM access_tickets WHERE status = 'PENDING' ORDER BY created_at ASC`)
-          .all() as AccessTicketRow[]);
+      : engine.controlDb.listAccessTickets({ pending: true });
     const recentTickets = isMemberSession
       ? []
-      : (engine.controlDb.db
-          .prepare(`SELECT * FROM access_tickets WHERE status != 'PENDING' ORDER BY created_at DESC LIMIT 200`)
-          .all() as AccessTicketRow[]);
+      : engine.controlDb.listAccessTickets({ pending: false, limit: 200 });
 
     const rawQuery = c.req.query();
     const entryFilters = parseEntryFilterQuery(rawQuery);
@@ -162,39 +149,19 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
 
     const todoFilters = parseTodoFilterQuery(rawQuery);
     const todoBoard = sessionUser
-      ? buildTodoBoardState(engine, buildUserAuthContext(sessionUser), todoFilters, timelineCache)
+      ? buildTodoBoardState(engine, buildUserAuthContext(sessionUser), todoFilters, timelineCache, allRows)
       : createEmptyTodoBoardState(todoFilters);
 
-    const nowMs = engine.currentTime().getTime();
-    const visibleProjectTitles: Record<string, string> = {};
-    for (const row of visibleEntries) {
-      if (row.type === 'project' && row.sensitivity === 'L1' && row.stage === 'archived') {
-        const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
-        if (eff && eff.frontmatter.type === 'project' && eff.frontmatter.sensitivity === 'L1') {
-          visibleProjectTitles[row.id] = eff.frontmatter.stub_title;
-        }
-      }
-    }
+    const { titleById: visibleProjectTitles } = collectVisibleActiveProjects(
+      engine,
+      viewerCtx,
+      visibleEntries,
+      timelineCache,
+    );
 
-    const users = isMemberSession
-      ? []
-      : (engine.controlDb.db
-          .prepare(`SELECT * FROM users ORDER BY created_at ASC`)
-          .all() as UserRow[]);
-    const credentials = isMemberSession
-      ? []
-      : (engine.controlDb.db
-          .prepare(`SELECT * FROM client_credentials ORDER BY created_at DESC`)
-          .all() as ClientCredentialRow[]);
-    const recentBatches = isMemberSession
-      ? []
-      : (engine.controlDb.db
-          .prepare(
-            `SELECT batch_id, client_id, COUNT(*) AS cnt, MAX(committed_at) AS last_at
-             FROM auto_commit_batches WHERE reverted_at IS NULL
-             GROUP BY batch_id, client_id ORDER BY last_at DESC LIMIT 200`,
-          )
-          .all() as Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }>);
+    const users = isMemberSession ? [] : engine.controlDb.listUsers();
+    const credentials = isMemberSession ? [] : engine.controlDb.listClientCredentials();
+    const recentBatches = isMemberSession ? [] : engine.controlDb.listActiveBatchSummaries(200);
 
     const ym = new Date().toISOString().slice(0, 7);
     const stats = collectDashboardStats(engine, visibleEntries, visibleCaptures, ym);

@@ -66,65 +66,73 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
 
     // Replay surviving non-reverted Git history purely from Git trailers (INV-10)
     const historyByEntry = gitRepo.readSurvivingEntryHistory();
-    const earliestValidFromById = new Map<string, string>();
-    for (const [entryId, versions] of historyByEntry.entries()) {
-      let previous: Parameters<typeof nextFirstValidFrom>[0];
-      for (const { frontmatter: fm } of versions) {
-        previous = {
-          stage: fm.stage, recorded_at: fm.recorded_at, deprecated_at: fm.deprecated_at ?? null,
-          first_valid_from: nextFirstValidFrom(previous, fm),
-        };
-      }
-      if (previous) earliestValidFromById.set(entryId, previous.first_valid_from);
-      if (!eligibleHistoryIds.has(entryId)) continue;
-      let seq = 0;
-      for (const ver of versions) {
-        if (ver.frontmatter.sensitivity !== 'L1' || ver.frontmatter.stage === 'deleted') continue;
-        seq++;
-        tmpIndexDb.upsertHistoryRevision(ver.frontmatter, ver.body, ver.commitSha, seq);
-      }
-    }
-
-    for (const parsed of headEntries) {
-      const bodyPlain = parsed.frontmatter.sensitivity === 'L2' ? null : parsed.body;
-      tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha, {
-        firstValidFrom: earliestValidFromById.get(parsed.frontmatter.id) ?? parsed.frontmatter.valid_from,
-      });
-      for (const cid of parsed.frontmatter.source.capture_ids) {
-        consolidatedCaptureIds.add(cid);
-      }
-      entriesIndexed++;
-    }
-
-    // Re-purge observation FTS rows (current & per-version historical) for any deleted/non-L1/missing source lineage (P1-05/P1-08)
-    tmpIndexDb.purgeInvalidatedObservationFts({ treatMissingAsInvalid: true });
-
-    // Rebuild decision governance & domain pack rules from repo/governance/ (INV-10)
-    for (const gov of gitRepo.listDecisionGovernanceFiles()) {
-      tmpIndexDb.upsertDecisionGovernance(gov);
-    }
-    for (const pack of gitRepo.listDomainPackFiles()) {
-      tmpIndexDb.upsertDomainPack(pack);
-    }
-
     gitRepo.assertClean();
     const activeCaptures = captureStore.readAllActiveCaptures();
-    for (const cap of activeCaptures) {
-      tmpIndexDb.upsertCaptureRecent({
-        id: cap.id,
-        user_id: cap.user_id,
-        client_id: cap.client_id,
-        audience: cap.audience,
-        owner_id: cap.owner_id ?? null,
-        domain: cap.domain,
-        kind: cap.kind,
-        content_l1: cap.content,
-        recorded_at: cap.recorded_at,
-        occurred_at: cap.occurred_at ?? null,
-        consolidated: consolidatedCaptureIds.has(cap.id) ? 1 : 0,
-      });
-      capturesIndexed++;
-    }
+    const decisionGovs = gitRepo.listDecisionGovernanceFiles();
+    const domainPacks = gitRepo.listDomainPackFiles();
+
+    // Populate the rebuilt index inside a single SQLite transaction to eliminate per-row WAL fsync overhead
+    const populate = tmpIndexDb.db.transaction(() => {
+      const earliestValidFromById = new Map<string, string>();
+      for (const [entryId, versions] of historyByEntry.entries()) {
+        let previous: Parameters<typeof nextFirstValidFrom>[0];
+        for (const { frontmatter: fm } of versions) {
+          previous = {
+            stage: fm.stage, recorded_at: fm.recorded_at, deprecated_at: fm.deprecated_at ?? null,
+            first_valid_from: nextFirstValidFrom(previous, fm),
+          };
+        }
+        if (previous) earliestValidFromById.set(entryId, previous.first_valid_from);
+        if (!eligibleHistoryIds.has(entryId)) continue;
+        let seq = 0;
+        for (const ver of versions) {
+          if (ver.frontmatter.sensitivity !== 'L1' || ver.frontmatter.stage === 'deleted') continue;
+          seq++;
+          tmpIndexDb.upsertHistoryRevision(ver.frontmatter, ver.body, ver.commitSha, seq);
+        }
+      }
+
+      for (const parsed of headEntries) {
+        const bodyPlain = parsed.frontmatter.sensitivity === 'L2' ? null : parsed.body;
+        tmpIndexDb.upsertEntry(parsed.frontmatter, bodyPlain, parsed.commitSha, {
+          firstValidFrom: earliestValidFromById.get(parsed.frontmatter.id) ?? parsed.frontmatter.valid_from,
+        });
+        for (const cid of parsed.frontmatter.source.capture_ids) {
+          consolidatedCaptureIds.add(cid);
+        }
+        entriesIndexed++;
+      }
+
+      // Re-purge observation FTS rows (current & per-version historical) for any deleted/non-L1/missing source lineage (P1-05/P1-08)
+      tmpIndexDb.purgeInvalidatedObservationFts({ treatMissingAsInvalid: true });
+
+      // Rebuild decision governance & domain pack rules from repo/governance/ (INV-10)
+      for (const gov of decisionGovs) {
+        tmpIndexDb.upsertDecisionGovernance(gov);
+      }
+      for (const pack of domainPacks) {
+        tmpIndexDb.upsertDomainPack(pack);
+      }
+
+      for (const cap of activeCaptures) {
+        tmpIndexDb.upsertCaptureRecent({
+          id: cap.id,
+          user_id: cap.user_id,
+          client_id: cap.client_id,
+          audience: cap.audience,
+          owner_id: cap.owner_id ?? null,
+          domain: cap.domain,
+          kind: cap.kind,
+          content_l1: cap.content,
+          recorded_at: cap.recorded_at,
+          occurred_at: cap.occurred_at ?? null,
+          consolidated: consolidatedCaptureIds.has(cap.id) ? 1 : 0,
+        });
+        capturesIndexed++;
+      }
+    });
+    populate();
+
     // Checkpoint WAL into main database file before atomic swap
     tmpIndexDb.db.pragma('wal_checkpoint(TRUNCATE)');
   } catch (err) {

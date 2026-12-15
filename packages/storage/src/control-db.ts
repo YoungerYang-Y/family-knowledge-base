@@ -382,6 +382,18 @@ export class ControlDatabase {
       .run(revertedAt, commitSha);
   }
 
+  listActiveBatchSummaries(
+    limit = 200,
+  ): Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }> {
+    return this.db
+      .prepare(
+        `SELECT batch_id, client_id, COUNT(*) AS cnt, MAX(committed_at) AS last_at
+         FROM auto_commit_batches WHERE reverted_at IS NULL
+         GROUP BY batch_id, client_id ORDER BY last_at DESC LIMIT ?`,
+      )
+      .all(limit) as Array<{ batch_id: string; client_id: string; cnt: number; last_at: string }>;
+  }
+
   upsertUser(row: UserRow): void {
     this.db
       .prepare(
@@ -416,6 +428,33 @@ export class ControlDatabase {
       .prepare('SELECT * FROM users WHERE user_id = ?')
       .get(userId) as UserRow | undefined;
     return row ?? null;
+  }
+
+  getActiveUser(userId: string): UserRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM users WHERE user_id = ? AND status = 'ACTIVE'`)
+      .get(userId) as UserRow | undefined;
+    return row ?? null;
+  }
+
+  getFirstActiveAdmin(): UserRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM users WHERE role = 'admin' AND status = 'ACTIVE' ORDER BY created_at ASC LIMIT 1`)
+      .get() as UserRow | undefined;
+    return row ?? null;
+  }
+
+  listUsers(): UserRow[] {
+    return this.db
+      .prepare('SELECT * FROM users ORDER BY created_at ASC')
+      .all() as UserRow[];
+  }
+
+  setUserStatus(userId: string, status: 'ACTIVE' | 'DISABLED'): boolean {
+    const info = this.db
+      .prepare('UPDATE users SET status = ? WHERE user_id = ?')
+      .run(status, userId);
+    return info.changes > 0;
   }
 
   setUserAdminAuth(
@@ -547,6 +586,46 @@ export class ControlDatabase {
       .all() as ProposalQueueRow[];
   }
 
+  listResolvedProposals(): ProposalQueueRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM proposals_queue WHERE status != 'PENDING' ORDER BY COALESCE(resolved_at, created_at) DESC`,
+      )
+      .all() as ProposalQueueRow[];
+  }
+
+  listClientCredentials(opts?: { activeBearerOnly?: boolean }): ClientCredentialRow[] {
+    if (opts?.activeBearerOnly) {
+      return this.db
+        .prepare(`SELECT * FROM client_credentials WHERE revoked_at IS NULL AND auth_type = 'bearer'`)
+        .all() as ClientCredentialRow[];
+    }
+    return this.db
+      .prepare('SELECT * FROM client_credentials ORDER BY created_at DESC')
+      .all() as ClientCredentialRow[];
+  }
+
+  getClientCredential(clientId: string): ClientCredentialRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM client_credentials WHERE client_id = ?')
+      .get(clientId) as ClientCredentialRow | undefined;
+    return row ?? null;
+  }
+
+  rotateClientCredentialSecret(clientId: string, secretHash: string): boolean {
+    const info = this.db
+      .prepare('UPDATE client_credentials SET secret_hash = ?, revoked_at = NULL WHERE client_id = ?')
+      .run(secretHash, clientId);
+    return info.changes > 0;
+  }
+
+  revokeClientCredential(clientId: string, revokedAtIso = new Date().toISOString()): boolean {
+    const info = this.db
+      .prepare('UPDATE client_credentials SET revoked_at = ? WHERE client_id = ?')
+      .run(revokedAtIso, clientId);
+    return info.changes > 0;
+  }
+
   resolveProposalStatus(
     proposalId: string,
     status: 'APPROVED' | 'REJECTED',
@@ -593,6 +672,17 @@ export class ControlDatabase {
       .prepare('SELECT * FROM access_tickets WHERE ticket_id = ?')
       .get(ticketId) as AccessTicketRow | undefined;
     return row ?? null;
+  }
+
+  listAccessTickets(opts: { pending: boolean; limit?: number }): AccessTicketRow[] {
+    if (opts.pending) {
+      return this.db
+        .prepare(`SELECT * FROM access_tickets WHERE status = 'PENDING' ORDER BY created_at ASC`)
+        .all() as AccessTicketRow[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM access_tickets WHERE status != 'PENDING' ORDER BY created_at DESC LIMIT ?`)
+      .all(opts.limit ?? 200) as AccessTicketRow[];
   }
 
   approveAccessTicket(ticketId: string, expiresAt: string, maxReads?: number): void {

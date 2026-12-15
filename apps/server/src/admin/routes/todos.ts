@@ -17,28 +17,21 @@ import {
   type TodoStatus,
 } from '@fkb/schema';
 import { generateUlid } from '@fkb/storage';
-import type { Context, Hono } from 'hono';
+import type { Hono } from 'hono';
 import {
   buildUserAuthContext,
+  mapFkbErrorStatus,
   parseAudience,
   parseTagsInput,
   pickWritableFrontmatter,
+  readJsonOrFormBody,
   respondError,
+  respondFkbError,
   respondOrRedirect,
 } from '../helpers.js';
 import { buildTodoBoardState, parseTodoFilterQuery } from '../todos.js';
 import { renderTodoBoardBodyHtml } from '../ui/tabs/todos.js';
 import type { AdminAuthTools } from './auth.js';
-
-async function readRequestPayload(c: Context): Promise<Record<string, unknown>> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase();
-  if (ct.includes('application/json')) {
-    const parsed = await c.req.json();
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
-  }
-  const parsed = await c.req.parseBody();
-  return parsed as Record<string, unknown>;
-}
 
 function hasField(obj: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined;
@@ -90,25 +83,6 @@ function parseTodoPriorityParam(raw: unknown, fallback?: TodoPriority): TodoPrio
   return parsed.data;
 }
 
-function mapFkbErrorStatus(err: FkbError): 400 | 401 | 403 | 404 | 409 | 423 {
-  switch (err.code) {
-    case 'ERR_UNAUTHORIZED':
-      return 401;
-    case 'ERR_SPACE_FORBIDDEN':
-    case 'ERR_L3_RAW_FORBIDDEN':
-      return 403;
-    case 'ERR_NOT_FOUND':
-      return 404;
-    case 'ERR_OPTIMISTIC_LOCK_CONFLICT':
-    case 'ERR_IDEMPOTENCY_CONFLICT':
-      return 409;
-    case 'ERR_VAULT_LOCKED':
-      return 423;
-    default:
-      return 400;
-  }
-}
-
 /** 挂载 8788 管理台待办看板局部刷新与快捷写入路由（强制绑定登录用户会话） */
 export function registerTodoRoutes(
   app: Hono,
@@ -146,7 +120,7 @@ export function registerTodoRoutes(
     if (!sessionUser) {
       return respondError(c, { code: 'ERR_UNAUTHORIZED', error: '请先登录管理面用户会话' }, '请先登录管理面用户会话', 401);
     }
-    const body = await readRequestPayload(c);
+    const body = await readJsonOrFormBody(c);
     const stubTitle = String(body['stub_title'] ?? '').trim();
     const domain = String(body['domain'] ?? '').trim();
     if (!stubTitle || !domain) {
@@ -232,9 +206,7 @@ export function registerTodoRoutes(
           : `待办已按隐私保护策略进入审批队列（提案 ${res.proposal_id}）`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
-      if (err instanceof FkbError) {
-        return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, mapFkbErrorStatus(err));
-      }
+      if (err instanceof FkbError) return respondFkbError(c, err);
       throw err;
     }
   });
@@ -269,7 +241,7 @@ export function registerTodoRoutes(
       );
     }
 
-    const body = await readRequestPayload(c);
+    const body = await readJsonOrFormBody(c);
     const baseVersionRaw = Number(body['base_version']);
     if (!Number.isInteger(baseVersionRaw) || baseVersionRaw < 1) {
       return respondError(
@@ -416,12 +388,11 @@ export function registerTodoRoutes(
       return respondOrRedirect(c, { ...res }, msg);
     } catch (err) {
       if (err instanceof FkbError) {
-        const status = mapFkbErrorStatus(err);
         const msg =
-          status === 409
+          mapFkbErrorStatus(err) === 409
             ? '目标待办版本已变化，请刷新看板后重试'
-            : `${err.code}: ${err.message}`;
-        return respondError(c, err.toPayload(), msg, status);
+            : undefined;
+        return respondFkbError(c, err, msg);
       }
       throw err;
     }

@@ -21,7 +21,7 @@ import {
   type EntryMetaRow,
 } from '@fkb/storage';
 import { rowToFrontmatter } from './archive.js';
-import { canAccessSpace, type AuthContext } from './authz.js';
+import { canAccessRowSpace, canAccessSpace, type AuthContext } from './authz.js';
 import { evaluateObservationAtRead } from './observations.js';
 import { matchesRecentText, normalizeTerm, searchQueries } from './search-query.js';
 import { SessionEchoCache } from './session-echo.js';
@@ -45,23 +45,10 @@ import {
   type TodoBoardSortKey,
 } from './todo-governance.js';
 import { wrapAuthoredData, wrapUntrustedData } from './untrusted.js';
+import { parseSchemaOrThrow } from './validation.js';
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_ONE_HOP_RESULTS = 8;
-
-function parseOrThrow<T>(
-  schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false; error: { issues: Array<{ message: string }> } } },
-  raw: unknown,
-): T {
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) {
-    throw new FkbError(
-      'ERR_INVALID_ARGUMENT',
-      parsed.error.issues[0]?.message ?? 'Invalid tool arguments',
-    );
-  }
-  return parsed.data;
-}
 
 function heatMapLength(output: ContextOutput): number {
   const { domain_pack: _domainPack, question_pack: _questionPack, ...heatMap } = output;
@@ -142,11 +129,7 @@ function formatVisibleSpaceFilter(
   ctx: AuthContext,
   row: { audience: string; owner_id: string | null; domain: string },
 ): boolean {
-  return canAccessSpace(ctx, {
-    audience: row.audience as Audience,
-    owner_id: row.owner_id ?? undefined,
-    domain: row.domain,
-  });
+  return canAccessRowSpace(ctx, row);
 }
 
 function buildQuestionPack(
@@ -393,7 +376,7 @@ export function buildContext(
   now: Date,
   controlDb?: ControlDatabase,
 ): ContextOutput {
-  const input = parseOrThrow(ContextInputSchema, rawInput);
+  const input = parseSchemaOrThrow(ContextInputSchema, rawInput, 'Invalid tool arguments');
   const nowDate = now;
   const asOfMs = nowDate.getTime();
   const cutoffMs = asOfMs - FOURTEEN_DAYS_MS;
@@ -675,7 +658,7 @@ export function searchEntries(
   rawInput: SearchInput,
   now: Date,
 ): SearchOutput {
-  const input = parseOrThrow(SearchInputSchema, rawInput);
+  const input = parseSchemaOrThrow(SearchInputSchema, rawInput, 'Invalid tool arguments');
   const queries = searchQueries(input.query);
   const nowMs = now.getTime();
   const asOfIso = input.as_of ?? now.toISOString();

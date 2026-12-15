@@ -18,6 +18,7 @@ import {
 import type { Audience, TodoPriority, TodoQuadrant, TodoStatus } from '@fkb/schema';
 import type { EntryMetaRow, UserRow } from '@fkb/storage';
 import { parseJsonArray, toLocalDateKey } from './helpers.js';
+import { collectVisibleActiveProjects, paginateList } from './pagination.js';
 import type { ServerPageMeta } from './types.js';
 
 export const TODO_PAGE_SIZES = [12, 20, 50] as const;
@@ -212,28 +213,6 @@ export function computeTodoDueBadge(
   return null;
 }
 
-function paginateSlice<T>(
-  list: readonly T[],
-  totalUniverse: number,
-  requestedPage: number,
-  size: number,
-): { items: T[]; meta: ServerPageMeta } {
-  const matchedCount = list.length;
-  const totalPages = Math.max(1, Math.ceil(matchedCount / size));
-  const page = Math.min(Math.max(1, requestedPage), totalPages);
-  const start = (page - 1) * size;
-  return {
-    items: list.slice(start, start + size),
-    meta: {
-      totalItems: totalUniverse,
-      matchedCount,
-      page,
-      size,
-      totalPages,
-    },
-  };
-}
-
 export function createEmptyTodoBoardState(filters: TodoFilterQuery): TodoBoardState {
   const emptyMeta: ServerPageMeta = {
     totalItems: 0,
@@ -270,20 +249,17 @@ export function buildTodoBoardState(
   viewerCtx: AuthContext,
   rawFilters: TodoFilterQuery,
   sharedTimelineCache?: TimelineCache,
+  preloadedRows?: readonly EntryMetaRow[],
 ): TodoBoardState {
   const nowDate = engine.currentTime();
   const nowMs = nowDate.getTime();
   const filters: TodoFilterQuery = { ...rawFilters };
 
-  const allMeta = engine.indexDb.db
-    .prepare(`SELECT * FROM entries_meta WHERE stage != 'deleted' ORDER BY id ASC`)
-    .all() as EntryMetaRow[];
+  const allMeta = preloadedRows ?? engine.indexDb.listNonDeletedEntries('id_asc');
   const timelineCache = sharedTimelineCache ?? createTimelineCache(engine.indexDb, true, allMeta);
 
   // 加载活跃用户映射（供负责人名称展示与失效检测）
-  const allUsers = engine.controlDb.db
-    .prepare(`SELECT * FROM users ORDER BY created_at ASC`)
-    .all() as UserRow[];
+  const allUsers = engine.controlDb.listUsers();
   const userById = new Map<string, UserRow>(allUsers.map((u) => [u.user_id, u]));
   const activeAssignees: TodoAssigneeOption[] = allUsers
     .filter((u) => u.status === 'ACTIVE')
@@ -294,28 +270,12 @@ export function buildTodoBoardState(
     }));
 
   // 仅收集当前有效、已归档、L1 且对 viewerCtx 可见的项目
-  const visibleProjects: TodoProjectOption[] = [];
-  for (const row of allMeta) {
-    if (row.type !== 'project' || row.sensitivity !== 'L1' || row.stage !== 'archived') continue;
-    if (
-      !canAccessSpace(viewerCtx, {
-        audience: row.audience as Audience,
-        owner_id: row.owner_id ?? undefined,
-        domain: row.domain,
-      })
-    ) {
-      continue;
-    }
-    const eff = getEffectiveVersionAt(engine.indexDb, row, nowMs, timelineCache);
-    if (!eff || eff.frontmatter.type !== 'project' || eff.frontmatter.sensitivity !== 'L1') continue;
-    visibleProjects.push({
-      id: row.id,
-      title: eff.frontmatter.stub_title,
-      domain: row.domain,
-      audience: row.audience as Audience,
-    });
-  }
-  visibleProjects.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  const { projects: visibleProjects } = collectVisibleActiveProjects(
+    engine,
+    viewerCtx,
+    allMeta,
+    timelineCache,
+  );
 
   // 领域变化时刷新项目候选并清空不再匹配的项目选择
   const scopedProjects = filters.domain
@@ -487,19 +447,19 @@ export function buildTodoBoardState(
     return true;
   });
 
-  const mainPage = paginateSlice(
+  const mainPage = paginateList(
     mainAll,
     visibleTodos.filter((c) => c.stage === 'archived' && c.status !== 'canceled').length,
     filters.page,
     filters.size,
   );
-  const canceledPage = paginateSlice(
+  const canceledPage = paginateList(
     filters.showCanceled ? canceledAll : [],
     visibleTodos.filter((c) => c.stage === 'archived' && c.status === 'canceled').length,
     filters.canceledPage,
     filters.size,
   );
-  const frozenPage = paginateSlice(
+  const frozenPage = paginateList(
     filters.showFrozen ? frozenAll : [],
     visibleTodos.filter((c) => c.stage === 'frozen').length,
     filters.frozenPage,

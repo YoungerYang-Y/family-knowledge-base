@@ -1,4 +1,5 @@
 import type { Audience } from '@fkb/schema';
+import type { UserRow } from '@fkb/storage';
 
 export interface AuthUser {
   user_id: string;
@@ -28,6 +29,63 @@ export interface SpaceTarget {
   domain?: string;
 }
 
+/** 安全解析 JSON 字符串数组（异常或非数组一律返回空数组） */
+export function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 基于控制库用户行构造管理面（client_id = 'admin-ui'）鉴权上下文 */
+export function buildAdminUserAuthContext(
+  user: UserRow,
+  opts?: { fallbackWorkspaces?: string[] },
+): AuthContext {
+  const parsed = parseJsonStringArray(user.allowed_workspaces_json);
+  const allowedWorkspaces =
+    parsed.length > 0 || !opts?.fallbackWorkspaces ? parsed : opts.fallbackWorkspaces;
+  return {
+    user: {
+      user_id: user.user_id,
+      display_name: user.display_name,
+      role: user.role,
+      allowed_workspaces: allowedWorkspaces,
+      l2_arbiter_user_id: user.l2_arbiter_user_id,
+    },
+    client: {
+      client_id: 'admin-ui',
+      user_id: user.user_id,
+      label: 'Admin Console',
+      allowed_audiences: ['private', 'family', 'workspace'],
+      workspace_whitelist: null,
+      can_curate: false,
+    },
+  };
+}
+
+/** 判定活跃用户是否具备目标空间的裁决权限（私有空间仅限本人，管理员不可代批） */
+export function canUserArbitrateSpace(
+  user: UserRow,
+  target: { audience: Audience; owner_id?: string | null; domain: string },
+): boolean {
+  if (user.status !== 'ACTIVE') return false;
+  switch (target.audience) {
+    case 'private':
+      return Boolean(target.owner_id && user.user_id === target.owner_id);
+    case 'family':
+      return user.role === 'admin';
+    case 'workspace':
+      return (
+        user.role === 'admin' &&
+        parseJsonStringArray(user.allowed_workspaces_json).includes(target.domain)
+      );
+  }
+}
+
 export function canAccessSpace(ctx: AuthContext, target: SpaceTarget): boolean {
   if (ctx.client.user_id !== ctx.user.user_id) {
     return false;
@@ -49,4 +107,16 @@ export function canAccessSpace(ctx: AuthContext, target: SpaceTarget): boolean {
       return userAllowed && clientAllowed;
     }
   }
+}
+
+/** 对索引行（audience 为 string、owner_id 可为 null）执行空间权限校验的便捷封装 */
+export function canAccessRowSpace(
+  ctx: AuthContext,
+  row: { audience: string; owner_id: string | null; domain: string },
+): boolean {
+  return canAccessSpace(ctx, {
+    audience: row.audience as Audience,
+    owner_id: row.owner_id ?? undefined,
+    domain: row.domain,
+  });
 }

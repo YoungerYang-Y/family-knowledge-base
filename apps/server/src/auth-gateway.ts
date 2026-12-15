@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { AuthContext } from '@fkb/core';
 import { FkbError, type Audience } from '@fkb/schema';
-import type { ClientCredentialRow, ControlDatabase, UserRow } from '@fkb/storage';
+import type { ClientCredentialRow, ControlDatabase } from '@fkb/storage';
 
 const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
@@ -42,9 +42,7 @@ export function authenticateBearer(
 
   const candidateDigest = Buffer.from(hashBearerToken(rawToken), 'hex');
 
-  const creds = controlDb.db
-    .prepare(`SELECT * FROM client_credentials WHERE revoked_at IS NULL AND auth_type = 'bearer'`)
-    .all() as ClientCredentialRow[];
+  const creds = controlDb.listClientCredentials({ activeBearerOnly: true });
 
   let matchedCred: ClientCredentialRow | null = null;
   for (const cred of creds) {
@@ -59,9 +57,7 @@ export function authenticateBearer(
     throw new FkbError('ERR_UNAUTHORIZED', 'Invalid or revoked Bearer token');
   }
 
-  const userRow = controlDb.db
-    .prepare(`SELECT * FROM users WHERE user_id = ? AND status = 'ACTIVE'`)
-    .get(matchedCred.user_id) as UserRow | undefined;
+  const userRow = controlDb.getActiveUser(matchedCred.user_id);
 
   if (!userRow) {
     throw new FkbError('ERR_UNAUTHORIZED', 'User account is disabled or missing');
@@ -95,30 +91,42 @@ export function authenticateBearer(
 }
 
 export class SlidingWindowLimiter {
+  private static readonly PRUNE_THRESHOLD = 256;
   private readonly rpmHits = new Map<string, number[]>();
   private readonly dailyWrites = new Map<string, number[]>();
 
-  checkRpm(clientId: string, limitRpm: number, nowMs = Date.now()): boolean {
-    const windowStart = nowMs - 60_000;
-    const hits = (this.rpmHits.get(clientId) ?? []).filter((ts) => ts > windowStart);
-    if (hits.length >= limitRpm) {
-      this.rpmHits.set(clientId, hits);
+  private checkWindow(
+    store: Map<string, number[]>,
+    clientId: string,
+    limit: number,
+    windowMs: number,
+    nowMs: number,
+  ): boolean {
+    const windowStart = nowMs - windowMs;
+    if (store.size > SlidingWindowLimiter.PRUNE_THRESHOLD) {
+      for (const [key, timestamps] of store.entries()) {
+        const fresh = timestamps.filter((ts) => ts > windowStart);
+        if (fresh.length === 0) store.delete(key);
+        else if (fresh.length !== timestamps.length) store.set(key, fresh);
+      }
+    }
+    const existing = store.get(clientId);
+    const hits = existing ? existing.filter((ts) => ts > windowStart) : [];
+    if (hits.length >= limit) {
+      if (hits.length === 0) store.delete(clientId);
+      else store.set(clientId, hits);
       return false;
     }
     hits.push(nowMs);
-    this.rpmHits.set(clientId, hits);
+    store.set(clientId, hits);
     return true;
   }
 
+  checkRpm(clientId: string, limitRpm: number, nowMs = Date.now()): boolean {
+    return this.checkWindow(this.rpmHits, clientId, limitRpm, 60_000, nowMs);
+  }
+
   checkDailyWrite(clientId: string, dailyLimit: number, nowMs = Date.now()): boolean {
-    const windowStart = nowMs - 86_400_000;
-    const hits = (this.dailyWrites.get(clientId) ?? []).filter((ts) => ts > windowStart);
-    if (hits.length >= dailyLimit) {
-      this.dailyWrites.set(clientId, hits);
-      return false;
-    }
-    hits.push(nowMs);
-    this.dailyWrites.set(clientId, hits);
-    return true;
+    return this.checkWindow(this.dailyWrites, clientId, dailyLimit, 86_400_000, nowMs);
   }
 }

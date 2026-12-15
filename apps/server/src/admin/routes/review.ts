@@ -14,6 +14,7 @@ import {
   escapeHtml,
   getClientIp,
   respondError,
+  respondFkbError,
   respondOrRedirect,
 } from '../helpers.js';
 import type { QueuedProposalPayload } from '../types.js';
@@ -76,19 +77,7 @@ export function registerReviewRoutes(
       archivedEntryId = await engine.approveProposal(proposalId, actor);
     } catch (err) {
       if (!(err instanceof FkbError)) throw err;
-      const status =
-        err.code === 'ERR_UNAUTHORIZED'
-          ? 401
-          : err.code === 'ERR_SPACE_FORBIDDEN'
-            ? 403
-            : err.code === 'ERR_VAULT_LOCKED'
-              ? 423
-              : err.code === 'ERR_NOT_FOUND'
-                ? 404
-                : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
-                  ? 409
-                  : 400;
-      return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
+      return respondFkbError(c, err);
     }
     return respondOrRedirect(
       c,
@@ -117,17 +106,7 @@ export function registerReviewRoutes(
       engine.rejectProposal(proposalId, actor);
     } catch (err) {
       if (!(err instanceof FkbError)) throw err;
-      const status =
-        err.code === 'ERR_UNAUTHORIZED'
-          ? 401
-          : err.code === 'ERR_SPACE_FORBIDDEN'
-            ? 403
-            : err.code === 'ERR_NOT_FOUND'
-              ? 404
-              : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
-                ? 409
-                : 400;
-      return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
+      return respondFkbError(c, err);
     }
     return respondOrRedirect(
       c,
@@ -197,17 +176,7 @@ export function registerReviewRoutes(
       );
     } catch (err) {
       if (!(err instanceof FkbError)) throw err;
-      const status =
-        err.code === 'ERR_UNAUTHORIZED'
-          ? 401
-          : err.code === 'ERR_SPACE_FORBIDDEN' || err.code === 'ERR_L3_RAW_FORBIDDEN'
-            ? 403
-            : err.code === 'ERR_NOT_FOUND'
-              ? 404
-              : err.code === 'ERR_OPTIMISTIC_LOCK_CONFLICT'
-                ? 409
-                : 400;
-      return respondError(c, err.toPayload(), `${err.code}: ${err.message}`, status);
+      return respondFkbError(c, err);
     }
   });
 
