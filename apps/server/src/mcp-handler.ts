@@ -2,6 +2,7 @@ import type { AuthContext, FkbCoreEngine } from '@fkb/core';
 import {
   CaptureInputSchema,
   ContextInputSchema,
+  EntryFrontmatterSchema,
   FkbError,
   GetInputSchema,
   ProposeInputSchema,
@@ -17,6 +18,12 @@ import {
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { SlidingWindowLimiter } from './auth-gateway.js';
+
+// 保留原始治理字段直到核心入口拒绝；SDK 提前剥除未知字段会让非法提案变成有效提案。
+// 所有字段仍复用契约对象，完整 frontmatter 与提案交叉校验由 engine.propose 执行。
+const ProposeMcpInputSchema = ProposeInputSchema.innerType().passthrough().extend({
+  frontmatter: EntryFrontmatterSchema.innerType().innerType().passthrough(),
+});
 
 function okJson(payload: unknown) {
   return {
@@ -88,8 +95,9 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'search',
     {
       description:
-        'Warm hybrid search across authorized archived/frozen/superseded entries, recent L1 captures, and session echoes.',
-      inputSchema: SearchInputSchema,
+        'Search visible knowledge. Prefer a few specific keywords. Use as_of or include_history for historical revisions, trace for match details.',
+      // SDK 仅从对象 schema 生成工具声明；完整交叉校验仍由核心入口执行。
+      inputSchema: SearchInputSchema.innerType(),
     },
     async (args) => {
       try {
@@ -105,8 +113,8 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'get',
     {
       description:
-        'Read full content of up to 10 entries (with dynamic entity slice projection). L2 entries require an approved ticket_id.',
-      inputSchema: GetInputSchema,
+        'Read up to 10 entries. For more related entries, pass slice_page.next_offset as slice_offset. Read truncated bodies by ID. L2 requires an approved ticket_id.',
+      inputSchema: GetInputSchema.innerType(),
     },
     async (args) => {
       try {
@@ -141,7 +149,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     {
       description:
         'Submit a structured create/supersede/freeze/unfreeze/deprecate/merge_entity proposal routed by deterministic rules.',
-      inputSchema: ProposeInputSchema,
+      inputSchema: ProposeMcpInputSchema,
     },
     async (args) => {
       try {

@@ -17,6 +17,8 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 
 ## 2. 入参与关键行为
 
+`tools/list` 为全部六个工具提供对象类型的 `inputSchema`，包括属性、必填项和嵌套字段。客户端据此构造请求，服务端仍在执行前校验参数组合、提案目标和服务端专管字段。
+
 ### `context`
 - 入参：`{ domain?: string, include_domain_pack?: boolean, pack_id?: string }`
 - 行为：按当前时点有效性组装可见实体目录、`is_calibration`、`is_redline` 脱敏摘要（到期红线保留 `[到期需复核]` 提示）及活跃焦点；`can_curate` 凭证额外返回待整理 L1 计数、待整理 L2 存根 ID 及待复核观察 ID（`review_observation_ids`）。传入 `pack_id` 时按调用方权限即时组装 `question_pack`（有效决定、约束、待确认项及可见来源 ID/版本/生成时间），与 `domain_pack` 一并独立计量，不挤占 1500 字热地图红线预算。

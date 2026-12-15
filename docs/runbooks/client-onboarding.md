@@ -13,6 +13,8 @@
 
 ## 2. 通用连接参数与 P7 离线快败红线
 
+服务升级后重新建立 MCP 连接并刷新工具列表。检查 `tools/list` 中 `search` 有 `query`，`get` 有 `ids` 和 `slice_offset`，`propose` 含完整的 `frontmatter`。检索建议用主体和少量区分词，只有明确要求实体整体情况时才按实体名加载关联资料。按[切片分页契约](../specs/mcp-contract.md#get)读取所需页，首屏没有命中不能直接推断整个实体没有记录。
+
 - **端点**：`https://<your-fkb-domain>/mcp`（Streamable HTTP）
 - **请求头**：`Authorization: Bearer fkb_live_<32位随机Base62>`
 - **超时与重试（v1.1 P7 强制）**：

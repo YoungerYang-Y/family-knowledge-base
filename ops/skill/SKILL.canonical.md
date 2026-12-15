@@ -10,6 +10,7 @@
 - **开场对齐**：涉及家庭成员、房屋设备、饮食健康、出行规划、进行中目标或编码规范且未加载热地图时，第一步先调 `context`（编码传 `domain:"coding"`）。
 - **地图截断与到期红线**：`truncation` 表示各类遗漏数量。若 `truncation.redlines > 0` 或红线带 `[到期需复核]` 标识，须明确提示并在人工核实前暂停给出依赖该红线的建议。
 - **按图索骥**：`context` 仅目录存根、红线与活跃焦点，不含正文（可按 `pack_id` 加载问题域包）；相关时必须 `search`/`get` 读正文再答。
+- **聚焦检索**：优先用主体和少量区分词搜索，如 `FKB Node`。查实体概况才单独搜全名或别名。切片 `slice_page.has_more` 为真时按需用 `next_offset` 续传 `slice_offset`，`body_truncated` 为真时按条目 ID 取全文。不得把首屏当成全部记录，L2 仍遵守票据限制。
 - **时点与版本采信**：按所问时点的 `validity` 采信有效记录，严禁仅凭最大 `version` 或 `stage=archived` 判断。历史问答用 `search(as_of/include_history)` 并核对 `search` 与 `get(revisions)` 的 `revision`（`entry_id + version + content_hash`），历史缺失或失配时如实说明证据不足，禁止用最新正文冒充旧版。
 - **知识性质与决定状态**：区分 `reference`（外部参考，非本地已实施）、`suggestion`（未采纳建议，不代表用户决定）、`observation`（归纳观察；遇 `stale`/`contested` 或 `proof_count=0` 须回查已确认归档）与人工确认的 `decision`（核对 `decision_state.confirmed` 及 `execution_status`）。
 - **空间边界**：检索空或无权限如实告知"当前凭证可见范围内无此记录"，严禁猜测跨空间试探。

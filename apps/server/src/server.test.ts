@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { FkbCoreEngine } from '@fkb/core';
 import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
-import { MCP_TOOL_NAMES } from '@fkb/schema';
+import { EntryFrontmatterSchema, MCP_TOOL_NAMES } from '@fkb/schema';
 import { serializeEntryMarkdown } from '@fkb/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAdminApp } from './admin-app.js';
@@ -55,6 +55,24 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(unauth.status).toBe(401);
 
+    const initialized = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26', capabilities: {},
+          clientInfo: { name: 'fkb-regression', version: '1.0.0' },
+        },
+      }),
+    });
+    expect(initialized.status).toBe(200);
+    expect(await initialized.json()).toMatchObject({ result: { serverInfo: { name: 'fkb-server' } } });
+
     // 2. Valid Bearer -> tools/list returns strictly 6 tools
     const listRes = await app.request('/mcp', {
       method: 'POST',
@@ -66,8 +84,47 @@ describe('@fkb/server Step 3 integration', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     expect(listRes.status).toBe(200);
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listJson = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema: {
+            type: string;
+            properties: Record<string, Record<string, unknown>>;
+            required?: string[];
+          };
+        }>;
+      };
+    };
     expect(listJson.result.tools.map((t) => t.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
+    const schemas = Object.fromEntries(listJson.result.tools.map((tool) => [tool.name, tool.inputSchema]));
+    expect(schemas.context?.properties).toHaveProperty('domain');
+    expect(schemas.capture?.required).toEqual(expect.arrayContaining(['content', 'domain', 'idempotency_key']));
+    expect(schemas.request_access?.required).toEqual(expect.arrayContaining(['mode', 'target_ids', 'intent', 'idempotency_key']));
+    expect(schemas.search?.required).toContain('query');
+    expect(schemas.search?.properties.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 20, default: 10 });
+    expect(schemas.get?.required).toContain('ids');
+    expect(schemas.get?.properties.ids).toMatchObject({ type: 'array', minItems: 1, maxItems: 10 });
+    expect(schemas.get?.properties.revisions).toMatchObject({
+      type: 'array',
+      items: { type: 'object', required: ['entry_id', 'version', 'content_hash'] },
+    });
+    expect(schemas.propose?.required).toEqual(expect.arrayContaining(['action', 'frontmatter', 'body', 'change_summary', 'idempotency_key']));
+    expect(schemas.propose?.properties.frontmatter).toMatchObject({
+      type: 'object',
+      properties: { id: { type: 'string' }, source: { type: 'object' }, tags: { type: 'array' } },
+    });
+    const repeatedList = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(repeatedList.status).toBe(200);
+    expect(await repeatedList.json()).toEqual(listJson);
 
     // 3. Call capture + search over /mcp
     const capRes = await app.request('/mcp', {
@@ -108,6 +165,122 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(getAuth.status).toBe(405);
     expect(getAuth.headers.get('allow')).toBe('POST');
+  });
+
+  it('keeps cross-field validation after MCP discovery and rejects invalid proposals before writing', async () => {
+    const app = createPublicApp({ engine });
+    const id = '01J00000000000000000000044';
+    const frontmatter = {
+      id,
+      version: 1,
+      stage: 'archived',
+      sensitivity: 'L1',
+      importance: 'routine',
+      audience: 'family',
+      created_by: 'u_admin',
+      updated_by: 'u_admin',
+      type: 'fact',
+      domain: 'home',
+      recorded_at: '2026-12-14T10:00:00+08:00',
+      valid_from: '2026-12-14T10:00:00+08:00',
+      source: { user_id: 'u_admin', client_id: 'c_admin_daily' },
+      stub_title: '周末整理计划',
+      tags: ['# #周末', '周末'],
+    };
+    const proposal = {
+      action: 'create',
+      frontmatter,
+      body: '周末整理客厅。',
+      change_summary: '归档整理计划',
+      idempotency_key: 'mcp-prop-validation',
+    };
+    const call = async (name: string, args: unknown) => {
+      const response = await app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    };
+
+    for (const [name, args] of [
+      ['search', { query: '', occurred_after: frontmatter.valid_from, occurred_before: frontmatter.valid_from }],
+      ['get', { ids: [id], ticket_id: id, revisions: [{ entry_id: id, version: 1, content_hash: 'a'.repeat(64) }] }],
+      ['propose', { ...proposal, action: 'freeze' }],
+      ['propose', { ...proposal, frontmatter: { ...frontmatter, audience: 'private' } }],
+    ] as const) {
+      const result = await call(name, args);
+      expect(result.result.isError, name).toBe(true);
+    }
+    expect(engine.controlDb.listPendingProposals()).toEqual([]);
+    expect(engine.indexDb.getEntryMeta(id)).toBeNull();
+    expect(engine.controlDb.db.prepare('SELECT COUNT(*) AS n FROM idempotency_store').get()).toEqual({ n: 0 });
+
+    // 直接提交既有参数的客户端与重新发现工具的客户端共用同一校验路径。
+    const result = await call('propose', proposal);
+    expect(result.result.isError).not.toBe(true);
+    const queued = engine.controlDb.listPendingProposals();
+    expect(queued).toHaveLength(1);
+    const stored = JSON.parse(queued[0]!.payload_ref) as { frontmatter: { tags: string[] } };
+    expect(stored.frontmatter.tags).toEqual(EntryFrontmatterSchema.parse(frontmatter).tags);
+    expect(stored.frontmatter.tags).toEqual(['周末']);
+  });
+
+  it('rejects client-filled governance fields over MCP without storing proposals', async () => {
+    const app = createPublicApp({ engine });
+    const frontmatter = {
+      id: '01J00000000000000000000045',
+      version: 1,
+      stage: 'archived',
+      sensitivity: 'L1',
+      importance: 'routine',
+      audience: 'family',
+      created_by: 'u_admin',
+      updated_by: 'u_admin',
+      type: 'fact',
+      domain: 'home',
+      recorded_at: '2026-12-14T10:00:00+08:00',
+      valid_from: '2026-12-14T10:00:00+08:00',
+      source: { user_id: 'u_admin', client_id: 'c_admin_daily' },
+      stub_title: '服务端字段拒绝回归',
+    };
+    const proposal = {
+      action: 'create', frontmatter, body: '普通归档正文。',
+      change_summary: '验证客户端字段边界', idempotency_key: 'mcp-forged-fields',
+    };
+    for (const args of [
+      { ...proposal, confirmed_by: 'u_admin' },
+      { ...proposal, frontmatter: { ...frontmatter, confirmed_by: 'u_admin' } },
+      { ...proposal, frontmatter: { ...frontmatter, derived_by: 'u_admin' } },
+      { ...proposal, frontmatter: { ...frontmatter, ext: { confirmed_by: 'u_admin' } } },
+      ...['verified_sources', 'ancestor_revisions'].map((key) => ({
+        ...proposal,
+        frontmatter: {
+          ...frontmatter,
+          evidence: [{ entry_id: frontmatter.id, version: 1, content_hash: 'a'.repeat(64), role: 'supports', [key]: [] }],
+        },
+      })),
+    ]) {
+      const response = await app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'propose', arguments: args } }),
+      });
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as { result: { isError?: boolean } };
+      expect(result.result.isError).toBe(true);
+      expect(engine.controlDb.listPendingProposals()).toEqual([]);
+    }
+    expect(engine.controlDb.db.prepare('SELECT COUNT(*) AS n FROM idempotency_store').get()).toEqual({ n: 0 });
   });
 
   it('POST /api/attachments deduplicates valid files and hard-blocks forbidden MIME & L3 secrets', async () => {

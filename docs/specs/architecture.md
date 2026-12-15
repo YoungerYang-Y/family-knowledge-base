@@ -113,6 +113,8 @@ ops/         (零 Node 构建：systemd / caddy / break-glass / skill 母版)
 - `POST /api/attachments`：独立 Bearer 鉴权附件上传（不走 MCP 工具参数）；强制大小上限（≤ 20MB）、MIME 白名单（拒绝可执行脚本/二进制），并对文件名及文本/PDF 抽取内容同步执行 `detectL3Violation` 与证照关键词拦截，通过后落 `cas/` 返回 64 位 SHA-256。
 - `GET /health`：最小存活探针（不含敏感状态）。
 
+MCP `tools/list` 的六工具参数声明直接复用 Zod 契约的对象结构，完整保留必填项、字段限制与嵌套结构；`search`、`get`、`propose` 的顶层交叉校验仍在核心入口执行。`propose` 的 SDK 适配对象保留原始治理字段直至核心拒绝，避免提前剥除字段后误写；标签归一化可重复执行，已有调用参数与重新发现工具的客户端使用相同校验路径。
+
 ### 6.2 管理面端口（默认 `127.0.0.1:8788`，仅本地 SSH 隧道；绑定 `user_id` 会话 + 可选个人 TOTP + 5 次失败封 IP）
 采用 Hono SSR 直出 HTML（零前端打包构建）；高容量知识列表（`entries`、`captures`）在服务端先完成会话空间与观察可见性投影后再执行筛选与真分页切片，并通过受同一会话中间件保护的 `GET /partials/entries`、`GET /partials/captures`（`Cache-Control: no-store`）支持无整页刷新的局部翻页与筛选，其余低频审批与治理表格保留本地筛选联动分页与每页条数切换；管理面会话 Cookie 绑定 `users.user_id` 并在全视图执行 `private` 空间隔离（`decision` 采纳与 `POST /decisions/:id/execution` 强制已登录授权本人确认，废止匿名回环直接裁决），固定核心模块：
 1. **L2 密钥环控制台**：查看 `LOCKED / UNLOCKED` 状态、输入主口令内存挂载私钥、一键锁定清零内存掩码。
