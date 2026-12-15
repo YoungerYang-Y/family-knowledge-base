@@ -214,6 +214,7 @@ export function checkArchiveTarget(
 export interface ApplyArchiveOptions {
   nowIso?: string;
   originVerified?: boolean;
+  precomputedFrontmatter?: EntryFrontmatter;
   extraFiles?: RepoExtraFile[];
   afterIndexUpsert?: (sha: string) => void;
 }
@@ -275,10 +276,16 @@ export function applyArchive(
   const nowIso = opts?.nowIso ?? new Date().toISOString();
   const nowMs = Date.parse(nowIso);
   const old = checkArchiveTarget(stores.indexDb, input, nowMs);
-  const { next, prior, replaces } = buildNextFrontmatter(input, old, {
-    nowIso,
-    originVerified: opts?.originVerified,
-  });
+  const { next, prior, replaces } = opts?.precomputedFrontmatter
+    ? {
+        next: opts.precomputedFrontmatter,
+        prior: old ? rowToFrontmatter(old) : undefined,
+        replaces: Boolean(old && old.id !== opts.precomputedFrontmatter.id),
+      }
+    : buildNextFrontmatter(input, old, {
+        nowIso,
+        originVerified: opts?.originVerified,
+      });
 
   const entries = [{ frontmatter: next, body: input.body }];
   if (replaces && prior) {

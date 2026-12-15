@@ -18,6 +18,7 @@ import {
   ProposeInputSchema,
   RequestAccessInputSchema,
   RevisionRefSchema,
+  TodoExtSchema,
   ValidationScopeSchema,
   type Audience,
   type CaptureInput,
@@ -37,6 +38,7 @@ import {
   type RevisionRef,
   type SearchInput,
   type SearchOutput,
+  type TodoExt,
   type ValidationScope,
 } from '@fkb/schema';
 import {
@@ -73,7 +75,14 @@ import {
   isEvidenceRefVerifiableForCaller,
   preloadTimelineForRows,
   resolveEntryTimeline,
+  type TimelineCache,
 } from './temporal.js';
+import {
+  extractTodoExt,
+  resolveVisibleActiveTodoProject,
+  validateAndNormalizeTodoSnapshot,
+  validateTodoMetadataAndStage,
+} from './todo-governance.js';
 import { wrapAuthoredData } from './untrusted.js';
 
 export interface FkbCoreEngineOptions {
@@ -111,7 +120,47 @@ const FORBIDDEN_CLIENT_GOVERNANCE_KEYS = new Set([
   'proof_count',
   'origin_verified',
   'deprecated_at',
+  'completed_at',
 ]);
+
+function collectStringsDeep(value: unknown, out: string[]): void {
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringsDeep(item, out);
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'idempotency_key' || key === 'ticket_id' || key === 'batch_id') continue;
+      collectStringsDeep(v, out);
+    }
+  }
+}
+
+function collectRawProposalL3Surface(rawInput: unknown): string {
+  const parts: string[] = [];
+  collectStringsDeep(rawInput, parts);
+  return parts.join('\n');
+}
+
+function buildTodoL2ScanSurface(input: ProposeInput): string {
+  const fm = input.frontmatter;
+  const rawBlocked =
+    fm.ext && typeof fm.ext === 'object' && typeof (fm.ext as Record<string, unknown>)['blocked_reason'] === 'string'
+      ? String((fm.ext as Record<string, unknown>)['blocked_reason'])
+      : '';
+  return [
+    fm.stub_title,
+    input.body,
+    input.change_summary,
+    (fm.tags ?? []).join(' '),
+    fm.aliases.join(' '),
+    rawBlocked,
+  ].join('\n');
+}
 
 function formatIsoWithOffset(date: Date): string {
   return date.toISOString();
@@ -514,7 +563,7 @@ export class FkbCoreEngine {
           revision: rev,
           ...(matchedRev ? { validity: matchedRev.validity } : {}),
           ...(safeSupersededBy ? { superseded_by_id: safeSupersededBy } : {}),
-          frontmatter: histFm,
+          frontmatter: this.projectTodoFrontmatterForRead(histFm, ctx, asOfMs, timelineCache),
           body: wrapAuthoredData(ctx.user.user_id, histFm, hist.body_plain),
           locked_l2: false,
           ...(decisionState ? { decision_state: decisionState } : {}),
@@ -654,7 +703,15 @@ export class FkbCoreEngine {
 
     const items = visibleRows.map((row): GetOutput['items'][number] => {
       const fm = rowToFrontmatterFromIndex(row);
-      const ext = decrypted.get(row.id)?.ext;
+      const dec = decrypted.get(row.id);
+      const restoredFm: EntryFrontmatter = dec
+        ? {
+            ...fm,
+            ...(dec.stub_title !== undefined ? { stub_title: dec.stub_title } : {}),
+            ...(dec.tags !== undefined ? { tags: dec.tags } : {}),
+            ...(dec.ext !== undefined ? { ext: dec.ext } : {}),
+          }
+        : fm;
       const contentHash = row.content_hash || computeEntryContentHash(fm, row.body_plain ?? '');
       const timeline = resolveEntryTimeline(this.indexDb, row, asOfMs, timelineCache);
       const currentRev = timeline[timeline.length - 1];
@@ -683,7 +740,13 @@ export class FkbCoreEngine {
       const obsStatus = obsStatusById.get(row.id);
 
       const slicePlan = slicePlans.get(row.id);
-      const slice = slicePlan ? completeEntitySlice(slicePlan, bodyFor) : undefined;
+      const slice = slicePlan
+        ? completeEntitySlice(
+            slicePlan,
+            bodyFor,
+            (sRow) => decrypted.get(sRow.id)?.stub_title ?? sRow.stub_title,
+          )
+        : undefined;
       return {
         id: row.id,
         ...(row.sensitivity === 'L1'
@@ -691,7 +754,7 @@ export class FkbCoreEngine {
           : {}),
         ...(currentRev ? { validity: currentRev.validity } : {}),
         ...(safeSupersededBy ? { superseded_by_id: safeSupersededBy } : {}),
-        frontmatter: ext ? { ...fm, ext } : fm,
+        frontmatter: this.projectTodoFrontmatterForRead(restoredFm, ctx, asOfMs, timelineCache),
         body: bodyFor(row),
         locked_l2: false,
         ...(decisionState ? { decision_state: decisionState } : {}),
@@ -703,6 +766,33 @@ export class FkbCoreEngine {
       };
     });
     return { items, missing_ids: missingIds };
+  }
+
+  private projectTodoFrontmatterForRead(
+    fm: EntryFrontmatter,
+    ctx: AuthContext,
+    asOfMs: number,
+    timelineCache: TimelineCache,
+  ): EntryFrontmatter {
+    if (fm.type !== 'todo' || !fm.ext) return fm;
+    const ext: Record<string, unknown> = { ...fm.ext };
+    if (fm.sensitivity === 'L1' && typeof ext['project_id'] === 'string') {
+      const visibleProj = resolveVisibleActiveTodoProject(
+        this.indexDb,
+        ctx,
+        ext['project_id'],
+        { audience: fm.audience, owner_id: fm.owner_id ?? null, domain: fm.domain },
+        asOfMs,
+        timelineCache,
+      );
+      if (!visibleProj) {
+        delete ext['project_id'];
+      }
+    }
+    if (typeof ext['blocked_reason'] === 'string' && ext['blocked_reason'].length > 0) {
+      ext['blocked_reason'] = wrapAuthoredData(ctx.user.user_id, fm, ext['blocked_reason'], 160);
+    }
+    return { ...fm, ext };
   }
 
   /* ============================ 4. capture ============================ */
@@ -840,11 +930,21 @@ export class FkbCoreEngine {
   /* ============================ 5. propose ============================ */
 
   async propose(ctx: AuthContext, rawInput: ProposeInput): Promise<ProposeOutput> {
-    // Reject client self-filling of server-governed fields BEFORE Zod strips unknown keys (M02)
+    // INV-01 (§4.1.1): Sync L3 check on raw payload BEFORE field stripping, Zod parse, or any write/log
+    const rawL3Violation = detectL3Violation(collectRawProposalL3Surface(rawInput));
+    if (rawL3Violation) {
+      throw new FkbError(
+        'ERR_L3_RAW_FORBIDDEN',
+        `Detected forbidden L3 sensitive pattern (${rawL3Violation}) in propose payload.`,
+        { rule: rawL3Violation },
+      );
+    }
+
+    // Reject client self-filling of server-governed fields BEFORE Zod strips unknown keys (M02 / v1.5)
     assertNoClientSelfFilledGovernanceFields(rawInput);
     const input = parseSchemaOrInvalid(ProposeInputSchema, rawInput);
 
-    // INV-01: Sync L3 check across all free-text fields before any disk/SQLite/log write
+    // INV-01: Sync L3 check across parsed fields as defense-in-depth
     const l3ScanSurface = [
       input.body,
       input.change_summary,
@@ -853,6 +953,7 @@ export class FkbCoreEngine {
       input.frontmatter.source.session_ref ?? '',
       input.frontmatter.redline_l1_summary ?? '',
       input.frontmatter.aliases.join(' '),
+      (input.frontmatter.tags ?? []).join(' '),
       input.frontmatter.ext ? JSON.stringify(input.frontmatter.ext) : '',
     ].join('\n');
     const l3Violation = detectL3Violation(l3ScanSurface);
@@ -907,12 +1008,17 @@ export class FkbCoreEngine {
           existingSnapshot = {
             id: existingRow.id,
             version: existingRow.version,
+            stage: existingRow.stage as ExistingEntrySnapshot['stage'],
             sensitivity: existingRow.sensitivity as ExistingEntrySnapshot['sensitivity'],
             importance: existingRow.importance as ExistingEntrySnapshot['importance'],
             type: existingRow.type as ExistingEntrySnapshot['type'],
+            ...(existingRow.knowledge_kind
+              ? { knowledge_kind: existingRow.knowledge_kind as ExistingEntrySnapshot['knowledge_kind'] }
+              : {}),
             created_by: existingRow.created_by,
             updated_by: existingRow.updated_by,
             is_redline: existingRow.is_redline === 1,
+            is_calibration: existingRow.is_calibration === 1,
           };
 
           if (existingRow.sensitivity === 'L2') {
@@ -929,7 +1035,34 @@ export class FkbCoreEngine {
         // v1.3 Observation validation & server-managed stamping
         let workingInput = input;
         let hasObservationConflict = false;
-        if (input.frontmatter.knowledge_kind === 'observation') {
+        const isTodoProposal =
+          input.frontmatter.type === 'todo' || existingRow?.type === 'todo';
+
+        if (isTodoProposal) {
+          // §4.1.2: 校验不依赖旧密文的待办规则（保持 INV-02 锁态可写）
+          validateTodoMetadataAndStage({
+            input: workingInput,
+            existingRow,
+            indexDb: this.indexDb,
+            nowMs,
+          });
+          // §4.1.3: 待办统一接入 isSuspectedL2；新旧任一触及 L2 时在生成摘要/选存储前统一升敏为 L2
+          const todoL2Triggered =
+            workingInput.frontmatter.sensitivity === 'L2' ||
+            existingRow?.sensitivity === 'L2' ||
+            isSuspectedL2(buildTodoL2ScanSurface(workingInput));
+          if (todoL2Triggered && workingInput.frontmatter.sensitivity !== 'L2') {
+            workingInput = {
+              ...workingInput,
+              frontmatter: {
+                ...workingInput.frontmatter,
+                sensitivity: 'L2',
+              },
+            };
+          }
+        }
+
+        if (workingInput.frontmatter.knowledge_kind === 'observation') {
           if (!ctx.client.can_curate) {
             throw new FkbError(
               'ERR_SPACE_FORBIDDEN',
@@ -940,21 +1073,42 @@ export class FkbCoreEngine {
             this.indexDb,
             this.captureStore,
             ctx,
-            input.frontmatter,
+            workingInput.frontmatter,
             nowMs,
             'propose',
           );
           hasObservationConflict = obsCheck.hasConflict;
           workingInput = {
-            ...input,
+            ...workingInput,
             frontmatter: {
-              ...input.frontmatter,
+              ...workingInput.frontmatter,
               confidence: 'inferred',
               derived_by: ctx.user.user_id,
               derived_at: nowIso,
               evidence: obsCheck.stampedEvidence,
             },
           };
+        }
+
+        // 非旧 L2 待办（新建或旧 L1 待办）在入队/直通前执行完整依赖旧 ext 的校验，并生成单一发布快照
+        let normalizedTodoForAutoCommit: EntryFrontmatter | undefined;
+        if (isTodoProposal && (!existingRow || existingRow.sensitivity === 'L1')) {
+          const oldFm = existingRow ? rowToFrontmatter(existingRow) : undefined;
+          const oldExt = oldFm?.ext ? (extractTodoExt(oldFm.ext) ?? undefined) : undefined;
+          const oldBody = existingRow ? (existingRow.body_plain ?? '') : undefined;
+          const { normalizedFrontmatter } = validateAndNormalizeTodoSnapshot({
+            input: workingInput,
+            existingRow,
+            oldFm,
+            oldExt,
+            oldBody,
+            ctx,
+            indexDb: this.indexDb,
+            controlDb: this.controlDb,
+            nowIso,
+            nowMs,
+          });
+          normalizedTodoForAutoCommit = normalizedFrontmatter;
         }
 
         const batchId = workingInput.batch_id ?? buildAutoBatchId(ctx.client.client_id, nowDate);
@@ -1011,6 +1165,12 @@ export class FkbCoreEngine {
               ? workingInput.frontmatter.owner_id
               : ctx.user.l2_arbiter_user_id;
 
+          // §4.1.4: L2 待办审批摘要严禁复制原始 change_summary、标题、标签或业务扩展信息
+          const safeSummaryLine =
+            involvesL2 && workingInput.frontmatter.type === 'todo'
+              ? `[L2 敏感待办] ${workingInput.action} (${workingInput.frontmatter.domain})`
+              : workingInput.change_summary;
+
           this.controlDb.insertProposal({
             proposal_id: proposalId,
             proposer_user_id: ctx.user.user_id,
@@ -1024,7 +1184,7 @@ export class FkbCoreEngine {
             old_summary_line: existingSnapshot
               ? `${existingSnapshot.id} (v${existingSnapshot.version})`
               : null,
-            new_summary_line: workingInput.change_summary,
+            new_summary_line: safeSummaryLine,
             source_line: `${ctx.user.user_id}/${ctx.client.client_id} (${workingInput.source_capture_ids.length} captures)`,
             payload_ref: payloadRef,
             arbiter_user_id: arbiterUserId,
@@ -1039,7 +1199,11 @@ export class FkbCoreEngine {
           };
         }
 
-        const fm = workingInput.frontmatter;
+        const publishInput =
+          normalizedTodoForAutoCommit !== undefined
+            ? { ...workingInput, frontmatter: normalizedTodoForAutoCommit }
+            : workingInput;
+        const fm = publishInput.frontmatter;
         const response = (sha: string): ProposeOutput => ({
           status: 'COMMITTED',
           entry_id: fm.id,
@@ -1047,11 +1211,15 @@ export class FkbCoreEngine {
           git_commit_sha: sha,
           batch_id: batchId,
         });
+        const precomputedFrontmatter =
+          normalizedTodoForAutoCommit !== undefined
+            ? buildNextFrontmatter(publishInput, existingRow, { nowIso }).next
+            : undefined;
         const commitSha = applyArchive(
           this,
-          workingInput,
+          publishInput,
           {
-            message: `${workingInput.action}(${fm.domain}): ${workingInput.change_summary}`,
+            message: `${publishInput.action}(${fm.domain}): ${publishInput.change_summary}`,
             actorUserId: ctx.user.user_id,
             actorClientId: ctx.client.client_id,
             batchId,
@@ -1062,7 +1230,7 @@ export class FkbCoreEngine {
                 commit_sha: sha,
                 batch_id: batchId,
                 entry_id: fm.id,
-                previous_entry_id: workingInput.target_id ?? null,
+                previous_entry_id: publishInput.target_id ?? null,
                 client_id: ctx.client.client_id,
                 committed_at: nowIso,
               });
@@ -1070,7 +1238,7 @@ export class FkbCoreEngine {
             save(response(sha));
           },
           undefined,
-          { nowIso },
+          { nowIso, ...(precomputedFrontmatter ? { precomputedFrontmatter } : {}) },
         );
         return response(commitSha);
       },
@@ -1331,28 +1499,128 @@ export class FkbCoreEngine {
       };
     }
 
-    const writeSealed =
-      fm.sensitivity === 'L2'
-        ? await this.vaultStore.prepareArchived({
-            id: fm.id,
-            version: fm.version,
-            body: input.body,
-            ext: fm.ext,
-          })
-        : undefined;
-
-    // 解密或加密期间可能有其他裁决；复查后直到状态更新都不让出执行权。
-    if (this.controlDb.getProposal(proposalId)?.status !== 'PENDING') {
-      throw new FkbError('ERR_OPTIMISTIC_LOCK_CONFLICT', '提案已处理');
-    }
-    if (sealed && !this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', '密钥环已锁定');
-
     const actorUserId = actor?.userId ?? prop.arbiter_user_id;
     const originVerified =
       input.frontmatter.knowledge_kind !== 'observation' &&
       input.frontmatter.confidence === 'verified' &&
       input.frontmatter.knowledge_kind !== 'suggestion' &&
       input.frontmatter.knowledge_kind !== 'reference';
+
+    const isTodoProposal = fm.type === 'todo' || existingRow?.type === 'todo';
+    let precomputedTodoFm: EntryFrontmatter | undefined;
+    if (isTodoProposal) {
+      // 先检查归档目标与版本号，版本过期立返 409 并保留待审提案
+      const preOld = checkArchiveTarget(this.indexDb, input, nowMs);
+      // 防止任何待办在批准路径降敏为 L1
+      if (preOld?.sensitivity === 'L2' || isSuspectedL2(buildTodoL2ScanSurface(input))) {
+        input = {
+          ...input,
+          frontmatter: {
+            ...input.frontmatter,
+            sensitivity: 'L2',
+          },
+        };
+      }
+      let oldFm: EntryFrontmatter | undefined;
+      let oldExt: TodoExt | undefined;
+      let oldBody: string | undefined;
+      if (preOld) {
+        if (preOld.sensitivity === 'L2') {
+          if (!this.keyring.isUnlocked) {
+            throw new FkbError('ERR_VAULT_LOCKED', '批准 L2 待办变更前请先解锁密钥环');
+          }
+          if (!this.vaultStore.hasArchived(preOld.id)) {
+            throw new FkbError('ERR_INVALID_ARGUMENT', '旧版 L2 密文缺失，终止发布并保留待审提案');
+          }
+          let oldSealed: SealedArchivedL2Payload;
+          try {
+            oldSealed = await this.vaultStore.unsealArchived(preOld.id);
+          } catch {
+            throw new FkbError('ERR_INVALID_ARGUMENT', '无法解密旧版 L2 密文，终止发布并保留待审提案');
+          }
+          if (oldSealed.id !== preOld.id || oldSealed.version !== preOld.version) {
+            throw new FkbError('ERR_INVALID_ARGUMENT', '旧版 L2 密文 ID 或版本不匹配，终止发布并保留待审提案');
+          }
+          const parsedOldExt = TodoExtSchema.safeParse(oldSealed.ext);
+          if (!parsedOldExt.success) {
+            throw new FkbError('ERR_INVALID_ARGUMENT', '旧版 L2 待办扩展字段损坏，终止发布并保留待审提案');
+          }
+          const stubFm = rowToFrontmatter(preOld);
+          oldFm = {
+            ...stubFm,
+            ...(oldSealed.stub_title !== undefined ? { stub_title: oldSealed.stub_title } : {}),
+            ...(oldSealed.tags !== undefined ? { tags: oldSealed.tags } : {}),
+            ext: parsedOldExt.data,
+          };
+          oldExt = parsedOldExt.data;
+          oldBody = oldSealed.body;
+        } else {
+          oldFm = rowToFrontmatter(preOld);
+          oldExt = extractTodoExt(oldFm.ext) ?? undefined;
+          oldBody = preOld.body_plain ?? '';
+        }
+      }
+
+      const actorUserRow = this.controlDb.getUser(actorUserId);
+      const approveAuthCtx: AuthContext | null = actorUserRow
+        ? {
+            user: {
+              user_id: actorUserRow.user_id,
+              display_name: actorUserRow.display_name,
+              role: actorUserRow.role,
+              allowed_workspaces: parseWorkspacesJson(actorUserRow.allowed_workspaces_json),
+              l2_arbiter_user_id: actorUserRow.l2_arbiter_user_id,
+            },
+            client: {
+              client_id: 'admin-ui',
+              user_id: actorUserRow.user_id,
+              label: 'Admin Console',
+              allowed_audiences: ['private', 'family', 'workspace'],
+              workspace_whitelist: null,
+              can_curate: false,
+            },
+          }
+        : null;
+
+      // §3.2.4 & §4.1.5: 在 prepareArchived 之前完成全部校验并生成唯一最终快照
+      const { normalizedFrontmatter } = validateAndNormalizeTodoSnapshot({
+        input,
+        existingRow: preOld,
+        oldFm,
+        oldExt,
+        oldBody,
+        ctx: approveAuthCtx,
+        indexDb: this.indexDb,
+        controlDb: this.controlDb,
+        nowIso: now,
+        nowMs,
+      });
+      input = { ...input, frontmatter: normalizedFrontmatter };
+      precomputedTodoFm = buildNextFrontmatter(input, preOld, { nowIso: now, originVerified }).next;
+    }
+
+    const effectiveFm = precomputedTodoFm ?? input.frontmatter;
+    const writeSealed =
+      effectiveFm.sensitivity === 'L2'
+        ? await this.vaultStore.prepareArchived({
+            id: effectiveFm.id,
+            version: effectiveFm.version,
+            ...(effectiveFm.type === 'todo'
+              ? { stub_title: effectiveFm.stub_title, tags: effectiveFm.tags ?? [] }
+              : {}),
+            body: input.body,
+            ext: effectiveFm.ext,
+          })
+        : undefined;
+
+    // 解密或加密期间可能有其他裁决或目标版本变更；复查后直到状态更新都不让出执行权。
+    if (this.controlDb.getProposal(proposalId)?.status !== 'PENDING') {
+      throw new FkbError('ERR_OPTIMISTIC_LOCK_CONFLICT', '提案已处理');
+    }
+    if (sealed && !this.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', '密钥环已锁定');
+    if (isTodoProposal) {
+      checkArchiveTarget(this.indexDb, input, nowMs);
+    }
 
     const extraFiles: Array<{ relPath: string; content: string }> = [];
     let decisionGovRecord: DecisionGovernanceRecord | null = null;
@@ -1385,7 +1653,7 @@ export class FkbCoreEngine {
       {
         actorUserId,
         actorClientId: 'admin-ui',
-        message: `approve(${fm.domain}): ${prop.new_summary_line}`,
+        message: `approve(${effectiveFm.domain}): ${prop.new_summary_line}`,
       },
       () => {
         if (!this.controlDb.resolveProposalStatusIfPending(proposalId, 'APPROVED', now)) {
@@ -1396,6 +1664,7 @@ export class FkbCoreEngine {
       {
         nowIso: now,
         originVerified,
+        ...(precomputedTodoFm ? { precomputedFrontmatter: precomputedTodoFm } : {}),
         extraFiles,
         afterIndexUpsert: () => {
           if (decisionGovRecord) {
@@ -1404,17 +1673,17 @@ export class FkbCoreEngine {
         },
       },
     );
-    this.sessionEcho.remove(fm.id);
+    this.sessionEcho.remove(effectiveFm.id);
     if (sealed) this.vaultStore.deleteQuarantine(proposalId);
     this.auditStore.append({
       timestamp: now,
       actor_user_id: actorUserId,
       actor_client_id: 'admin-ui',
       action: 'PROPOSAL_APPROVED',
-      target_ids: [fm.id],
+      target_ids: [effectiveFm.id],
       result: `OK:${proposalId}`,
     });
-    return fm.id;
+    return effectiveFm.id;
   }
 
   /**

@@ -12,6 +12,7 @@ import {
   type SearchInput,
   type SearchItemTrace,
   type SearchOutput,
+  type TodoMetaView,
 } from '@fkb/schema';
 import {
   buildSafeFtsMatchQuery,
@@ -35,6 +36,14 @@ import {
   type ResolvedRevision,
   type TimelineCache,
 } from './temporal.js';
+import {
+  buildTodoBoardSortKey,
+  compareTodoBoardKeys,
+  extractTodoExt,
+  resolveVisibleActiveTodoProject,
+  TODO_DUE_SOON_WINDOW_MS,
+  type TodoBoardSortKey,
+} from './todo-governance.js';
 import { wrapAuthoredData, wrapUntrustedData } from './untrusted.js';
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
@@ -480,7 +489,43 @@ export function buildContext(
     })),
   ].sort((a, b) => a.id.localeCompare(b.id));
 
-  const activeFocus = activeEntries
+  // §5.3 热地图焦点：待办按已逾期 → 进行中 → 其余 q1 → 其余临期 → 其他原有焦点分组排序
+  const todoFocusEntries: Array<{
+    group: number;
+    sortKey: TodoBoardSortKey;
+    item: ContextOutput['active_focus'][number];
+  }> = [];
+  for (const { row, rev } of activeEntries) {
+    const fm = rev.frontmatter;
+    if (fm.type !== 'todo' || fm.sensitivity !== 'L1' || row.stage !== 'archived') continue;
+    const ext = extractTodoExt(fm.ext);
+    if (!ext) continue;
+    if (ext.status === 'backlog' || ext.status === 'done' || ext.status === 'canceled') continue;
+
+    const dueMs = ext.due_at !== undefined ? Date.parse(ext.due_at) : Number.NaN;
+    const isOverdue = Number.isFinite(dueMs) && dueMs < asOfMs;
+    const isDueSoon = Number.isFinite(dueMs) && dueMs <= asOfMs + TODO_DUE_SOON_WINDOW_MS;
+    const isDoing = ext.status === 'doing';
+    const isQ1 = ext.quadrant === 'q1';
+    if (!isDoing && !(ext.status === 'todo' && (isQ1 || isDueSoon))) continue;
+
+    // 待办只进入首个匹配组：0=已逾期，1=进行中，2=其余 q1，3=其余临期
+    const group = isOverdue ? 0 : isDoing ? 1 : isQ1 ? 2 : 3;
+    todoFocusEntries.push({
+      group,
+      sortKey: buildTodoBoardSortKey(fm, ext, 0),
+      item: {
+        id: fm.id,
+        type: fm.type,
+        domain: fm.domain,
+        stub_title: fm.stub_title,
+        updated_at: fm.recorded_at,
+      },
+    });
+  }
+  todoFocusEntries.sort((a, b) => a.group - b.group || compareTodoBoardKeys(a.sortKey, b.sortKey));
+
+  const nonTodoFocus = activeEntries
     .filter(
       ({ rev }) =>
         (rev.frontmatter.type === 'goal' ||
@@ -496,6 +541,11 @@ export function buildContext(
       updated_at: rev.frontmatter.recorded_at,
     }))
     .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || a.id.localeCompare(b.id));
+
+  const activeFocus: ContextOutput['active_focus'] = [
+    ...todoFocusEntries.map((entry) => entry.item),
+    ...nonTodoFocus,
+  ];
 
   let domainPack: ContextOutput['domain_pack'];
   if (input.domain && input.include_domain_pack) {
@@ -595,6 +645,7 @@ interface InternalSearchCandidate {
   item: SearchOutput['results'][number];
   rawScore: number;
   trace: SearchItemTrace;
+  todoSortKey?: TodoBoardSortKey;
 }
 
 /**
@@ -626,6 +677,7 @@ export function searchEntries(
 ): SearchOutput {
   const input = parseOrThrow(SearchInputSchema, rawInput);
   const queries = searchQueries(input.query);
+  const nowMs = now.getTime();
   const asOfIso = input.as_of ?? now.toISOString();
   const asOfMs = Date.parse(asOfIso);
   const occurredAfterMs =
@@ -633,6 +685,23 @@ export function searchEntries(
   const occurredBeforeMs =
     input.occurred_before !== undefined ? Date.parse(input.occurred_before) : undefined;
   const hasEventFilter = occurredAfterMs !== undefined || occurredBeforeMs !== undefined;
+
+  const dueAfterMs = input.due_after !== undefined ? Date.parse(input.due_after) : undefined;
+  const dueBeforeMs = input.due_before !== undefined ? Date.parse(input.due_before) : undefined;
+  const hasDueFilter = dueAfterMs !== undefined || dueBeforeMs !== undefined;
+  const hasTodoSpecificFilter = Boolean(
+    input.todo_statuses?.length ||
+      input.todo_quadrants?.length ||
+      input.project_id !== undefined ||
+      input.without_project === true ||
+      input.assignee_id !== undefined ||
+      input.unassigned === true ||
+      hasDueFilter,
+  );
+  const isTodoScopedSearch =
+    hasTodoSpecificFilter ||
+    Boolean(input.types && input.types.length === 1 && input.types[0] === 'todo');
+  const useTodoBoardSort = input.query.trim().length === 0 && isTodoScopedSearch;
 
   const matchesEventWindow = (occurredAt?: string | null): boolean => {
     if (!hasEventFilter) return true;
@@ -644,13 +713,6 @@ export function searchEntries(
     return true;
   };
 
-  const matchesMetadataFilters = (fm: EntryFrontmatter): boolean => {
-    if (input.domain && fm.domain !== input.domain) return false;
-    if (input.types && !input.types.includes(fm.type)) return false;
-    if (input.tag && !(fm.tags ?? []).includes(input.tag)) return false;
-    return matchesEventWindow(fm.occurred_at);
-  };
-
   const candidates: InternalSearchCandidate[] = [];
 
   // 各轮共用同一时间轴与可见集合。归档独立回退，最后才合并流水和会话回显。
@@ -660,6 +722,79 @@ export function searchEntries(
     .all(...scope.params) as EntryMetaRow[];
   const visibleMeta = allMeta.filter((row) => formatVisibleSpaceFilter(ctx, row));
   const timelineCache = createTimelineCache(indexDb, !input.unconsolidated_only, allMeta);
+
+  const resolveEffectiveTodoProjectId = (fm: EntryFrontmatter, rawProjectId?: string): string | undefined => {
+    if (!rawProjectId) return undefined;
+    const resolved = resolveVisibleActiveTodoProject(
+      indexDb,
+      ctx,
+      rawProjectId,
+      { audience: fm.audience, owner_id: fm.owner_id ?? null, domain: fm.domain },
+      nowMs,
+      timelineCache,
+    );
+    return resolved?.id;
+  };
+
+  const matchesMetadataFilters = (row: EntryMetaRow, fm: EntryFrontmatter): boolean => {
+    if (input.domain && fm.domain !== input.domain) return false;
+    if (input.types && !input.types.includes(fm.type)) return false;
+    if (input.tag && !(fm.tags ?? []).includes(input.tag)) return false;
+    if (!matchesEventWindow(fm.occurred_at)) return false;
+
+    if (isTodoScopedSearch) {
+      if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return false;
+      const ext = extractTodoExt(fm.ext);
+      if (!ext) return false;
+      if (input.todo_statuses && !input.todo_statuses.includes(ext.status)) return false;
+      if (input.todo_quadrants && !input.todo_quadrants.includes(ext.quadrant)) return false;
+      const effectiveProjectId = resolveEffectiveTodoProjectId(fm, ext.project_id);
+      if (input.project_id !== undefined && effectiveProjectId !== input.project_id) return false;
+      if (input.without_project === true && effectiveProjectId !== undefined) return false;
+      if (input.assignee_id !== undefined && ext.assignee_id !== input.assignee_id) return false;
+      if (input.unassigned === true && ext.assignee_id !== undefined) return false;
+      if (hasDueFilter) {
+        if (!ext.due_at) return false;
+        const dueMs = Date.parse(ext.due_at);
+        if (!Number.isFinite(dueMs)) return false;
+        if (dueAfterMs !== undefined && dueMs < dueAfterMs) return false;
+        if (dueBeforeMs !== undefined && dueMs >= dueBeforeMs) return false;
+      }
+    }
+    return true;
+  };
+
+  const buildTodoMetaView = (row: EntryMetaRow, fm: EntryFrontmatter): TodoMetaView | undefined => {
+    if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return undefined;
+    const ext = extractTodoExt(fm.ext);
+    if (!ext) return undefined;
+    const effectiveProjectId = resolveEffectiveTodoProjectId(fm, ext.project_id);
+    return {
+      status: ext.status,
+      quadrant: ext.quadrant,
+      priority: ext.priority,
+      ...(effectiveProjectId !== undefined ? { project_id: effectiveProjectId } : {}),
+      ...(ext.assignee_id !== undefined ? { assignee_id: ext.assignee_id } : {}),
+      ...(ext.due_at !== undefined ? { due_at: ext.due_at } : {}),
+      ...(ext.scheduled_at !== undefined ? { scheduled_at: ext.scheduled_at } : {}),
+      ...(ext.completed_at !== undefined ? { completed_at: ext.completed_at } : {}),
+      is_blocked: Boolean(ext.blocked_reason),
+    };
+  };
+
+  const buildCandidateSortKey = (row: EntryMetaRow, rev: ResolvedRevision): TodoBoardSortKey | undefined => {
+    const fm = rev.frontmatter;
+    if (row.sensitivity !== 'L1' || fm.sensitivity !== 'L1' || fm.type !== 'todo') return undefined;
+    const ext = extractTodoExt(fm.ext);
+    if (!ext) return undefined;
+    const stageRank =
+      rev.validity === 'effective' && fm.stage === 'archived'
+        ? 0
+        : rev.validity === 'effective' && fm.stage === 'frozen'
+          ? 1
+          : 2;
+    return buildTodoBoardSortKey(fm, ext, stageRank);
+  };
   for (const [round, queryLower] of queries.entries()) {
     if (input.unconsolidated_only || candidates.length > 0) break;
     const matchesAlias = (alias: string) => normalizeTerm(alias) === queryLower;
@@ -719,6 +854,8 @@ export function searchEntries(
           return !t || (t.stage !== 'deleted' && formatVisibleSpaceFilter(ctx, t));
         });
 
+      const todoMeta = buildTodoMetaView(row, fm);
+
       return {
         id: fm.id,
         source_kind: 'archived',
@@ -744,6 +881,7 @@ export function searchEntries(
         related_entity_ids: relatedEntityIds,
         ...(decisionState ? { decision_state: decisionState } : {}),
         ...(obsStatus ? { observation_status: obsStatus } : {}),
+        ...(todoMeta ? { todo_meta: todoMeta } : {}),
       };
     };
 
@@ -803,7 +941,7 @@ export function searchEntries(
           }
 
           effectiveEntries.set(row.id, eff);
-          if (matchesMetadataFilters(fm)) {
+          if (matchesMetadataFilters(row, fm)) {
             const exactAliasHit = queryLower.length > 0 && fm.aliases.some(matchesAlias);
             const exactTagHit =
               queryLower.length > 0 && (fm.tags ?? []).some((t) => t.toLowerCase() === queryLower);
@@ -838,6 +976,7 @@ export function searchEntries(
               candidates.push({
                 item: buildArchivedItem(row, eff, score, obsStatus),
                 rawScore: score,
+                todoSortKey: buildCandidateSortKey(row, eff),
                 trace: {
                   matched_by: matchedBy,
                   fts_rank: ftsRank ?? null,
@@ -892,7 +1031,7 @@ export function searchEntries(
       for (const [id, { meta, rev, channel }] of guidedTargets.entries()) {
         if (directMatchedIds.has(id)) continue;
         if (!formatVisibleSpaceFilter(ctx, meta)) continue;
-        if (!matchesMetadataFilters(rev.frontmatter)) continue;
+        if (!matchesMetadataFilters(meta, rev.frontmatter)) continue;
         let obsStatus: SearchOutput['results'][number]['observation_status'];
         if (rev.frontmatter.knowledge_kind === 'observation') {
           const obsEval = evaluateObservationAtRead(indexDb, ctx, rev.frontmatter, asOfMs, timelineCache);
@@ -906,6 +1045,7 @@ export function searchEntries(
         candidates.push({
           item: buildArchivedItem(meta, rev, score, obsStatus),
           rawScore: score,
+          todoSortKey: buildCandidateSortKey(meta, rev),
           trace: {
             matched_by: [channel],
             fts_rank: null,
@@ -935,7 +1075,7 @@ export function searchEntries(
           if (directMatchedIds.has(neighbor.id)) continue;
           const eff = effectiveEntries.get(neighbor.id);
           if (!eff) continue;
-          if (!matchesMetadataFilters(eff.frontmatter)) continue;
+          if (!matchesMetadataFilters(neighbor, eff.frontmatter)) continue;
 
           let obsStatus: SearchOutput['results'][number]['observation_status'];
           if (eff.frontmatter.knowledge_kind === 'observation') {
@@ -952,6 +1092,7 @@ export function searchEntries(
           candidates.push({
             item: buildArchivedItem(neighbor, eff, score, obsStatus),
             rawScore: score,
+            todoSortKey: buildCandidateSortKey(neighbor, eff),
             trace: {
               matched_by: ['entity_one_hop'],
               fts_rank: null,
@@ -980,7 +1121,7 @@ export function searchEntries(
           ) {
             continue;
           }
-          if (!matchesMetadataFilters(fm)) continue;
+          if (!matchesMetadataFilters(row, fm)) continue;
 
           let obsStatus: SearchOutput['results'][number]['observation_status'];
           if (fm.knowledge_kind === 'observation') {
@@ -1018,6 +1159,7 @@ export function searchEntries(
           candidates.push({
             item: buildArchivedItem(row, rev, score, obsStatus),
             rawScore: score,
+            todoSortKey: buildCandidateSortKey(row, rev),
             trace: {
               matched_by: matchedBy,
               fts_rank: ftsRank ?? null,
@@ -1033,10 +1175,11 @@ export function searchEntries(
     }
   }
 
-  // 近期L1流水与会话回显：显式历史查询 (`include_history` 或 `as_of`) 或按标签筛选时不混入。
+  // 近期L1流水与会话回显：显式历史查询 (`include_history` 或 `as_of`)、待办专属查询或按标签筛选时不混入。
   const isExplicitHistoryQuery = input.include_history || input.as_of !== undefined;
   if (
     !input.tag &&
+    !isTodoScopedSearch &&
     !isExplicitHistoryQuery &&
     (input.include_recent_captures || input.unconsolidated_only)
   ) {
@@ -1128,12 +1271,25 @@ export function searchEntries(
     }
   }
 
-  candidates.sort(
-    (a, b) =>
-      b.rawScore - a.rawScore ||
-      a.item.id.localeCompare(b.item.id) ||
-      (b.item.version ?? 0) - (a.item.version ?? 0),
-  );
+  if (useTodoBoardSort) {
+    candidates.sort((a, b) => {
+      if (a.todoSortKey && b.todoSortKey) {
+        return compareTodoBoardKeys(a.todoSortKey, b.todoSortKey);
+      }
+      return (
+        b.rawScore - a.rawScore ||
+        a.item.id.localeCompare(b.item.id) ||
+        (b.item.version ?? 0) - (a.item.version ?? 0)
+      );
+    });
+  } else {
+    candidates.sort(
+      (a, b) =>
+        b.rawScore - a.rawScore ||
+        a.item.id.localeCompare(b.item.id) ||
+        (b.item.version ?? 0) - (a.item.version ?? 0),
+    );
+  }
 
   const total = candidates.length;
   const sliced = candidates.slice(0, input.limit).map((cand) => {

@@ -9,13 +9,13 @@ interface SlicePlan {
   entries: SliceEntry[];
 }
 
-function entryFor(row: EntryMetaRow, body: string | null): SliceEntry {
+function entryFor(row: EntryMetaRow, body: string | null, stubTitle = row.stub_title): SliceEntry {
   return {
     id: row.id,
     version: row.version,
     type: row.type as EntryFrontmatter['type'],
     sensitivity: row.sensitivity as EntryFrontmatter['sensitivity'],
-    stub_title: row.stub_title,
+    stub_title: stubTitle,
     body,
     locked_l2: false,
     ...(body === null ? { body_truncated: true as const } : {}),
@@ -39,13 +39,26 @@ export function planEntitySlice(rows: EntryMetaRow[], offset: number, readerUser
 }
 
 /** 已选前缀不因解密后的体积变化而丢失，无法内联的 L2 明确返回存根。 */
-export function completeEntitySlice(plan: SlicePlan, bodyFor: (row: EntryMetaRow) => string): SliceEntry[] {
+export function completeEntitySlice(
+  plan: SlicePlan,
+  bodyFor: (row: EntryMetaRow) => string,
+  titleFor?: (row: EntryMetaRow) => string,
+): SliceEntry[] {
   const entries = [...plan.entries];
   plan.rows.forEach((row, index) => {
     if (row.sensitivity !== 'L2') return;
+    const resolvedTitle = titleFor ? titleFor(row) : row.stub_title;
     const candidate = [...entries];
-    candidate[index] = entryFor(row, bodyFor(row));
-    if (JSON.stringify(candidate).length <= MAX_SLICE_CHARS) entries[index] = candidate[index]!;
+    candidate[index] = entryFor(row, bodyFor(row), resolvedTitle);
+    if (JSON.stringify(candidate).length <= MAX_SLICE_CHARS) {
+      entries[index] = candidate[index]!;
+    } else if (resolvedTitle !== row.stub_title) {
+      const stubCandidate = [...entries];
+      stubCandidate[index] = entryFor(row, null, resolvedTitle);
+      if (JSON.stringify(stubCandidate).length <= MAX_SLICE_CHARS) {
+        entries[index] = stubCandidate[index]!;
+      }
+    }
   });
   return entries;
 }

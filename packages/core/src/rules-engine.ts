@@ -9,12 +9,15 @@ import type { AuthContext } from './authz.js';
 export interface ExistingEntrySnapshot {
   id: string;
   version: number;
+  stage?: EntryFrontmatter['stage'];
   sensitivity: 'L1' | 'L2' | 'L3_POINTER';
   importance: 'routine' | 'high' | 'critical';
   type: EntryFrontmatter['type'];
+  knowledge_kind?: EntryFrontmatter['knowledge_kind'];
   created_by: string;
   updated_by: string;
   is_redline: boolean;
+  is_calibration?: boolean;
 }
 
 export interface ProposalRoutingInput {
@@ -86,6 +89,83 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
 
   // P6: Coding workspace scope guardrail
   assertValidCodingScope(frontmatter);
+
+  // v1.5 Todo routing table (§4.2): only routine L1 todo create / same-ID supersede / freeze / unfreeze bypasses dry_run
+  if (frontmatter.type === 'todo' || existing?.type === 'todo') {
+    if (existing && (existing.type === 'todo') !== (frontmatter.type === 'todo')) {
+      throw new FkbError('ERR_INVALID_ARGUMENT', '禁止跨类型转换为待办或将待办转为其他类型');
+    }
+    if (existing && frontmatter.id !== existing.id) {
+      throw new FkbError('ERR_INVALID_ARGUMENT', '待办仅支持同 ID 原位更新，禁止跨 ID 取代');
+    }
+    if (action === 'merge_entity') {
+      throw new FkbError('ERR_INVALID_ARGUMENT', '待办不支持 merge_entity 动作');
+    }
+    if (
+      (frontmatter.knowledge_kind !== undefined && frontmatter.knowledge_kind !== 'assertion') ||
+      (existing?.knowledge_kind !== undefined && existing.knowledge_kind !== 'assertion')
+    ) {
+      throw new FkbError('ERR_INVALID_ARGUMENT', '待办仅接受直接陈述或未标注性质');
+    }
+
+    // 1. L2 involved -> SENSITIVITY_FUSE
+    if (frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {
+      return {
+        kind: 'QUEUE',
+        exceptionType: 'SENSITIVITY_FUSE',
+        reason: 'L2 sensitive todo changes require arbiter confirmation',
+      };
+    }
+
+    // 2. deprecate -> DESTRUCTIVE
+    if (action === 'deprecate') {
+      return {
+        kind: 'QUEUE',
+        exceptionType: 'DESTRUCTIVE',
+        reason: 'Destructive action "deprecate" requires confirmation',
+      };
+    }
+
+    // 3. Redline / calibration / non-routine importance (new or existing) -> HIGH_IMPORTANCE
+    if (
+      frontmatter.is_redline ||
+      existing?.is_redline ||
+      frontmatter.is_calibration ||
+      existing?.is_calibration ||
+      frontmatter.importance !== 'routine' ||
+      (existing !== null && existing !== undefined && existing.importance !== 'routine')
+    ) {
+      return {
+        kind: 'QUEUE',
+        exceptionType: 'HIGH_IMPORTANCE',
+        reason: 'High/critical importance, redline, or calibration todo requires confirmation',
+      };
+    }
+
+    // 4. Steward quota circuit breaker (P5)
+    if (ctx.client.can_curate) {
+      if (stewardBatchCount >= STEWARD_MAX_PER_BATCH || steward24hCount >= STEWARD_MAX_PER_24H) {
+        return {
+          kind: 'QUEUE',
+          exceptionType: 'QUOTA_CIRCUIT_BREAK',
+          reason: `Steward auto-commit quota exceeded (batch=${stewardBatchCount}/${STEWARD_MAX_PER_BATCH}, 24h=${steward24hCount}/${STEWARD_MAX_PER_24H})`,
+        };
+      }
+    }
+
+    // 5. Routine L1 todo create / same-ID supersede / freeze / unfreeze -> AUTO_COMMIT (exempt from dry_run)
+    if (
+      frontmatter.sensitivity === 'L1' &&
+      (action === 'create' ||
+        (existing !== null &&
+          existing !== undefined &&
+          (action === 'supersede' || action === 'freeze' || action === 'unfreeze')))
+    ) {
+      return { kind: 'AUTO_COMMIT' };
+    }
+
+    throw new FkbError('ERR_INVALID_ARGUMENT', '非法待办流转请求');
+  }
 
   // 1. L2 involved -> SENSITIVITY_FUSE
   if (frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {

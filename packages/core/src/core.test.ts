@@ -82,6 +82,10 @@ describe('@fkb/core primitives', () => {
     expect(isSuspectedL2('定制柜刚付了二期款 18000，尾款 9500')).toBe(true);
     expect(isSuspectedL2('布洛芬混悬液单次 6ml')).toBe(true);
     expect(isSuspectedL2('今天新买两包 200g A4 白卡纸')).toBe(false);
+    expect(isSuspectedL2('从流水 01M9W8FS2DR5830PP8RE0SFJMC 整理归档：整理工具箱')).toBe(false);
+    expect(isSuspectedL2('连续跟进 2weeks 观察')).toBe(false);
+    expect(isSuspectedL2('预计花费 3.5w 左右')).toBe(true);
+    expect(isSuspectedL2('续费 200rmb / 50usd')).toBe(true);
     expect(isSuspectedL2('普通内容', 'L2')).toBe(true);
   });
 
@@ -237,5 +241,110 @@ describe('@fkb/core primitives', () => {
         steward24hCount: 0,
       }),
     ).toThrow('workspace/coding scope');
+  });
+
+  it('routes routine L1 todo fast-track exempt from dry_run while enforcing safety guardrails', () => {
+    const todoFm: EntryFrontmatter = {
+      ...baseFm,
+      id: '01J00000000000000000000910',
+      type: 'todo',
+      ext: { status: 'todo', quadrant: 'q2', priority: 'medium' },
+    };
+
+    // Routine L1 todo create bypasses dry_run=true
+    expect(
+      evaluateProposalRoute({
+        ctx: memberCtx,
+        action: 'create',
+        frontmatter: todoFm,
+        dryRun: true,
+        stewardBatchCount: 0,
+        steward24hCount: 0,
+      }),
+    ).toEqual({ kind: 'AUTO_COMMIT' });
+
+    // Cross-member family L1 todo update bypasses CONFLICT & dry_run
+    expect(
+      evaluateProposalRoute({
+        ctx: memberCtx,
+        action: 'supersede',
+        frontmatter: { ...todoFm, version: 2, updated_by: 'u_member_01' },
+        existing: {
+          id: todoFm.id,
+          version: 1,
+          stage: 'archived',
+          sensitivity: 'L1',
+          importance: 'routine',
+          type: 'todo',
+          created_by: 'u_admin',
+          updated_by: 'u_admin',
+          is_redline: false,
+          is_calibration: false,
+        },
+        dryRun: true,
+        stewardBatchCount: 0,
+        steward24hCount: 0,
+      }),
+    ).toEqual({ kind: 'AUTO_COMMIT' });
+
+    // Clearing old is_calibration / high importance still routes to HIGH_IMPORTANCE
+    expect(
+      evaluateProposalRoute({
+        ctx: memberCtx,
+        action: 'supersede',
+        frontmatter: { ...todoFm, version: 2, is_calibration: false },
+        existing: {
+          id: todoFm.id,
+          version: 1,
+          stage: 'archived',
+          sensitivity: 'L1',
+          importance: 'routine',
+          type: 'todo',
+          created_by: 'u_admin',
+          updated_by: 'u_admin',
+          is_redline: false,
+          is_calibration: true,
+        },
+        dryRun: false,
+        stewardBatchCount: 0,
+        steward24hCount: 0,
+      }),
+    ).toMatchObject({ kind: 'QUEUE', exceptionType: 'HIGH_IMPORTANCE' });
+
+    // Cross-type conversion rejected
+    expect(() =>
+      evaluateProposalRoute({
+        ctx: memberCtx,
+        action: 'supersede',
+        frontmatter: { ...todoFm, version: 2 },
+        existing: {
+          id: todoFm.id,
+          version: 1,
+          stage: 'archived',
+          sensitivity: 'L1',
+          importance: 'routine',
+          type: 'fact',
+          created_by: 'u_admin',
+          updated_by: 'u_admin',
+          is_redline: false,
+          is_calibration: false,
+        },
+        dryRun: false,
+        stewardBatchCount: 0,
+        steward24hCount: 0,
+      }),
+    ).toThrow('禁止跨类型转换');
+
+    // Steward P5 quota still guards can_curate=true todo commits
+    expect(
+      evaluateProposalRoute({
+        ctx: stewardCtx,
+        action: 'create',
+        frontmatter: todoFm,
+        dryRun: false,
+        stewardBatchCount: 8,
+        steward24hCount: 8,
+      }),
+    ).toMatchObject({ kind: 'QUEUE', exceptionType: 'QUOTA_CIRCUIT_BREAK' });
   });
 });
