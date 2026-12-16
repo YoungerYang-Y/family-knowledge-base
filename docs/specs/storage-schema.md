@@ -1,6 +1,6 @@
 # 存储层 Schema 与物理文件格式规范
 
-> **所属模块**：`@fkb/storage` | **当前状态**：Step 1 已全部落地（双 SQLite / Git 事务 / `vault_l2` / 月分片 JSONL 与哈希链审计 / CAS / `fts-segmenter` / `rebuildIndex` 及 CLI）
+> **所属模块**：`@fkb/storage` | **当前状态**：已落地（双 SQLite / v1.6 多因子认证表与迁移 / v1.7 只读启动预检 / Git 事务 / `vault_l2` / 月分片 JSONL 与哈希链审计 / CAS / `fts-segmenter` / `rebuildIndex` 及 CLI）
 
 本规范定义 `/var/lib/fkb` 下双 SQLite 数据库的精确 DDL，以及 Git Markdown、`age` 密文文件、月分片 JSONL 与 CAS 附件的落盘格式契约。
 
@@ -23,8 +23,17 @@ CREATE TABLE users (
   l2_arbiter_user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISABLED')),
   created_at TEXT NOT NULL,
-  admin_password_hash TEXT,              -- scrypt 个人管理面口令摘要（v1.2）
-  totp_secret TEXT                       -- 可选个人 TOTP 密钥（v1.2）
+  admin_password_hash TEXT,              -- scrypt 个人管理面口令摘要
+  totp_secret TEXT,                      -- v1.2 旧明文字段（v1.6 迁移加密后置 NULL 并停用）
+  web_state TEXT NOT NULL DEFAULT 'UNPROVISIONED' CHECK (
+    web_state IN ('UNPROVISIONED', 'PENDING_ACTIVATION', 'PENDING_MFA_BIND', 'ACTIVE', 'DR_UNVERIFIED')
+  ),
+  totp_secret_enc TEXT,                  -- v1.6 AES-256-GCM(authKey, AAD=fkb-totp-v1:<user_id>) 加密的个人 TOTP 密钥
+  totp_binding_id TEXT,                  -- v1.6 当前有效 TOTP 绑定 ULID（换绑时轮换）
+  totp_confirmed_at TEXT,                -- v1.6 首个动态码确认时间戳
+  mfa_ever_bound INTEGER NOT NULL DEFAULT 0 CHECK (mfa_ever_bound IN (0, 1)),
+  recovery_codes_pending_claim INTEGER NOT NULL DEFAULT 0 CHECK (recovery_codes_pending_claim IN (0, 1)),
+  dr_reconfirm_allowed INTEGER NOT NULL DEFAULT 0 CHECK (dr_reconfirm_allowed IN (0, 1))
 );
 
 CREATE TABLE client_credentials (
@@ -100,7 +109,8 @@ CREATE TABLE idempotency_store (
   PRIMARY KEY (idem_key, client_id)
 );
 
--- 关键键：last_steward_sync_at | auto_archive_dry_run | last_reconciled_git_head | admin_session_auth_enabled | idempotency_key_check
+-- 关键键：last_steward_sync_at | auto_archive_dry_run | last_reconciled_git_head | idempotency_key_check
+-- v1.6 键：admin_auth_key_check | admin_bootstrap_login_required | v16_auth_migrated_at | dr_state | last_dr_batch_id
 CREATE TABLE system_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -118,16 +128,118 @@ CREATE TABLE auto_commit_batches (
   reverted_at TEXT
 );
 
+-- v1.6 一次性激活码、30 分钟密码重置码与 CLI 应急恢复码（仅存 SHA-256 摘要，绑定账号、用途与签发时角色）
+CREATE TABLE web_auth_codes (
+  code_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  purpose TEXT NOT NULL CHECK (purpose IN ('ACTIVATE', 'RESET_PASSWORD', 'EMERGENCY_RECOVER')),
+  code_hash TEXT NOT NULL,
+  issued_by TEXT NOT NULL,
+  issued_role TEXT NOT NULL CHECK (issued_role IN ('admin', 'member')),
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- v1.6 未确认 TOTP 绑定暂存（AES-256-GCM + AAD 加密，首码确认前不替代旧绑定，过期或重发即失效）
+CREATE TABLE mfa_pending_enrollments (
+  enrollment_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  flow_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('INITIAL_BIND', 'MEMBER_ENABLE', 'REBIND', 'RECOVERY_REBIND')),
+  secret_enc TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  invalidated_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- v1.6 一次性恢复码（每组 10 个，绑定 totp_binding_id，仅存 SHA-256 摘要，消费一次即失效）
+CREATE TABLE recovery_codes (
+  code_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  binding_id TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- v1.6 TOTP 30 秒时间步原子防重放表（按 binding_id + time_step 主键防并发/重启重放）
+CREATE TABLE totp_used_steps (
+  binding_id TEXT NOT NULL,
+  time_step INTEGER NOT NULL,
+  user_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  used_at TEXT NOT NULL,
+  PRIMARY KEY (binding_id, time_step)
+);
+
+-- v1.6 短期一次性中间认证流程（登录第二步 / 激活绑定 / 恢复重绑 / 应急恢复 / 灾备重验）
+CREATE TABLE web_auth_flows (
+  flow_id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  purpose TEXT NOT NULL CHECK (
+    purpose IN ('LOGIN_TOTP', 'ACTIVATE_BIND', 'RECOVERY_REBIND', 'EMERGENCY_RECOVER', 'DR_RECONFIRM')
+  ),
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- v1.6 服务端追踪正式管理面会话（固定 8 小时，独立撤销，仅存 SHA-256 摘要）
+CREATE TABLE web_sessions (
+  session_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  token_hash TEXT NOT NULL UNIQUE,
+  user_agent_label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+-- v1.6 成员专用可信设备（固定 30 天不续期，管理员禁止创建/使用，仅存 SHA-256 摘要）
+CREATE TABLE trusted_devices (
+  device_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  token_hash TEXT NOT NULL UNIQUE,
+  device_label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_used_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+-- v1.6 认证失败限流桶（按 purpose + account/verified-ip 独立计数，5 次失败封禁 15 分钟）
+CREATE TABLE auth_rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  failure_count INTEGER NOT NULL,
+  banned_until_ms INTEGER NOT NULL DEFAULT 0,
+  last_failed_at_ms INTEGER NOT NULL
+);
+
 CREATE INDEX idx_batches_lookup ON auto_commit_batches(batch_id, committed_at);
 CREATE INDEX idx_batches_quota ON auto_commit_batches(client_id, committed_at);
 CREATE INDEX idx_proposals_pending ON proposals_queue(status, created_at);
 CREATE INDEX idx_tickets_lookup ON access_tickets(client_id, status);
 CREATE INDEX idx_idempotency_created ON idempotency_store(created_at);
+CREATE INDEX idx_web_auth_codes_user ON web_auth_codes(user_id, purpose, created_at);
+CREATE INDEX idx_mfa_pending_user ON mfa_pending_enrollments(user_id, created_at);
+CREATE INDEX idx_recovery_codes_user ON recovery_codes(user_id, binding_id);
+CREATE INDEX idx_web_auth_flows_user ON web_auth_flows(user_id, purpose);
+CREATE INDEX idx_web_sessions_user ON web_sessions(user_id, revoked_at);
+CREATE INDEX idx_trusted_devices_user ON trusted_devices(user_id, revoked_at);
 ```
 
 ---
 
 幂等 HMAC 默认使用 `config/idempotency.key`（随机 32 字节的 64 位小写十六进制表示，文件权限 0600），显式 `FKB_IDEMPOTENCY_HMAC_KEY` 优先。控制库 `system_state.idempotency_key_check` 保存固定输入的 HMAC 用于校验密钥，恢复时遵循[密钥配对说明](../runbooks/backup-and-restore.md)。定时巡检会通过 `idx_idempotency_created` 清理 30 天前的过期幂等记录，避免控制库与每日在线备份快照单调膨胀。
+
+**v1.6 独立认证密钥与 v1.7 备份目录协议**：
+- 个人 TOTP 密文加密密钥由宿主机独立文件（默认 `/etc/fkb/auth/admin-auth.key`，容器只读挂载至 `/run/secrets/fkb_admin_auth_key`，权限 `0400`/`0600`）提供，与 `/var/lib/fkb` 分开存储和加密备份；`system_state.admin_auth_key_check` 记录其固定常量 HMAC 指纹用于启动与灾备恢复核对。
+- `state/backup/`（权限 `0700`）仅保存运行时快照协调文件：服务端以随机 UUID 临时文件 `.protocol-<UUID>` 原子重命名为 `protocol`（内容 `v1 <PID> <starttime>`）；宿主机或容器侧 `backup-request` 原子发布 `request`（内容 `<UUID>\n`）；服务端同步完成 `VACUUM INTO` 与源树复制后原子发布 `ready/`（含 `ready/.request-id`）及 `complete-<UUID>`（或失败标记 `failed-<UUID>`）；Restic 备份与 `forget` 均成功后由低权限 helper 原子更新 `last-success`。
 
 ## 2. 派生索引数据库（`state/index.sqlite`）
 

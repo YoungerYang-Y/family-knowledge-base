@@ -43,7 +43,7 @@
 ## 3. L3 强特征拒止与 P2 防误杀
 
 实现位于 [packages/crypto/src/l3-detector.ts](../../packages/crypto/src/l3-detector.ts)：
-- 覆盖中国 18 位身份证（含 GB 11643 校验位）、PEM 私钥块、age 私钥、阿里云 `LTAI` AK、`sk-`/`ghp_`/`fkb_live_` 等 API 凭证。
+- 覆盖中国 18 位身份证（含 GB 11643 校验位）、PEM 私钥块、age 私钥、阿里云 `LTAI` AK、`sk-`/`ghp_`/`fkb_live_` 等 API 凭证，以及 v1.6 新增的 `TOTP_OTPAUTH_URI`（`otpauth://totp|hotp/...`）与 `FKB_AUTH_SECRET`（`fkb_(act|rst|emg|rec|sess|dev|mfa|authkey)_*` 一次性认证/恢复/会话令牌），严禁进入知识库、审计流或检索索引。
 - 银行卡 PAN 须同时满足 **主流卡组织 BIN（银联 62 / Visa 4 / MC 51–55 & 2221–2720 / Amex 34 & 37 十五位 / JCB 3528–3589）+ Luhn 校验**。
 - **P2 语境豁免**：前后 24 字命中 `订单|运单|快递|物流|单号|序列号|条码|型号|SN|NO.` 时豁免误杀；若同窗口同时出现金融关键词（`银行卡|信用卡|借记卡|卡号|银联|Visa|Mastercard|Amex|CVV|账单`），触发反豁免继续拦截。
 
@@ -52,7 +52,11 @@
 - 成员写入触发 L2 熔断时，严禁返回报错或“待审查”字样，统一返回 `SEALED_PENDING_ARCHIVE` 温和提示。
 - 服务端维护进程内 `SessionEchoCache`（≤ 100 条、临时密钥加密、绑定 `user_id + client_id`、TTL 30 分钟到期清零、绝不落盘），确保本人同客户端在 30 分钟内通过 `search(include_recent_captures:true)` 仍可读回，消除“刚记的话消失了”的错觉；裁决入库后自动去重。
 
-## 5. 管理面与附件防线
+## 5. 管理面多因子防线、附件安全与容器启动边界
 
-- **管理面**：默认仅监听 `127.0.0.1:8788`（SSH 隧道访问）；如确需公网暴露，强制高熵主口令 + RFC 6238 TOTP + 5 次失败封禁 IP。
+- **管理面多因子认证（v1.6）**：默认仅绑定 `127.0.0.1:8788`（经 Tailscale Serve 私网 HTTPS 或 SSH 隧道访问），彻底废止匿名回环登录与全局共享凭据。
+  - **角色与独立认证密钥**：`admin` 每次必须完成「个人密码 + 个人 TOTP」两步登录且禁止可信设备；`member` 可选启用个人 TOTP 并可勾选 30 天固定到期可信设备（不自动续期、仅免第二步）。个人 TOTP 密钥使用独立于 L2 密钥环的认证密钥（AES-256-GCM + AAD）加密，L2 `LOCKED` 时正常登录；认证密钥缺失或错配时 fail-closed 返回 503，绝不降级免验。
+  - **防重放、限流与即时撤销**：TOTP 时间步通过 `totp_used_steps` 原子落库防并发与重启重放，刚用于登录的同一时间步动态码不可立即复用于批准 L2 票据；默认回环与 SSH 隧道按账号独立累计 5 次失败封禁 15 分钟（第一步密码通过不清零计数、忽略客户端伪造 `X-Forwarded-For`），仅对可靠非回环对端 IP 叠加 IP 封禁；启用/换绑 MFA、改密/重置密码、恢复、禁用或角色变更立即撤销全部旧会话与可信设备。
+  - **最后一位管理员与灾备保护**：写事务内强制保持至少一名有效管理员（`role=admin ∧ status=ACTIVE ∧ web_state=ACTIVE ∧ 个人密码 ∧ 已确认个人 TOTP`）；控制库旧快照回退须离线执行 `admin-auth dr-prepare` 核对配对密钥并清空全部旧会话/设备/恢复码，经逐人核实重验并在 L2 `LOCKED` 态由有效管理员完成 2FA 登录后才解除受限模式。一次性密钥（Bearer、激活码、重置码）仅通过绑定当前会话的一次性 `secret_flash` 信封展示，严禁进入 URL、日志或审计。
+- **容器首装交付与只读启动预检（v1.7）**：容器首装通过 `init-vault --passphrase-file --delivery-file` 从 `0400`/`0600` 只读文件读取主口令，仅向数据目录外 `0700` 目录独占写出 `0600` 交付文件，stdout/stderr 绝不回显口令或 Bearer；生产启动与离线 `reconcile` 共享只读预检 `preflightProductionDataDir`，缺盘、属主错误、空控制库或缺失关键目录时在任何建目录/可写开库前拒绝启动。
 - **附件上传（`POST /api/attachments`）**：不走 MCP 参数；MIME 白名单拒绝可执行文件；文本/PDF/文件名同步过 L3 强特征检测；通过后按 SHA-256 写入 `cas/` 去重。

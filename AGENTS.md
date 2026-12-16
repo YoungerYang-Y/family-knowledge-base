@@ -41,9 +41,10 @@
 - **SQLite 与分词**：使用 `better-sqlite3`（WAL 模式、`synchronous=NORMAL`、`foreign_keys=ON`）；中文全文检索统一通过 `@fkb/storage` 的 `tokenizeForFtsIndex` / `buildSafeFtsMatchQuery`（基于 `Intl.Segmenter('zh-CN')`）。
 - **防注入边界**：向 Agent 返回未归档流水或非本用户自由文本时，必须包裹 `[[UNTRUSTED_DATA_BEGIN by="{user_id}"]]...[[UNTRUSTED_DATA_END]]`。
 - **2C2G 友好**：禁止引入重量级原生 C++ 编译依赖或本地 embedding 推理库。
+- **模块化与单文件体量控制**：按职责边界拆分高内聚子模块，禁止将多组正交职责堆叠为上千行的大单文件（新增或重构的业务源码与测试文件建议控制在 400–500 行以内，超出时按领域/流程拆分子模块并保持单向无环导入）。
 - **目录物理边界**：
   - `ops/` 仅存放纯静态部署配置与零 Node 依赖的 POSIX Shell 脚本（`systemd/`、`caddy/`、`break-glass/`、`skill/SKILL.canonical.md`），**禁止在 `ops/` 下放 `.ts` 代码**。
-  - 所有 TypeScript 运维命令行（`reconcile`、`bootstrap`、`init-vault`、`compile-skill`）统一放在 `apps/server/src/cli/`，随服务编译至 `dist/cli/*.js` 供生产环境直接用 `node` 执行。
+  - 所有 TypeScript 运维命令行（`reconcile`、`bootstrap`、`init-vault`、`compile-skill`、`admin-auth`、`backup-request`）统一放在 `apps/server/src/cli/`，随服务编译至 `dist/cli/*.js` 供生产环境直接用 `node` 执行。
   - 所有子包严格保持 `src/` 单根结构（如测试种子统一放在 `packages/eval/src/fixtures/`，禁止建在 `src/` 之外破坏 `rootDir`）。
 
 ## 4. 变更后的必跑验证

@@ -9,7 +9,13 @@
 | **Step 3：服务组装与部署**（代码已完成，待上机部署） | `apps/server` 挂载 `/mcp`、Bearer 网关、`/api/attachments`、Hono SSR Admin UI、守护巡检与 Webhook；Caddy/systemd/Restic 上线并开启 `dry_run=true` | 生产环境稳定运行，上线当天完成 P1 创世导入与 P8 逃生包冷备 |
 | **Step 4：种子、20 题与转正**（代码已完成，待实机 14 天 dry-run 观察） | `packages/eval` 15 归档 + 2 流水种子集、20 题跨模型回归运行器（Q01–Q20）、各端 Skill 编译脚本；连续 14 天 `dry_run` 观察 | 满足转正四项硬指标后将 `auto_archive_dry_run` 切为 `false` |
 
-后续版本已按[长期记忆与召回演进方案](./memory-retrieval-evolution.md)完成 v1.2–v1.4 全量工程代码与 M01–M12 独立评测落地（v1.2 时点有效性/历史精确读取/知识性质与多用户会话决定确认/检索诊断，v1.3 带证据观察与来源去重计票，v1.4 实体一跳关系类型与问题场景域包）。现有 Q01–Q20 与 14 天 dry-run 转正条件保持不变。
+后续版本演进进展：
+- **v1.2–v1.4**：已按[长期记忆与召回演进方案](./memory-retrieval-evolution.md)完成全量工程代码与 M01–M12 独立评测落地（v1.2 时点有效性/历史精确读取/知识性质与多用户会话决定确认/检索诊断，v1.3 带证据观察与来源去重计票，v1.4 实体一跳关系类型与问题场景域包）。
+- **v1.5**：已按[待办事项与四象限看板方案](./v1.5-todo-management.md)完成核心引擎、管理台双视图与 AC1–AC13 验收落地。
+- **v1.6**：已按[管理面多因子登录方案](./v1.6-mfa-authentication.md)完成个人账号两步登录、管理员强制 TOTP、成员可选 MFA 与 30 天可信设备、8 小时服务端会话、恢复码/换绑/CLI 应急恢复与控制库灾备清理及全部 10 项验收测试。
+- **v1.7**：已按[单机容器化部署与私网接入方案](./v1.7-container-deployment.md)完成多阶段 `Dockerfile`、`ops/compose/*`、容器安全首装交付、只读启动预检、优雅停机排空与 `systemd`/`compose` 双模式备份脚本及本地契约/模拟验收；目标 2C2G ECS 镜像构建、Tailscale/Android 真机与线上阿里云 OSS 实测待上机执行。
+
+现有 Q01–Q20 与 14 天 dry-run 转正条件保持不变。
 
 ## 2. Dry-Run 转正四项硬指标（满 14 天全满足）
 

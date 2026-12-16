@@ -21,7 +21,7 @@
 | `packages/schema/`（Frontmatter、枚举、6 工具入参出参、错误码） | [`specs/data-model.md`](./specs/data-model.md)、[`specs/mcp-contract.md`](./specs/mcp-contract.md) |
 | `packages/storage/`（SQLite 表/索引、Git 目录、`.sealed` / JSONL / CAS 格式） | [`specs/storage-schema.md`](./specs/storage-schema.md) |
 | `packages/crypto/`、`packages/core/src/authz.ts`（密钥环、L3 检测、权限与熔断边界） | [`specs/security-invariants.md`](./specs/security-invariants.md) |
-| `apps/server/`（含 `src/cli/`）、`ops/systemd/`、`ops/caddy/`、`ops/break-glass/` | [`specs/architecture.md`](./specs/architecture.md) 第 6 节及对应 [`runbooks/`](./runbooks/) |
+| `apps/server/`（含 `src/cli/`）、`Dockerfile`、`ops/compose/`、`ops/systemd/`、`ops/caddy/`、`ops/break-glass/` | [`specs/architecture.md`](./specs/architecture.md) 第 6 节及对应 [`runbooks/`](./runbooks/) |
 | `ops/skill/` 或客户端适配策略 | [`runbooks/client-onboarding.md`](./runbooks/client-onboarding.md) |
 | `packages/eval/`（种子集、不变量或 Q01–Q20 回归题增删改） | [`specs/eval-matrix.md`](./specs/eval-matrix.md) |
 | 完成某个阶段子项 / 推翻既有技术选型 | 勾选 [`plans/`](./plans/) 进度；重大选型变更追加 [`adr/NNNN-*.md`](./adr/README.md) |
@@ -52,9 +52,10 @@
 - [v1.1-resilience-patches.md](./plans/v1.1-resilience-patches.md) — v1.1 韧性补丁（P1–P8）落点与状态追踪
 - [memory-retrieval-evolution.md](./plans/memory-retrieval-evolution.md) — v1.2–v1.4 长期记忆与召回规划草案，涵盖时间有效性、知识性质、观察证据与 M01–M12 评测
 - [memory-retrieval-review.md](./plans/memory-retrieval-review.md) — 长期记忆与召回实施复核，含审批与管理端问题、证据和修复验收条件
-- [v1.5-todo-management.md](./plans/v1.5-todo-management.md) — v1.5 待办事项、四象限与管理台轻量看板规划方案（sdd-ready，待实施）
-- [v1.6-mfa-authentication.md](./plans/v1.6-mfa-authentication.md) — v1.6 管理面多因子登录、账号激活与恢复、可信设备和存量迁移（待实施）
-- [v1.7-container-deployment.md](./plans/v1.7-container-deployment.md) — v1.7 单机 Docker Compose 部署、Tailscale 私网接入、在线备份与升级回滚（待实施）
+- [v1.5-todo-management.md](./plans/v1.5-todo-management.md) — v1.5 待办事项、四象限与管理台轻量看板（已完成）
+- [v1.6-mfa-authentication.md](./plans/v1.6-mfa-authentication.md) — v1.6 管理面多因子登录、账号激活与恢复、可信设备和存量迁移（已完成，全量自动化验收通过）
+- [v1.7-container-deployment.md](./plans/v1.7-container-deployment.md) — v1.7 单机 Docker Compose 部署、Tailscale 私网接入、在线备份与升级回滚（代码与本地模拟验收已完成，待目标 ECS/真机/OSS 实测）
+- [v1.6-v1.7-implementation-review.md](./plans/v1.6-v1.7-implementation-review.md) — v1.6–v1.7 实施审查清单，记录 12 项问题的证据与修复验收条件
 
 ### 运维与接入手册（`runbooks/`）
 - [deployment-2c2g.md](./runbooks/deployment-2c2g.md) — 阿里云 2C2G 部署、内存防 OOM、systemd 与 Caddy 配置

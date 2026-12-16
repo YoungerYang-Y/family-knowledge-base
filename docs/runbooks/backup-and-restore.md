@@ -1,14 +1,17 @@
 # Runbook：备份、索引重建与离线逃生（P8）
 
-## 1. 每日异地加密备份（Restic → 阿里云 OSS）
+## 1. 每日异地加密备份（Restic → 阿里云 OSS，systemd / compose 双模式）
 
-脚本见 [ops/systemd/fkb-backup.sh](../../ops/systemd/fkb-backup.sh)，配套 systemd 单元见 [fkb-backup.service](../../ops/systemd/fkb-backup.service) 与 [fkb-backup.timer](../../ops/systemd/fkb-backup.timer)（每日 03:30 运行，限制 `GOGC=20`、`GOMEMLIMIT=384MiB`）：
-- 凭据文件 `/etc/fkb/restic-oss.env` 权限必须为 `root:root 0600`，使用独立 RAM 子账号（仅备份桶权限 + 开启版本控制/合规保留）。
-- root 脚本以清空环境的 `fkb` helper 写入随机 UUID 请求，再向 `fkb-server.service` 的主进程发送 `SIGUSR2`。服务在同一个同步 tick 内执行控制库 `VACUUM INTO`，并复制 `config/`、`repo/`、`vault_l2/`、`cas/`、`streams/`；不复制可重建索引与 SQLite 活跃 WAL。文件优先 reflink，不支持时独立复制，禁止硬链接可变流水。复制期间 HTTP 和巡检会短暂停顿；数据较大时应先在同等规模副本测量耗时与额外空间。
-- 全部成功后才原子发布 `state/backup/ready/` 与匹配本次 UUID 的完成标记。超时（10 分钟）、复制失败、旧副本未释放或存在 `state/archive-pending.json` 均失败退出，绝不退回备份活跃目录。完成标记及只读副本在上传期间保持不变；Restic 固定从 `ready/` 工作目录读取，保留策略按 `host,tags` 分组，避免随机 UUID 产生独立保留组。
-- `config/idempotency.key` 与控制库快照配对进入同一份备份。若使用外部 `FKB_IDEMPOTENCY_HMAC_KEY`，须另外加密备份该配置的**原始值**，恢复时不要改成摘要或另生成密钥。
-- 单机只允许运行一个 FKB 写入进程，备份期间不得运行离线写入 CLI、Git 操作或其他直接改数据目录的程序。数据目录由受信任的 `fkb` 用户独占；该方案不提供对已被攻陷的同 UID 进程的文件系统隔离。快照拒绝源树符号链接及特殊文件；Restic 不跟随树内符号链接，root 固定并复核快照 cwd 后只读，数据目录写入和递归清理均由 `fkb` 身份完成。OSS/Restic 凭据仅加载在 root 备份进程，helper 始终使用 `env -i`。
-- root `flock` 防止多次备份同时运行；服务安装信号处理器后发布绑定 PID 与 Linux 进程启动时间的协议标记，脚本匹配运行中主进程后才发送信号。旧版或已停止的服务直接拒绝备份，脚本不会停服或重启。失败留下的副本只允许由 `fkb` 身份检查与清理；下一次备份会先清理旧 `ready/`，重新生成 UUID，不能复用旧完成标记。
+脚本见 [ops/systemd/fkb-backup.sh](../../ops/systemd/fkb-backup.sh)，配套 systemd 单元见 [fkb-backup.service](../../ops/systemd/fkb-backup.service) 与 [fkb-backup.timer](../../ops/systemd/fkb-backup.timer)（每日 03:30 运行，限制 `GOGC=20`、`GOMEMLIMIT=384MiB`、`TimeoutStartSec=15m`）：
+- **显式双模式配置**：通过 `/etc/fkb/backup-mode.env`（模板见 [ops/compose/backup-mode.env.example](../../ops/compose/backup-mode.env.example)）显式指定 `FKB_BACKUP_MODE=systemd`（默认）或 `FKB_BACKUP_MODE=compose`，以及宿主机数据目录挂载源 `FKB_HOST_DATA_DIR`（默认 `/var/lib/fkb`，须与 `ops/compose/fkb.env` 保持一致，root 调度器会通过 `env -i` 显式透传给低权限 `fkb` 子进程）；**严禁自动回退切换模式**，目标服务缺失、多实例或不健康时立即非零退出并告警。
+- **凭据与权限边界**：`/etc/fkb/restic-oss.env` 权限必须为 `root:root 0600`，使用独立 RAM 子账号（仅备份桶权限 + 开启版本控制/合规保留）。OSS/Restic 凭据仅加载在 root 备份进程，所有低权限 `fkb` helper 始终以 `env -i` 运行；应用容器与宿主 `fkb` 用户均不加入 `docker` 组。
+- **请求触发与协议核验**：
+  - 服务端启动时使用随机 UUID 临时文件 `.protocol-<UUID>` 原子重命名为 `state/backup/protocol`（`v1 <PID> <starttime>`），避免容器 PID 1 崩溃重启后被遗留 `.protocol-1` 阻塞。
+  - 取得 `flock` 互斥锁后先以 `fkb` 身份执行 `--prepare <UUID>`：若存在进行中的 `request` 或 `.staging-*`、或 `ready/` 属主/权限/标记异常，保留现场并退出；仅回收核验为已废弃的旧 `ready/` 及对应标记。
+  - **systemd 模式**：通过 `systemctl` 查 `fkb-server.service` 主进程 PID，校验 `protocol` 后原子写 `request` 并发送 `SIGUSR2`。
+  - **compose 模式**：按 Compose 项目与服务标签匹配**唯一运行且健康（`healthy`、非重启中）**的容器并固定容器 ID 与 `StartedAt`，通过 `docker exec <cid> node /opt/fkb/apps/server/dist/cli/backup-request.js <UUID>`（零 SQLite 打开）在容器内校验 PID 1 启动时间、写 `request` 并发送 `SIGUSR2`；轮询等待期间及上传前复核容器身份未变。
+- **同进程一致快照**：服务在同一个同步 tick 内执行控制库 `VACUUM INTO`，并复制 `config/`、`repo/`、`vault_l2/`、`cas/`、`streams/`；不复制可重建索引与 SQLite 活跃 WAL。文件优先 reflink，不支持时独立复制，禁止硬链接可变流水。全部成功后才原子发布 `state/backup/ready/`（含 `ready/.request-id`）与 `complete-<UUID>`；失败写出 `failed-<UUID>`。超时（10 分钟）、出现失败标记、上传前容器更替或存在 `state/archive-pending.json` 均中止上传，绝不上传旧副本。
+- **配对密钥与成功标记**：`config/idempotency.key` 随快照进入同一备份；若使用外部 `FKB_IDEMPOTENCY_HMAC_KEY`，须另行加密备份原值；**v1.6 独立认证密钥 `/etc/fkb/auth/admin-auth.key` 不在 `/var/lib/fkb` 内，必须单独加密冷备**（丢失将导致全员历史 TOTP 密文无法解密）。只有 `restic backup` 与 `restic forget --prune` 均成功时才经 `--mark-success` 原子写入 `state/backup/last-success`；上传失败时跳过 `forget` 与成功标记更新，并在退出 trap 中释放本次 `ready/`。
 - 使用同地域内网端点 `https://${OSS_REGION}-internal.aliyuncs.com/${OSS_BUCKET}/fkb-v1`，保留策略：`--keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune`。
 
 ```bash
@@ -47,6 +50,24 @@ sudo systemctl start fkb-server
 - `ERR_IDEMPOTENCY_KEY_MISMATCH`：配置与控制库记录的密钥校验值不符，恢复与该控制库配对的原密钥。
 
 旧版本未显式配置密钥时，随机密钥只保存在进程内，重启后无法从 HMAC、流水或备份中逆向恢复。升级前若旧进程已退出且原密钥无备份，现有幂等回放无法无损恢复；应保留完整故障备份，由管理员单独确认历史请求核对与客户端重试迁移方案，不以新密钥假装兼容。曾配置环境密钥的旧部署继续使用原值即可。
+
+### 2.3 控制库快照回退后的 v1.6 灾备认证清理与重验
+
+**仅在从旧快照回退 `control.sqlite` 时执行以下步骤**（普通重启、仅重建 `index.sqlite` 或原库升级不触发）：
+
+1. **隔离还原与密钥核对**：保持服务停写、配对还原独立备份的 `/etc/fkb/auth/admin-auth.key`（严禁生成新密钥覆盖或降级免验），在离线状态运行清理命令：
+   ```bash
+   sudo -u fkb node /opt/fkb/apps/server/dist/cli/admin-auth.js \
+     dr-prepare --data-dir /var/lib/fkb --auth-key-file /etc/fkb/auth/admin-auth.key
+   ```
+   该命令先置 `dr_state=PREPARING:<batch>` 锁定管理面，校验认证密钥指纹及全员密文可解后，统一清空快照中的旧会话、可信设备、激活/重置/应急码、全部旧恢复码、中间流程与未确认绑定，将已开通 Web 的账号置为 `DR_UNVERIFIED` 并置 `dr_state=RESTRICTED:<batch>`。若中途失败或密钥不匹配，管理面保持受限，不可跳过清理。
+2. **逐人核实与重发恢复码**：管理员核实快照后各账号的启停、角色、密码与验证器变更，仅对确认仍有效的启用账号放行重验（禁用账号保持禁用）：
+   ```bash
+   sudo -u fkb node /opt/fkb/apps/server/dist/cli/admin-auth.js \
+     dr-allow-reconfirm --data-dir /var/lib/fkb --user-id u_admin
+   ```
+   本人前往 `/recover` 使用个人密码和当前动态码完成重验并一次性领取 **10 个新恢复码**（无法确认原因素仍有效时，改为运行 `admin-auth.js issue-emergency-code --user-id <id>` 走受限重绑）。
+3. **L2 锁态开放管理面**：启动服务（默认 `VaultKeyring` 处于 `LOCKED`），经核实的管理员在 **L2 锁定状态**下完成个人密码 + TOTP 两步登录后自动解除受限模式，开放管理面；若快照中无可用启用管理员，先按[应急手册 §3](./incident-and-rollback.md#3-管理面账号锁定验证器丢失与零管理员恢复)执行 `bootstrap-admin`。
 
 ## 3. 离线逃生包演练（P8 Break-Glass）
 
