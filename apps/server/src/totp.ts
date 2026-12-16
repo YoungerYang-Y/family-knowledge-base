@@ -42,7 +42,7 @@ export function generateTotpSecret(byteLength = 20): string {
   return base32Encode(randomBytes(byteLength));
 }
 
-/** Pure node:crypto RFC 6238 TOTP (SHA-1, 30s step, 6 digits). */
+/** 基于 node:crypto 原生实现的 RFC 6238 TOTP（SHA-1、30 秒步长、6 位动态码）。 */
 export function generateTotpCode(secretBase32: string, timestampMs = Date.now(), stepSec = 30): string {
   const counter = Math.floor(timestampMs / 1000 / stepSec);
   const counterBuf = Buffer.alloc(8);
@@ -59,26 +59,38 @@ export function generateTotpCode(secretBase32: string, timestampMs = Date.now(),
   return String(code).padStart(6, '0');
 }
 
+export function matchTotpCodeStep(
+  secretBase32: string,
+  candidate: string,
+  timestampMs = Date.now(),
+  windowSteps = 1,
+): number | null {
+  const clean = candidate.trim();
+  if (!/^\d{6}$/.test(clean)) return null;
+  const candidateBuf = Buffer.from(clean, 'utf8');
+  const baseStep = Math.floor(timestampMs / 30_000);
+
+  let matchedStep: number | null = null;
+  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
+    const step = baseStep + delta;
+    const expected = generateTotpCode(secretBase32, step * 30_000);
+    if (timingSafeEqual(candidateBuf, Buffer.from(expected, 'utf8')) && matchedStep === null) {
+      matchedStep = step;
+    }
+  }
+  return matchedStep;
+}
+
 export function verifyTotpCode(
   secretBase32: string,
   candidate: string,
   timestampMs = Date.now(),
   windowSteps = 1,
 ): boolean {
-  const clean = candidate.trim();
-  if (!/^\d{6}$/.test(clean)) return false;
-  const candidateBuf = Buffer.from(clean, 'utf8');
-
-  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
-    const expected = generateTotpCode(secretBase32, timestampMs + delta * 30_000);
-    if (timingSafeEqual(candidateBuf, Buffer.from(expected, 'utf8'))) {
-      return true;
-    }
-  }
-  return false;
+  return matchTotpCodeStep(secretBase32, candidate, timestampMs, windowSteps) !== null;
 }
 
-/** Tracks failed admin login/TOTP attempts per IP and bans for 15 minutes after 5 consecutive failures. */
+/** 按来源维度追踪登录/TOTP 失败次数，连续 5 次失败后封禁 15 分钟。 */
 export class AdminAttemptGuard {
   private static readonly PRUNE_THRESHOLD = 256;
   private readonly failures = new Map<

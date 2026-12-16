@@ -131,8 +131,8 @@ export function compactEligibleCaptureMonths(
 }
 
 /**
- * Full maintenance patrol: alerts + >=12-month capture tombstone compaction.
- * Never auto-approves or auto-rejects proposals.
+ * 全量维护巡检：告警催办、满 12 个月流水压实与过期控制库记录清理。
+ * 严禁自动批准或拒绝审批队列中的任何提案。
  */
 export async function runMaintenancePatrol(
   engine: FkbCoreEngine,
@@ -142,7 +142,7 @@ export async function runMaintenancePatrol(
   const alerts: AlertEvent[] = [];
   const nowMs = now.getTime();
 
-  // 1. Steward offline > 48h
+  // 1. 管家失联超过 48 小时
   const lastSync = engine.controlDb.getState('last_steward_sync_at');
   if (lastSync && nowMs - Date.parse(lastSync) > HOURS_48_MS) {
     alerts.push({
@@ -152,7 +152,7 @@ export async function runMaintenancePatrol(
     });
   }
 
-  // 2. Approval queue > 15 items OR oldest > 7 days
+  // 2. 审批队列积压超过 15 条或最老提案超过 7 天
   const pending = engine.controlDb.listPendingProposals();
   if (pending.length > 0) {
     const oldest = pending[0]!;
@@ -166,7 +166,7 @@ export async function runMaintenancePatrol(
     }
   }
 
-  // 3. L3_POINTER expiry alerts
+  // 3. L3 指针到期预警
   const pointers = engine.indexDb.listActiveL3Pointers();
 
   for (const row of pointers) {
@@ -187,12 +187,13 @@ export async function runMaintenancePatrol(
     }
   }
 
-  // 4. Monthly capture tombstone compaction (>= 12 months, all consolidated)
+  // 4. 满 12 个月且全量已整理的月度流水压实为墓碑
   const compactedMonths = compactEligibleCaptureMonths(engine, now, alerts);
 
-  // 5. Prune idempotency_store entries older than 30 days to keep control.sqlite & backups bounded
+  // 5. 清理 30 天前过期幂等记录及临时认证状态，防止控制库与每日快照单调膨胀
   const idemCutoffIso = new Date(nowMs - IDEMPOTENCY_RETENTION_DAYS * DAY_MS).toISOString();
   const prunedIdempotencyCount = engine.controlDb.pruneExpiredIdempotency(idemCutoffIso);
+  engine.controlDb.auth.pruneExpiredWebAuthRecords(idemCutoffIso, nowMs);
 
   const webhookFailures: WebhookDeliveryFailure[] = [];
   if (notifier) {

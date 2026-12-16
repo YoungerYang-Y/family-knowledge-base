@@ -7,7 +7,7 @@ import { VaultKeyring } from '@fkb/crypto';
 import { EntryFrontmatterSchema, type EntryFrontmatter, type ProposeInput } from '@fkb/schema';
 import { generateUlid, IndexDatabase, rebuildIndex } from '@fkb/storage';
 import { afterEach, beforeEach, beforeAll, expect, it } from 'vitest';
-import { createAdminApp } from './admin-app.js';
+import { createAuthenticatedTestAdmin } from './test-auth-helper.js';
 
 const now = '2026-12-14T00:00:00.000Z';
 const ctx: AuthContext = {
@@ -37,10 +37,12 @@ let dir: string;
 beforeAll(async () => {
   keyring = new VaultKeyring(await VaultKeyring.initialize('testing-passphrase-2026'));
 });
-beforeEach(() => {
+let adminAuth: Awaited<ReturnType<typeof createAuthenticatedTestAdmin>>;
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'archive-test-'));
   engine = new FkbCoreEngine({ dataDir: dir, keyring, now: () => new Date(now) });
   engine.setDryRun(false);
+  adminAuth = await createAuthenticatedTestAdmin(engine);
 });
 afterEach(() => {
   engine.close();
@@ -52,8 +54,11 @@ async function queue(p: ProposeInput) {
   if (result.status !== 'QUEUED') throw new Error('expected queue');
   return result.proposal_id;
 }
-function approve(id: string) {
-  return createAdminApp({ engine }).request('/proposals/' + id + '/approve', { method: 'POST' });
+async function approve(id: string) {
+  return adminAuth.app.request('/proposals/' + id + '/approve', {
+    method: 'POST',
+    headers: { Cookie: adminAuth.adminCookie },
+  });
 }
 
 it('创建重放保持幂等，拒绝重复 ID、错配目标和版本不递增', async () => {
@@ -169,7 +174,7 @@ it('解密失败仍扣一次，重复使用被拒绝', async () => {
   await expect(read()).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(read()).rejects.toMatchObject({ code: 'ERR_TICKET_SCOPE_VIOLATION' });
   expect(engine.controlDb.getAccessTicket(ticket_id)?.used_reads).toBe(1);
-  expect(engine.auditStore.verifyMonthChain('2026-12')).toMatchObject({ valid: true, count: 3 });
+  expect(engine.auditStore.verifyMonthChain('2026-12')).toMatchObject({ valid: true, count: 4 });
 });
 
 it('两个来源字段都只能归拢当前凭证可见的流水', async () => {
@@ -364,19 +369,19 @@ it.each([false, true])('解密过程中批次被撤回，不返回读取开始�
 it('管理面重建失败明确返回 503，保留重建入口并在成功后恢复访问', async () => {
   const steward = { ...ctx, client: { ...ctx.client, can_curate: true } };
   await engine.propose(steward, input(entry(), { batch_id: 'recovery' }));
-  const admin = createAdminApp({ engine });
-  const post = (path: string) => admin.request(path, { method: 'POST' });
+  const { app: admin, adminCookie } = adminAuth;
+  const post = (path: string) => admin.request(path, { method: 'POST', headers: { Cookie: adminCookie } });
   const blocker = `${engine.paths.indexDbFile}.rebuilding.${process.pid}`;
   mkdirSync(blocker);
   const rollback = await post('/batches/recovery/rollback');
   expect(rollback.status).toBe(503);
   expect(await rollback.json()).toMatchObject({ code: 'ERR_INDEX_RECOVERY_REQUIRED' });
-  expect((await admin.request('/')).status).toBe(503);
+  expect((await admin.request('/', { headers: { Cookie: adminCookie } })).status).toBe(503);
   expect((await post('/ops/reconcile')).status).toBe(503);
   expect((await post('/batches/recovery/rollback')).status).toBe(503);
   rmSync(blocker, { recursive: true });
   expect((await post('/ops/reconcile')).status).toBe(200);
-  expect((await admin.request('/')).status).toBe(200);
+  expect((await admin.request('/', { headers: { Cookie: adminCookie } })).status).toBe(200);
 });
 
 it('批次先撤回一条再遇冲突时 API 返回 409，表单提示冲突提交和已撤回数量', async () => {
@@ -387,9 +392,9 @@ it('批次先撤回一条再遇冲突时 API 返回 409，表单提示冲突提�
   await engine.propose(steward, input(removable, { batch_id: 'partial' }));
   const removedSha = engine.gitRepo.getHeadSha()!;
   await engine.propose(ctx, update(conflict));
-  const admin = createAdminApp({ engine });
+  const { app: admin, adminCookie } = adminAuth;
   const path = '/batches/partial/rollback?tab=governance';
-  const api = await admin.request(path, { method: 'POST' });
+  const api = await admin.request(path, { method: 'POST', headers: { Cookie: adminCookie } });
   expect(api.status).toBe(409);
   expect(await api.json()).toMatchObject({
     status: 'ROLLBACK_CONFLICT', batch_id: 'partial', conflictSha, revertedShas: [removedSha],
@@ -398,7 +403,7 @@ it('批次先撤回一条再遇冲突时 API 返回 409，表单提示冲突提�
   expect(engine.indexDb.getEntryMeta(removable.id)).toBeNull();
   expect(engine.controlDb.listBatchCommits('partial').map(row => row.reverted_at)).toEqual([now, null]);
 
-  const html = await admin.request(path, { method: 'POST', headers: { Accept: 'text/html' } });
+  const html = await admin.request(path, { method: 'POST', headers: { Cookie: adminCookie, Accept: 'text/html' } });
   expect(html.status).toBe(303);
   const params = new URL(html.headers.get('location')!, 'http://localhost').searchParams;
   expect(params.get('tab')).toBe('governance');
@@ -407,7 +412,7 @@ it('批次先撤回一条再遇冲突时 API 返回 409，表单提示冲突提�
   expect(params.get('err')).toMatch(/已撤回 0 个提交.*人工处理/);
 
   await engine.propose(steward, input(entry(), { batch_id: 'clean' }));
-  const ok = await admin.request('/batches/clean/rollback', { method: 'POST' });
+  const ok = await admin.request('/batches/clean/rollback', { method: 'POST', headers: { Cookie: adminCookie } });
   expect(ok.status).toBe(200);
   expect(await ok.json()).toMatchObject({ status: 'ROLLED_BACK', batch_id: 'clean' });
 });

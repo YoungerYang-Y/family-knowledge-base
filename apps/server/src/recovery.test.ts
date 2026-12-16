@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FkbCoreEngine, type AuthContext } from '@fkb/core';
@@ -6,6 +6,7 @@ import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import type { EntryFrontmatter } from '@fkb/schema';
 import { ControlDatabase, ensureDataLayout, IndexDatabase, rebuildIndex, serializeEntryMarkdown } from '@fkb/storage';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { runReconcileCli } from './cli/reconcile.js';
 import { createProductionEngine } from './index.js';
 import { runMaintenancePatrol } from './patrol.js';
 
@@ -46,6 +47,15 @@ describe('生产启动与离线恢复回归', () => {
     const paths = ensureDataLayout(sandboxDir);
     writeFileSync(paths.vaultConfigFile, JSON.stringify(vaultConfig), { mode: 0o600 });
     engine = new FkbCoreEngine({ dataDir: sandboxDir, keyring: new VaultKeyring(vaultConfig) });
+    engine.controlDb.upsertUser({
+      user_id: 'u_admin',
+      display_name: 'Admin',
+      role: 'admin',
+      allowed_workspaces_json: JSON.stringify(['coding']),
+      l2_arbiter_user_id: 'u_admin',
+      status: 'ACTIVE',
+      created_at: now.toISOString(),
+    });
   });
   afterEach(() => {
     engine?.close();
@@ -241,5 +251,152 @@ describe('生产启动与离线恢复回归', () => {
     engine = createProductionEngine(sandboxDir, originalKey);
     expect(await engine.capture(ctx, input)).toEqual(original);
     expect(engine.captureStore.readAllActiveCaptures()).toHaveLength(1);
+  });
+
+  it('v1.7 只读预检：缺目录、空控制库、错误属主、过宽权限或缺真源目录时启动与离线重建均在写入前失败且不补建', () => {
+    // 1. 缺失根目录
+    const missingRoot = join(sandboxDir, 'does-not-exist');
+    expect(() => createProductionEngine(missingRoot)).toThrow(/ERR_PREFLIGHT_MISSING_DATA/);
+    expect(() => runReconcileCli(['--rebuild-index', '--data-dir', missingRoot])).toThrow(/ERR_PREFLIGHT_MISSING_DATA/);
+    expect(existsSync(missingRoot)).toBe(false);
+
+    // 2. 属主 UID 不匹配
+    const paths = engine!.paths;
+    stopEngine();
+    const wrongUid = (process.getuid?.() ?? 0) + 12345;
+    expect(() => createProductionEngine(sandboxDir, undefined, { expectedUid: wrongUid })).toThrow(
+      /ERR_PREFLIGHT_BAD_OWNER/,
+    );
+
+    // 3. vault.json 权限过宽 (0644)
+    chmodSync(paths.vaultConfigFile, 0o644);
+    expect(() => createProductionEngine(sandboxDir)).toThrow(/ERR_PREFLIGHT_UNSAFE_MODE/);
+    expect(() => runReconcileCli(['--rebuild-index', '--data-dir', sandboxDir])).toThrow(/ERR_PREFLIGHT_UNSAFE_MODE/);
+    chmodSync(paths.vaultConfigFile, 0o600);
+
+    // 4. 空控制库（users 为空）
+    const emptyUsersDir = mkdtempSync(join(tmpdir(), 'fkb-empty-users-'));
+    try {
+      cpSync(sandboxDir, emptyUsersDir, { recursive: true });
+      const db = new ControlDatabase(join(emptyUsersDir, 'state', 'control.sqlite'));
+      db.db.exec('DELETE FROM users');
+      db.close();
+      expect(() => createProductionEngine(emptyUsersDir)).toThrow(/ERR_PREFLIGHT_CONTROL_DB_EMPTY/);
+      expect(() => runReconcileCli(['--rebuild-index', '--data-dir', emptyUsersDir])).toThrow(
+        /ERR_PREFLIGHT_CONTROL_DB_EMPTY/,
+      );
+    } finally {
+      rmSync(emptyUsersDir, { recursive: true, force: true });
+    }
+
+    // 5. 缺少 control.sqlite / repo/.git / vault_l2 时拒绝且不补建
+    for (const relTarget of ['state/control.sqlite', 'repo/.git', 'vault_l2']) {
+      const brokenDir = mkdtempSync(join(tmpdir(), 'fkb-broken-'));
+      try {
+        cpSync(sandboxDir, brokenDir, { recursive: true });
+        rmSync(join(brokenDir, relTarget), { recursive: true, force: true });
+        expect(() => createProductionEngine(brokenDir)).toThrow(/ERR_PREFLIGHT_MISSING_DATA/);
+        expect(() => runReconcileCli(['--rebuild-index', '--data-dir', brokenDir])).toThrow(
+          /ERR_PREFLIGHT_MISSING_DATA/,
+        );
+        expect(existsSync(join(brokenDir, relTarget))).toBe(false);
+      } finally {
+        rmSync(brokenDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('v1.7 幂等密钥分支：非法格式报 INVALID；无历史或无校验值不误报 MISMATCH；reconcile 不生成密钥', async () => {
+    const keyFile = join(engine!.paths.configDir, 'idempotency.key');
+    const paths = engine!.paths;
+    stopEngine();
+
+    // 离线 reconcile 不生成 config/idempotency.key，也不写 idempotency_key_check
+    rmSync(keyFile, { force: true });
+    const resetCheckDb = new ControlDatabase(paths.controlDbFile);
+    resetCheckDb.db.exec("DELETE FROM system_state WHERE key = 'idempotency_key_check'");
+    resetCheckDb.close();
+    runReconcileCli(['--rebuild-index', '--data-dir', sandboxDir]);
+    expect(existsSync(keyFile)).toBe(false);
+    const roControl = new ControlDatabase(paths.controlDbFile);
+    expect(roControl.getState('idempotency_key_check')).toBeNull();
+    roControl.close();
+
+    // 空白环境变量或非法格式密钥文件报 ERR_IDEMPOTENCY_KEY_INVALID
+    expect(() => createProductionEngine(sandboxDir, '   ')).toThrow(/ERR_IDEMPOTENCY_KEY_INVALID/);
+    writeFileSync(keyFile, 'not-a-64-hex-key\n', { mode: 0o600 });
+    expect(() => createProductionEngine(sandboxDir)).toThrow(/ERR_IDEMPOTENCY_KEY_INVALID/);
+    rmSync(keyFile, { force: true });
+
+    // 有历史记录但缺少 idempotency_key_check（模拟旧库迁移）：预检不因缺校验值误报 MISMATCH
+    engine = createProductionEngine(sandboxDir, 'old-legacy-key-alpha');
+    await engine.capture(ctx, {
+      content: '旧库无 check 记录',
+      domain: 'home',
+      kind: 'note',
+      audience: 'family',
+      idempotency_key: 'no-check-legacy',
+    });
+    engine.controlDb.db.exec("DELETE FROM system_state WHERE key = 'idempotency_key_check'");
+    stopEngine();
+    expect(() => createProductionEngine(sandboxDir, 'different-key-when-no-check')).not.toThrow();
+
+    // 清空历史记录后，即使更换环境密钥也不误报 MISMATCH
+    const db = new ControlDatabase(paths.controlDbFile);
+    db.db.exec('DELETE FROM idempotency_store');
+    db.close();
+    engine = createProductionEngine(sandboxDir, 'fresh-key-with-empty-history');
+    expect(engine.controlDb.getState('idempotency_key_check')).toBeTruthy();
+  });
+
+  it('v1.7 离线索引重建保持 control.sqlite 业务表完全不变，仅更新 last_reconciled_git_head', async () => {
+    const sha = engine!.gitRepo.commitEntry(entry, '重建对比正文', {
+      message: 'reconcile invariance',
+      actorUserId: 'u_admin',
+      actorClientId: 'c_admin_daily',
+    });
+    await engine!.capture(ctx, {
+      content: '幂等与流水保留校验',
+      domain: 'home',
+      kind: 'note',
+      audience: 'family',
+      idempotency_key: 'reconcile-keep-idem',
+    });
+    const paths = engine!.paths;
+    const dumpControl = () => {
+      const db = new ControlDatabase(paths.controlDbFile);
+      try {
+        return {
+          users: db.db.prepare('SELECT * FROM users ORDER BY user_id').all(),
+          creds: db.db.prepare('SELECT * FROM client_credentials ORDER BY client_id').all(),
+          proposals: db.db.prepare('SELECT * FROM proposals_queue ORDER BY proposal_id').all(),
+          tickets: db.db.prepare('SELECT * FROM access_tickets ORDER BY ticket_id').all(),
+          idem: db.db.prepare('SELECT * FROM idempotency_store ORDER BY idem_key, client_id').all(),
+          batches: db.db.prepare('SELECT * FROM auto_commit_batches ORDER BY batch_id').all(),
+          otherState: db.db
+            .prepare("SELECT key, value, updated_at FROM system_state WHERE key != 'last_reconciled_git_head' ORDER BY key")
+            .all(),
+          head: db.getState('last_reconciled_git_head'),
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    stopEngine();
+    const before = dumpControl();
+    rmSync(paths.indexDbFile, { force: true });
+
+    runReconcileCli(['--rebuild-index', '--data-dir', sandboxDir]);
+    const after = dumpControl();
+
+    expect(after.users).toEqual(before.users);
+    expect(after.creds).toEqual(before.creds);
+    expect(after.proposals).toEqual(before.proposals);
+    expect(after.tickets).toEqual(before.tickets);
+    expect(after.idem).toEqual(before.idem);
+    expect(after.batches).toEqual(before.batches);
+    expect(after.otherState).toEqual(before.otherState);
+    expect(after.head).toBe(sha);
   });
 });

@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync,
   mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import type { FkbCoreEngine } from '@fkb/core';
+import type { ServerLifecycleCoordinator } from './lifecycle.js';
 
 const REQUEST_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
@@ -53,22 +55,39 @@ export function handleBackupRequest(engine: FkbCoreEngine): boolean {
   return true;
 }
 
-export function installBackupSignalHandler(engine: FkbCoreEngine): () => void {
+export function installBackupSignalHandler(
+  engine: FkbCoreEngine,
+  lifecycle?: ServerLifecycleCoordinator,
+): () => void {
   const dir = prepareBackupDirectory(engine);
   // Linux starttime 防止旧协议标记因 PID 回收而误匹配不支持此协议的进程。
   const processStat = readFileSync('/proc/self/stat', 'utf8');
   const startTime = processStat.slice(processStat.lastIndexOf(')') + 2).split(' ')[19];
   if (!startTime || !/^[0-9]+$/.test(startTime)) throw new Error('Cannot identify backup signal process');
   const handler = (): void => {
-    try { handleBackupRequest(engine); } catch { console.error('Backup snapshot request failed'); }
+    if (lifecycle?.isDraining()) return;
+    const run = () => {
+      try {
+        handleBackupRequest(engine);
+      } catch {
+        console.error('Backup snapshot request failed');
+      }
+    };
+    if (lifecycle) {
+      void lifecycle.trackTask(run);
+    } else {
+      run();
+    }
   };
   process.on('SIGUSR2', handler);
   const protocol = join(dir, 'protocol');
-  const temporary = join(dir, `.protocol-${process.pid}`);
+  // v1.7 §3: 使用随机 UUID 临时文件名，避免 PID 1 容器崩溃重启后被遗留的 .protocol-1 阻塞。
+  const temporary = join(dir, `.protocol-${randomUUID()}`);
   try {
     writeFileSync(temporary, `v1 ${process.pid} ${startTime}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, protocol);
   } catch (error) {
+    rmSync(temporary, { force: true });
     process.off('SIGUSR2', handler);
     throw error;
   }

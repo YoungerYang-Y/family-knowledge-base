@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Script } from 'node:vm';
 import { FkbCoreEngine } from '@fkb/core';
-import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
+import { generateAuthSecretKeyHex, VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import { EntryFrontmatterSchema, MCP_TOOL_NAMES } from '@fkb/schema';
 import { serializeEntryMarkdown } from '@fkb/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -14,7 +14,13 @@ import { compileCanonicalSkill } from './cli/compile-skill.js';
 import { initVaultDataDir } from './cli/init-vault.js';
 import { createPublicApp } from './index.js';
 import { formatWebhookPayload, runMaintenancePatrol, runPatrolOnce } from './patrol.js';
-import { AdminAttemptGuard, generateTotpCode, generateTotpSecret } from './totp.js';
+import {
+  createAuthenticatedTestAdmin,
+  loginAdminSession,
+  seedActiveAdminUser,
+  seedActiveMemberUser,
+} from './test-auth-helper.js';
+import { generateTotpCode } from './totp.js';
 
 describe('@fkb/server Step 3 integration', () => {
   let sandboxDir: string;
@@ -356,13 +362,18 @@ describe('@fkb/server Step 3 integration', () => {
     expect(l3Text.status).toBe(403);
   });
 
-  it('Admin SSR UI manages vault unlock/lock, TOTP ticket approval with IP ban, and proposal approval', async () => {
-    const totpSecret = generateTotpSecret();
-    const guard = new AdminAttemptGuard({ maxFailures: 5 });
-    const adminApp = createAdminApp({ engine, totpSecret, attemptGuard: guard });
+  it('Admin SSR UI manages vault unlock/lock, TOTP ticket approval, proposal approval, and member activation', async () => {
+    const {
+      app: adminApp,
+      adminCookie,
+      adminTotpSecret,
+    } = await createAuthenticatedTestAdmin(engine);
 
-    // SSR dashboard renders 4 modules
-    const dash = await adminApp.request('/');
+    // Unauthenticated access is always rejected in v1.6 (no anonymous loopback mode)
+    expect((await adminApp.request('/')).status).toBe(401);
+
+    // SSR dashboard renders core modules
+    const dash = await adminApp.request('/', { headers: { Cookie: adminCookie } });
     expect(dash.status).toBe(200);
     const html = await dash.text();
     expect(html).toContain('LOCKED');
@@ -385,7 +396,11 @@ describe('@fkb/server Step 3 integration', () => {
     // Unlock & lock vault
     const unlockForm = new FormData();
     unlockForm.append('passphrase', 'server-test-passphrase-2026');
-    const unlockRes = await adminApp.request('/vault/unlock', { method: 'POST', body: unlockForm });
+    const unlockRes = await adminApp.request('/vault/unlock', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: unlockForm,
+    });
     expect(unlockRes.status).toBe(200);
     expect(engine.keyring.isUnlocked).toBe(true);
 
@@ -439,19 +454,21 @@ describe('@fkb/server Step 3 integration', () => {
       idempotency_key: 'adm-t1',
     });
 
-    // Wrong TOTP -> 401; valid TOTP -> 200 APPROVED
+    // Wrong TOTP -> 401; valid fresh personal TOTP -> 200 APPROVED
     const badForm = new FormData();
     badForm.append('totp', '000000');
     const badRes = await adminApp.request(`/tickets/${ticket.ticket_id}/approve`, {
       method: 'POST',
+      headers: { Cookie: adminCookie },
       body: badForm,
     });
     expect(badRes.status).toBe(401);
 
     const goodForm = new FormData();
-    goodForm.append('totp', generateTotpCode(totpSecret));
+    goodForm.append('totp', generateTotpCode(adminTotpSecret, engine.currentTime().getTime()));
     const goodRes = await adminApp.request(`/tickets/${ticket.ticket_id}/approve`, {
       method: 'POST',
+      headers: { Cookie: adminCookie },
       body: goodForm,
     });
     expect(goodRes.status).toBe(200);
@@ -469,6 +486,7 @@ describe('@fkb/server Step 3 integration', () => {
     const pendingProp = engine.controlDb.listPendingProposals('u_admin')[0]!;
     const propApprove = await adminApp.request(`/proposals/${pendingProp.proposal_id}/approve`, {
       method: 'POST',
+      headers: { Cookie: adminCookie },
     });
     expect(propApprove.status).toBe(200);
     expect(engine.vaultStore.hasArchived(fused.capture_id)).toBe(true);
@@ -478,7 +496,7 @@ describe('@fkb/server Step 3 integration', () => {
     // Issue a new credential via POST /credentials and verify it authenticates on /mcp
     const mintRes = await adminApp.request('/credentials', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_id: 'c_admin_coding_minted',
         user_id: 'u_admin',
@@ -491,7 +509,10 @@ describe('@fkb/server Step 3 integration', () => {
     const { bearer_token: mintedToken } = (await mintRes.json()) as { bearer_token: string };
 
     // Revoke original credential
-    const revRes = await adminApp.request('/credentials/c_admin_daily/revoke', { method: 'POST' });
+    const revRes = await adminApp.request('/credentials/c_admin_daily/revoke', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
     expect(revRes.status).toBe(200);
 
     // Revoked token rejected with 401; newly minted token succeeds with 200
@@ -514,33 +535,19 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(mintedCheck.status).toBe(200);
 
-    // Admin global session cookie + POST /users + unlocked L2 preview + browser PRG redirect
-    const protectedAdmin = createAdminApp({
-      engine,
-      adminPassphrase: 'super-admin-pass-2026',
-    });
-    expect((await protectedAdmin.request('/')).status).toBe(401);
-
-    const loginForm = new FormData();
-    loginForm.append('passphrase', 'super-admin-pass-2026');
-    const loginRes = await protectedAdmin.request('/login', { method: 'POST', body: loginForm });
-    expect(loginRes.status).toBe(200);
-    const setCookie = loginRes.headers.get('set-cookie')!;
-    expect(setCookie).toContain('fkb_admin_sess=');
-    const cookieHeader = setCookie.split(';')[0]!;
-
-    // Create a member user via POST /users with browser Accept: text/html -> 303 redirect
+    // Create a member user via POST /users with browser Accept: text/html -> 303 redirect (no raw code in URL!)
     const userForm = new FormData();
     userForm.append('user_id', 'u_member_01');
     userForm.append('display_name', 'Partner');
     userForm.append('role', 'member');
     userForm.append('l2_arbiter_user_id', 'u_admin');
-    const userRes = await protectedAdmin.request('/users', {
+    const userRes = await adminApp.request('/users', {
       method: 'POST',
-      headers: { Cookie: cookieHeader, Accept: 'text/html' },
+      headers: { Cookie: adminCookie, Accept: 'text/html' },
       body: userForm,
     });
     expect(userRes.status).toBe(303);
+    expect(userRes.headers.get('location') ?? '').not.toContain('fkb_act_');
 
     // Unlocked dashboard shows decrypted L2 quarantine preview
     await engine.capture(ctx, {
@@ -550,7 +557,7 @@ describe('@fkb/server Step 3 integration', () => {
       audience: 'family',
       idempotency_key: 'adm-l2-preview',
     });
-    const authedDash = await protectedAdmin.request('/', { headers: { Cookie: cookieHeader } });
+    const authedDash = await adminApp.request('/', { headers: { Cookie: adminCookie } });
     expect(authedDash.status).toBe(200);
     expect(await authedDash.text()).toContain('装修三期预算 32000 元预览测试');
   });
@@ -714,7 +721,8 @@ describe('@fkb/server Step 3 integration', () => {
 
   it('Admin UI extended management supports captures, promote, entry creation/lifecycle, user toggle, credential rotate, and ops', async () => {
     engine.setDryRun(false);
-    const adminApp = createAdminApp({ engine });
+    const { app: adminApp, adminCookie } = await createAuthenticatedTestAdmin(engine);
+    const authHeaders = { Cookie: adminCookie };
 
     // 1. Admin capture blocks L3 raw secret (INV-01) and accepts normal L1 note
     const l3Form = new FormData();
@@ -722,7 +730,7 @@ describe('@fkb/server Step 3 integration', () => {
     l3Form.append('domain', 'home');
     l3Form.append('kind', 'note');
     l3Form.append('audience', 'private');
-    const l3Res = await adminApp.request('/captures', { method: 'POST', body: l3Form });
+    const l3Res = await adminApp.request('/captures', { method: 'POST', headers: authHeaders, body: l3Form });
     expect(l3Res.status).toBe(403);
 
     const capForm = new FormData();
@@ -730,7 +738,7 @@ describe('@fkb/server Step 3 integration', () => {
     capForm.append('domain', 'home');
     capForm.append('kind', 'note');
     capForm.append('audience', 'family');
-    const capRes = await adminApp.request('/captures', { method: 'POST', body: capForm });
+    const capRes = await adminApp.request('/captures', { method: 'POST', headers: authHeaders, body: capForm });
     expect(capRes.status).toBe(201);
     const capJson = (await capRes.json()) as { capture_id: string; status: string };
     expect(capJson.status).toBe('CAPTURED');
@@ -741,6 +749,7 @@ describe('@fkb/server Step 3 integration', () => {
     promForm.append('type', 'fact');
     const promRes = await adminApp.request(`/captures/${capJson.capture_id}/promote`, {
       method: 'POST',
+      headers: authHeaders,
       body: promForm,
     });
     expect(promRes.status).toBe(201);
@@ -757,7 +766,7 @@ describe('@fkb/server Step 3 integration', () => {
     entryForm.append('aliases', '加湿器,滤芯');
     entryForm.append('tags', '#家电, 客厅, 家电');
     entryForm.append('body', '使用小米无雾加湿器 3 Pro 滤芯。');
-    const entryRes = await adminApp.request('/entries', { method: 'POST', body: entryForm });
+    const entryRes = await adminApp.request('/entries', { method: 'POST', headers: authHeaders, body: entryForm });
     expect(entryRes.status).toBe(201);
     const entryJson = (await entryRes.json()) as { entry_id: string };
     expect(JSON.parse(engine.indexDb.getEntryMeta(entryJson.entry_id)?.tags_json ?? '[]')).toEqual([
@@ -797,6 +806,7 @@ describe('@fkb/server Step 3 integration', () => {
     freezeForm.append('action', 'freeze');
     const freezeRes = await adminApp.request(`/entries/${entryJson.entry_id}/lifecycle`, {
       method: 'POST',
+      headers: authHeaders,
       body: freezeForm,
     });
     expect(freezeRes.status).toBe(200);
@@ -806,6 +816,7 @@ describe('@fkb/server Step 3 integration', () => {
     unfreezeForm.append('action', 'unfreeze');
     const unfreezeRes = await adminApp.request(`/entries/${entryJson.entry_id}/lifecycle`, {
       method: 'POST',
+      headers: authHeaders,
       body: unfreezeForm,
     });
     expect(unfreezeRes.status).toBe(200);
@@ -819,6 +830,7 @@ describe('@fkb/server Step 3 integration', () => {
     editForm.append('body', '使用小米无雾加湿器 3 Pro 滤芯，每 6 个月更换。');
     const editRes = await adminApp.request(`/entries/${entryJson.entry_id}/edit`, {
       method: 'POST',
+      headers: authHeaders,
       body: editForm,
     });
     expect(editRes.status).toBe(200);
@@ -826,38 +838,54 @@ describe('@fkb/server Step 3 integration', () => {
     expect(editedMeta?.stub_title).toBe('客厅加湿器滤芯型号（已核对）');
     expect(JSON.parse(editedMeta?.tags_json ?? '[]')).toEqual(['家电', '耗材']);
 
-    // 4. User status toggle + credential rotation
-    const disableForm = new FormData();
-    disableForm.append('status', 'DISABLED');
-    const uRes = await adminApp.request('/users/u_admin/status', { method: 'POST', body: disableForm });
+    // 4. Last admin cannot be disabled (409), while a member can be disabled & re-enabled + credential rotation
+    const disableAdminForm = new FormData();
+    disableAdminForm.append('status', 'DISABLED');
+    expect(
+      (await adminApp.request('/users/u_admin/status', { method: 'POST', headers: authHeaders, body: disableAdminForm }))
+        .status,
+    ).toBe(409);
+
+    seedActiveMemberUser(engine, { userId: 'u_toggle_member', passphrase: 'member-toggle-pass' });
+    const disableMemberForm = new FormData();
+    disableMemberForm.append('status', 'DISABLED');
+    const uRes = await adminApp.request('/users/u_toggle_member/status', {
+      method: 'POST',
+      headers: authHeaders,
+      body: disableMemberForm,
+    });
     expect(uRes.status).toBe(200);
-    const disabledRow = engine.controlDb.db
-      .prepare('SELECT status FROM users WHERE user_id = ?')
-      .get('u_admin') as { status: string };
-    expect(disabledRow.status).toBe('DISABLED');
+    expect(engine.controlDb.getUser('u_toggle_member')?.status).toBe('DISABLED');
 
     const enableForm = new FormData();
     enableForm.append('status', 'ACTIVE');
-    await adminApp.request('/users/u_admin/status', { method: 'POST', body: enableForm });
+    await adminApp.request('/users/u_toggle_member/status', {
+      method: 'POST',
+      headers: authHeaders,
+      body: enableForm,
+    });
+    expect(engine.controlDb.getUser('u_toggle_member')?.status).toBe('ACTIVE');
 
-    const rotRes = await adminApp.request('/credentials/c_admin_daily/rotate', { method: 'POST' });
+    const rotRes = await adminApp.request('/credentials/c_admin_daily/rotate', {
+      method: 'POST',
+      headers: authHeaders,
+    });
     expect(rotRes.status).toBe(200);
     const rotJson = (await rotRes.json()) as { bearer_token: string };
     expect(rotJson.bearer_token).toMatch(/^fkb_live_/);
 
     // 5. Ops reconcile & patrol + Dashboard HTML renders new visual overview & captures
-    // 故意清空内存持有的派生索引表，验证 POST /ops/reconcile 会安全重建并重新打开运行期 engine.indexDb 句柄
     engine.indexDb.db.exec('DELETE FROM entries_meta');
     expect(engine.indexDb.listNonDeletedEntries()).toHaveLength(0);
-    const recRes = await adminApp.request('/ops/reconcile', { method: 'POST' });
+    const recRes = await adminApp.request('/ops/reconcile', { method: 'POST', headers: authHeaders });
     expect(recRes.status).toBe(200);
     expect(
       engine.indexDb.listNonDeletedEntries().some((e) => e.stub_title.includes('客厅加湿器滤芯型号')),
     ).toBe(true);
-    const patRes = await adminApp.request('/ops/patrol', { method: 'POST' });
+    const patRes = await adminApp.request('/ops/patrol', { method: 'POST', headers: authHeaders });
     expect(patRes.status).toBe(200);
 
-    const dashHtml = await (await adminApp.request('/')).text();
+    const dashHtml = await (await adminApp.request('/', { headers: authHeaders })).text();
     expect(dashHtml).toContain('近 7 日知识写入趋势');
     expect(dashHtml).toContain('流水整理进度');
     expect(dashHtml).toContain('玄关鞋柜第二层放了备用雨伞');
@@ -900,14 +928,20 @@ describe('@fkb/server Step 3 integration', () => {
     );
 
     // Locked -> 423, and GET / never leaks L2 plaintext
-    const lockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, { method: 'POST' });
+    const lockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     expect(lockedDec.status).toBe(423);
-    const htmlWithL2 = await (await adminApp.request('/')).text();
+    const htmlWithL2 = await (await adminApp.request('/', { headers: authHeaders })).text();
     expect(htmlWithL2).not.toContain('机密退烧药剂量');
 
     // Unlocked -> 200 with Cache-Control: no-store
     await engine.keyring.unlock('server-test-passphrase-2026');
-    const unlockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, { method: 'POST' });
+    const unlockedDec = await adminApp.request(`/entries/${l2EntryId}/decrypt`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     expect(unlockedDec.status).toBe(200);
     expect(unlockedDec.headers.get('cache-control')).toBe('no-store');
     expect((await unlockedDec.json()) as { body: string }).toMatchObject({
@@ -917,18 +951,23 @@ describe('@fkb/server Step 3 integration', () => {
 
   it('v1.2-v1.4 Admin UI enforces user_id session binding, private isolation, decision execution updates, and domain packs', async () => {
     engine.setDryRun(false);
-    const adminApp = createAdminApp({ engine, adminPassphrase: 'admin-master-2026' });
+    const { app: adminApp, adminCookie } = await createAuthenticatedTestAdmin(engine);
 
-    // Login as u_admin via master passphrase
-    const adminLoginRes = await adminApp.request('/login', {
+    // Create u_member_01 via /users (rejects direct admin_passphrase; issues activation code instead)
+    const directPassRejected = await adminApp.request('/users', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-master-2026' }),
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'u_member_01',
+        display_name: 'Partner',
+        role: 'member',
+        allowed_workspaces: [],
+        l2_arbiter_user_id: 'u_admin',
+        admin_passphrase: 'forbidden-direct-write',
+      }),
     });
-    expect(adminLoginRes.status).toBe(200);
-    const adminCookie = adminLoginRes.headers.get('set-cookie')!.split(';')[0]!;
+    expect(directPassRejected.status).toBe(400);
 
-    // Create u_member_01 with personal Admin UI passphrase
     const createMemberRes = await adminApp.request('/users', {
       method: 'POST',
       headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
@@ -938,19 +977,36 @@ describe('@fkb/server Step 3 integration', () => {
         role: 'member',
         allowed_workspaces: [],
         l2_arbiter_user_id: 'u_admin',
-        admin_passphrase: 'member-personal-pass-2026',
       }),
     });
     expect(createMemberRes.status).toBe(201);
+    const { activation_code } = (await createMemberRes.json()) as { activation_code: string };
+    expect(activation_code).toMatch(/^fkb_act_/);
 
-    // Login as u_member_01
-    const memberLoginRes = await adminApp.request('/login', {
+    // Member self-activates and skips initial MFA
+    const actRes = await adminApp.request('/activate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: 'u_member_01', passphrase: 'member-personal-pass-2026' }),
+      body: JSON.stringify({
+        user_id: 'u_member_01',
+        activation_code,
+        passphrase: 'member-personal-pass-2026',
+      }),
     });
-    expect(memberLoginRes.status).toBe(200);
-    const memberCookie = memberLoginRes.headers.get('set-cookie')!.split(';')[0]!;
+    expect(actRes.status).toBe(200);
+    const { flow_token } = (await actRes.json()) as { flow_token: string };
+    const skipRes = await adminApp.request('/activate/skip-mfa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flow_token }),
+    });
+    expect(skipRes.status).toBe(200);
+
+    // Login as u_member_01
+    const { sessionCookie: memberCookie } = await loginAdminSession(adminApp, {
+      userId: 'u_member_01',
+      passphrase: 'member-personal-pass-2026',
+    });
 
     // Member cannot invoke admin-only ops routes -> 403
     expect(
@@ -1044,12 +1100,11 @@ describe('@fkb/server Step 3 integration', () => {
     expect(famQueued.status).toBe('QUEUED');
     if (famQueued.status !== 'QUEUED') throw new Error('expected queued');
 
-    // Anonymous loopback adminApp (no session) still rejects decision approval with 401
-    const anonApp = createAdminApp({ engine });
-    const anonRes = await anonApp.request(`/proposals/${famQueued.proposal_id}/approve`, {
+    // Unauthenticated request always rejected with 401
+    const unauthRes = await adminApp.request(`/proposals/${famQueued.proposal_id}/approve`, {
       method: 'POST',
     });
-    expect(anonRes.status).toBe(401);
+    expect(unauthRes.status).toBe(401);
 
     // Admin CANNOT view or approve member's private decision (403 + hidden from GET /)
     const adminDash = await (await adminApp.request('/', { headers: { Cookie: adminCookie } })).text();
@@ -1139,62 +1194,47 @@ describe('@fkb/server Step 3 integration', () => {
     expect(dashHtml).toContain('1 文件');
   });
 
-  it('Review regressions (P0-01, P0-02, P0-03, P1-09, P1-10): Admin space isolation, fail-closed L2 reject, sticky session auth, unified TOTP, writable frontmatter', async () => {
-    const { hashAdminPassphrase } = await import('./admin/routes/auth.js');
-    const adminTotpSecret = generateTotpSecret();
-
-    engine.controlDb.setUserAdminAuth('u_admin', {
-      adminPasswordHash: hashAdminPassphrase('admin-pw-rev'),
-      totpSecret: adminTotpSecret,
+  it('Review regressions (P0-01, P0-02, P0-03, P1-09, P1-10): Admin space isolation, fail-closed L2 reject, personal TOTP, writable frontmatter', async () => {
+    const authSecretKey = generateAuthSecretKeyHex();
+    const seededAdmin = seedActiveAdminUser(engine, {
+      authSecretKey,
+      userId: 'u_admin',
+      passphrase: 'admin-pw-rev',
+      allowedWorkspaces: ['coding'],
     });
-    engine.controlDb.upsertUser({
-      user_id: 'u_member_01',
-      display_name: 'Member',
-      role: 'member',
-      allowed_workspaces_json: JSON.stringify([]),
-      l2_arbiter_user_id: 'u_admin',
-      status: 'ACTIVE',
-      created_at: engine.currentTime().toISOString(),
-      admin_password_hash: hashAdminPassphrase('member-pw-rev'),
+    seedActiveMemberUser(engine, {
+      userId: 'u_member_01',
+      displayName: 'Member',
+      passphrase: 'member-pw-rev',
+      allowedWorkspaces: [],
+      l2ArbiterUserId: 'u_admin',
     });
 
-    const adminApp = createAdminApp({
-      engine,
-      adminPassphrase: 'master-pw-rev',
-      requireUserSession: true,
-    });
+    const adminApp = createAdminApp({ engine, authSecretKey });
 
-    // P1-09: GET /login displays TOTP input even without global totpSecret because u_admin has personal TOTP
-    const loginPageHtml = await (await adminApp.request('/login')).text();
-    expect(loginPageHtml).toContain('name="totp"');
-
-    // P1-09: Master passphrase login without personal TOTP rejected (401), succeeds with valid personal TOTP
-    const masterNoTotp = await adminApp.request('/login', {
+    // Admin step-1 password without step-2 TOTP returns MFA_REQUIRED and does NOT grant session
+    const step1Only = await adminApp.request('/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passphrase: 'master-pw-rev' }),
+      body: JSON.stringify({ user_id: 'u_admin', passphrase: 'admin-pw-rev' }),
     });
-    expect(masterNoTotp.status).toBe(401);
+    expect(step1Only.status).toBe(200);
+    const step1Json = (await step1Only.json()) as { status: string; flow_token: string };
+    expect(step1Json.status).toBe('MFA_REQUIRED');
+    expect((await adminApp.request('/')).status).toBe(401);
 
-    const masterWithTotp = await adminApp.request('/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        passphrase: 'master-pw-rev',
-        totp: generateTotpCode(adminTotpSecret),
-      }),
+    const { sessionCookie: adminCookie } = await loginAdminSession(adminApp, {
+      userId: 'u_admin',
+      passphrase: 'admin-pw-rev',
+      totpSecret: seededAdmin.totpSecret,
+      timestampMs: engine.currentTime().getTime() - 30_000,
     });
-    expect(masterWithTotp.status).toBe(200);
-    const adminCookie = masterWithTotp.headers.get('set-cookie')!.split(';')[0]!;
 
-    // Member logs in without TOTP (member has no personal TOTP and no global TOTP)
-    const memberLogin = await adminApp.request('/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: 'u_member_01', passphrase: 'member-pw-rev' }),
+    // Member logs in without TOTP (unbound member)
+    const { sessionCookie: memberCookie } = await loginAdminSession(adminApp, {
+      userId: 'u_member_01',
+      passphrase: 'member-pw-rev',
     });
-    expect(memberLogin.status).toBe(200);
-    const memberCookie = memberLogin.headers.get('set-cookie')!.split(';')[0]!;
 
     // P0-01: Seed workspace/coding L1 entry & capture — member (allowed_workspaces=[]) MUST NOT see or mutate them
     const adminCtx = {
@@ -1288,7 +1328,7 @@ describe('@fkb/server Step 3 integration', () => {
       expect(memberPromoteRes.status).toBe(403);
     }
 
-    // P1-10: Admin editing & lifecycle-updating an origin_verified=true entry succeeds (does NOT reject self-filled governance fields)
+    // P1-10: Admin editing & lifecycle-updating an origin_verified=true entry succeeds
     expect(engine.indexDb.getEntryMeta(codingEntryId)?.origin_verified).toBe(1);
     const adminEditForm = new FormData();
     adminEditForm.append('stub_title', 'CODING_UPDATED_TITLE');
@@ -1309,7 +1349,7 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(adminFreezeRes.status).toBe(200);
 
-    // P0-02: Sealed L2 proposal in family space — member CANNOT reject it (403, queue & .sealed file stay intact)
+    // P0-02: Sealed L2 proposal in family space — member CANNOT reject it
     const sealedCap = await engine.capture(adminCtx, {
       content: '家庭银行卡号与大额理财敏感记录 6222021234567890123',
       domain: 'finance',
@@ -1347,7 +1387,7 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(secondReject.status).toBe(404);
 
-    // P1-09: Pending ticket approval form renders TOTP input for admin with personal totp_secret and enforces it
+    // P1-09: Pending ticket approval form renders TOTP input and enforces fresh personal TOTP
     const ticketId = '01JP109T0TP000000000000001';
     engine.controlDb.insertAccessTicket({
       ticket_id: ticketId,
@@ -1372,7 +1412,7 @@ describe('@fkb/server Step 3 integration', () => {
     expect(approveTicketNoTotp.status).toBe(401);
 
     const approveTicketForm = new FormData();
-    approveTicketForm.append('totp', generateTotpCode(adminTotpSecret));
+    approveTicketForm.append('totp', generateTotpCode(seededAdmin.totpSecret, engine.currentTime().getTime()));
     const approveTicketWithTotp = await adminApp.request(`/tickets/${ticketId}/approve`, {
       method: 'POST',
       headers: { Cookie: adminCookie },
@@ -1380,44 +1420,29 @@ describe('@fkb/server Step 3 integration', () => {
     });
     expect(approveTicketWithTotp.status).toBe(200);
 
-    // P0-03: Disabling all password-bearing users NEVER reverts a password-enabled AdminApp to anonymous access
-    const userOnlyAuthApp = createAdminApp({ engine });
+    // P0-03: Disabling all users NEVER reverts AdminApp to anonymous access
+    const userOnlyAuthApp = createAdminApp({ engine, authSecretKey });
     expect((await userOnlyAuthApp.request('/')).status).toBe(401);
     engine.controlDb.db.prepare("UPDATE users SET status = 'DISABLED'").run();
-    expect(engine.controlDb.hasAnyUserAdminPassword()).toBe(false);
-    expect(engine.controlDb.isAdminSessionAuthPersisted()).toBe(true);
     expect((await userOnlyAuthApp.request('/')).status).toBe(401);
   });
 
   it('Admin UI server-side pagination slices SSR entries/captures and enforces INV-04 space isolation on /partials/*', async () => {
-    const { hashAdminPassphrase } = await import('./admin/routes/auth.js');
     engine.setDryRun(false);
-    engine.controlDb.setUserAdminAuth('u_admin', {
-      adminPasswordHash: hashAdminPassphrase('admin-page-pass'),
+    const { app: adminApp, adminCookie } = await createAuthenticatedTestAdmin(engine, {
+      passphrase: 'admin-page-pass',
     });
-    engine.controlDb.upsertUser({
-      user_id: 'u_member_01',
-      display_name: 'Member',
-      role: 'member',
-      allowed_workspaces_json: JSON.stringify([]),
-      l2_arbiter_user_id: 'u_admin',
-      status: 'ACTIVE',
-      created_at: engine.currentTime().toISOString(),
-      admin_password_hash: hashAdminPassphrase('member-page-pass'),
+    seedActiveMemberUser(engine, {
+      userId: 'u_member_01',
+      displayName: 'Member',
+      passphrase: 'member-page-pass',
+      allowedWorkspaces: [],
+      l2ArbiterUserId: 'u_admin',
     });
-
-    const adminApp = createAdminApp({ engine, requireUserSession: true });
-    const login = async (userId: string, passphrase: string) => {
-      const res = await adminApp.request('/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: userId, passphrase }),
-      });
-      expect(res.status).toBe(200);
-      return res.headers.get('set-cookie')!.split(';')[0]!;
-    };
-    const adminCookie = await login('u_admin', 'admin-page-pass');
-    const memberCookie = await login('u_member_01', 'member-page-pass');
+    const { sessionCookie: memberCookie } = await loginAdminSession(adminApp, {
+      userId: 'u_member_01',
+      passphrase: 'member-page-pass',
+    });
 
     const adminCtx = {
       user: {

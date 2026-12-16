@@ -86,7 +86,7 @@ export function renderTicketsTab(
                   </div>
                   <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-3.5">
                     <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/approve?tab=tickets" class="flex flex-wrap items-center gap-2">
-                      ${vm.totpRequired ? `<input name="totp" placeholder="TOTP 6位码" required class="${INPUT_SM} w-28 font-mono" />` : ''}
+                      <input name="totp" placeholder="新个人 6 位动态码" inputmode="numeric" maxlength="6" required title="须提交新的个人 TOTP 动态码，刚登录用过的动态码请等待下一枚" class="${INPUT_SM} w-36 font-mono" />
                       <label class="inline-flex items-center gap-1 text-xs text-ink-secondary">
                         <input name="ttl_minutes" type="number" min="1" max="120" value="15" class="${INPUT_SM} w-16 text-center tabular-nums" />
                         <span>分钟</span>

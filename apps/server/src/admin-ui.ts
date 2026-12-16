@@ -5,4 +5,12 @@ export type {
   AdminDashboardViewModel,
   DailyActivityPoint,
 } from './admin/types.js';
-export { renderAdminDashboard, renderLoginPage } from './admin/ui/layout.js';
+export { renderAdminDashboard } from './admin/ui/layout.js';
+export {
+  renderActivateStep1Page,
+  renderLoginStep1Page,
+  renderLoginTotpPage,
+  renderMfaBindPage,
+  renderRecoverHubPage,
+  renderRecoveryCodesOncePage,
+} from './admin/ui/auth-pages.js';

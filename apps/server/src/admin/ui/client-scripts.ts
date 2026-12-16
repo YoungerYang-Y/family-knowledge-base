@@ -101,7 +101,7 @@ function dismissBanner(id) {
 (function cleanTransientParams() {
   const url = new URL(window.location.href);
   let changed = false;
-  for (const k of ['msg', 'err', 'minted', 'minted_client']) {
+  for (const k of ['msg', 'err', 'secret_flash']) {
     if (url.searchParams.has(k)) {
       url.searchParams.delete(k);
       changed = true;
@@ -121,6 +121,7 @@ const TAB_META = {
   entries: { group: '知识资产', title: '知识条目' },
   access: { group: '权限与系统', title: '成员与凭证' },
   governance: { group: '权限与系统', title: '安全与运维' },
+  security: { group: '个人设置', title: '账号安全' },
 };
 function getActiveTabName() {
   const activeBtn = document.querySelector('#sidebar-nav button[data-active="true"]');

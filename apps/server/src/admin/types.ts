@@ -5,8 +5,11 @@ import type {
   ClientCredentialRow,
   EntryMetaRow,
   ProposalQueueRow,
+  TrustedDeviceRow,
   UserRow,
+  WebSessionRow,
 } from '@fkb/storage';
+import type { OneTimeSecretFlash } from './flash-store.js';
 import type { TodoBoardState } from './todos.js';
 
 /** 单日写入趋势统计点 */
@@ -75,17 +78,35 @@ export interface CaptureFilterQuery {
   size: number;
 }
 
+/** 当前登录用户在「账号安全」页签中的本人视图数据 */
+export interface AccountSecurityViewModel {
+  userId: string;
+  displayName: string;
+  role: 'admin' | 'member';
+  mfaBound: boolean;
+  unusedRecoveryCodes: number;
+  currentSessionId: string;
+  sessions: WebSessionRow[];
+  trustedDevices: TrustedDeviceRow[];
+  pendingEnrollment?: {
+    enrollmentId: string;
+    mode: 'MEMBER_ENABLE' | 'REBIND';
+    expiresAt: string;
+  } | null;
+}
+
 /** 管理台主视图渲染模型 */
 export interface AdminDashboardViewModel {
   unlocked: boolean;
   dryRun: boolean;
   flash?: string;
   errorFlash?: string;
-  mintedToken?: string;
-  mintedClientId?: string;
+  oneTimeSecret?: OneTimeSecretFlash | null;
   activeTab: string;
   hasSessionAuth: boolean;
   totpRequired?: boolean;
+  currentUserRole?: 'admin' | 'member';
+  accountSecurity?: AccountSecurityViewModel;
   stats: AdminDashboardStats;
   proposals: Array<{ row: ProposalQueueRow; previewHtml: string }>;
   resolvedProposals: ProposalQueueRow[];

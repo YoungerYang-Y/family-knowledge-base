@@ -7,15 +7,18 @@ import {
   TODO_FREEZE_MIN_AGE_MS,
   type AuthContext,
 } from '@fkb/core';
-import { VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
+import { generateAuthSecretKeyHex, VaultKeyring, type VaultConfigFile } from '@fkb/crypto';
 import type { EntryFrontmatter, TodoExt } from '@fkb/schema';
 import { generateUlid, L2_TODO_STUB_TITLE_PLACEHOLDER } from '@fkb/storage';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAdminApp } from './admin-app.js';
-import { hashAdminPassphrase } from './admin/routes/auth.js';
 import { initVaultDataDir } from './cli/init-vault.js';
-import { AdminAttemptGuard } from './totp.js';
+import {
+  loginAdminSession,
+  seedActiveAdminUser,
+  seedActiveMemberUser,
+} from './test-auth-helper.js';
 
 const VAULT_PASS = 'todo-admin-vault-passphrase-2026';
 const ADMIN_PASS = 'admin-ui-pass-2026';
@@ -75,17 +78,15 @@ function makeAdminCtx(userId = 'u_admin'): AuthContext {
   };
 }
 
-async function loginAs(app: Hono, userId: string, passphrase: string): Promise<string> {
-  const res = await app.request('/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ user_id: userId, passphrase }),
-  });
-  expect(res.status).toBe(200);
-  const setCookie = res.headers.get('set-cookie') ?? '';
-  const match = setCookie.match(/fkb_admin_sess=([^;]+)/);
-  expect(match?.[1]).toBeTruthy();
-  return `fkb_admin_sess=${match![1]}`;
+async function loginAs(
+  app: Hono,
+  userId: string,
+  passphrase: string,
+  totpSecret?: string,
+  timestampMs?: number,
+): Promise<string> {
+  const res = await loginAdminSession(app, { userId, passphrase, totpSecret, timestampMs });
+  return res.sessionCookie;
 }
 
 function makeProjectFm(
@@ -130,6 +131,7 @@ describe('FKB v1.5 Admin UI & HTTP Todo Acceptance Suite (AC5 Admin, AC9, AC11 P
   let adminApp: Hono;
   let currentNowMs: number;
   let adminCookie: string;
+  let adminTotpSecret: string;
   let memberCookie: string;
 
   beforeEach(async () => {
@@ -148,33 +150,28 @@ describe('FKB v1.5 Admin UI & HTTP Todo Acceptance Suite (AC5 Admin, AC9, AC11 P
     });
     engine.setDryRun(false);
 
-    engine.controlDb.upsertUser({
-      user_id: 'u_admin',
-      display_name: 'Evan',
-      role: 'admin',
-      allowed_workspaces_json: JSON.stringify(['coding']),
-      l2_arbiter_user_id: 'u_admin',
-      status: 'ACTIVE',
-      admin_password_hash: hashAdminPassphrase(ADMIN_PASS),
-      created_at: '2026-01-01T00:00:00+08:00',
+    const authSecretKey = generateAuthSecretKeyHex();
+    const seededAdmin = seedActiveAdminUser(engine, {
+      authSecretKey,
+      userId: 'u_admin',
+      displayName: 'Evan',
+      passphrase: ADMIN_PASS,
+      allowedWorkspaces: ['coding'],
     });
-    engine.controlDb.upsertUser({
-      user_id: 'u_member_01',
-      display_name: 'Partner',
-      role: 'member',
-      allowed_workspaces_json: JSON.stringify([]),
-      l2_arbiter_user_id: 'u_admin',
-      status: 'ACTIVE',
-      admin_password_hash: hashAdminPassphrase(MEMBER_PASS),
-      created_at: '2026-01-01T00:00:00+08:00',
+    seedActiveMemberUser(engine, {
+      userId: 'u_member_01',
+      displayName: 'Partner',
+      passphrase: MEMBER_PASS,
+      allowedWorkspaces: [],
+      l2ArbiterUserId: 'u_admin',
     });
 
     adminApp = createAdminApp({
       engine,
-      attemptGuard: new AdminAttemptGuard({ maxFailures: 10 }),
-      requireUserSession: true,
+      authSecretKey,
     });
-    adminCookie = await loginAs(adminApp, 'u_admin', ADMIN_PASS);
+    adminTotpSecret = seededAdmin.totpSecret;
+    adminCookie = await loginAs(adminApp, 'u_admin', ADMIN_PASS, adminTotpSecret, currentNowMs - 30_000);
     memberCookie = await loginAs(adminApp, 'u_member_01', MEMBER_PASS);
   });
 
@@ -611,6 +608,7 @@ describe('FKB v1.5 Admin UI & HTTP Todo Acceptance Suite (AC5 Admin, AC9, AC11 P
     const beforeMidnight = Date.parse('2026-12-14T23:59:30+08:00');
     const afterMidnight = Date.parse('2026-12-15T00:00:30+08:00');
     currentNowMs = beforeMidnight;
+    adminCookie = await loginAs(adminApp, 'u_admin', ADMIN_PASS, adminTotpSecret, currentNowMs);
 
     const mk = async (payload: Record<string, unknown>) => {
       const r = await adminApp.request('/todos', {

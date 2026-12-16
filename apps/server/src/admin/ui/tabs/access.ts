@@ -123,6 +123,13 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
       <label class="mb-1 block text-xs font-medium text-ink-secondary">允许工作区（逗号分隔，留空则无工作区权限）</label>
       <input name="allowed_workspaces" placeholder="留空或填写 coding" class="${INPUT}" />
     </div>
+    <div class="sm:col-span-2">
+      <label class="mb-1 block text-xs font-medium text-ink-secondary">Web 管理台开通策略（仅新建普通成员生效）</label>
+      <select name="open_web" class="${SELECT_MD}">
+        <option value="true" selected>开通 Web 管理台并签发 24 小时一次性激活码</option>
+        <option value="false">仅开通 MCP 权限（暂不开通 Web，后续可再签发激活码）</option>
+      </select>
+    </div>
     <div class="flex justify-end gap-2 border-t border-line-subtle pt-4 sm:col-span-2">
       <button type="button" onclick="closePanel('new-user-box')" class="${BTN_GHOST}">取消</button>
       <button type="submit" class="${BTN_DARK}">保存成员</button>
@@ -261,6 +268,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
                 <th class="px-5 py-2.5 font-medium">成员</th>
                 <th class="px-4 py-2.5 font-medium">角色</th>
                 <th class="px-4 py-2.5 font-medium">工作区</th>
+                <th class="px-4 py-2.5 font-medium">激活与 MFA</th>
                 <th class="px-4 py-2.5 font-medium">状态</th>
                 <th class="px-5 py-2.5 text-right font-medium">操作</th>
               </tr>
@@ -269,6 +277,17 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
               ${vm.users
                 .map((u) => {
                   const ws = parseJsonArray(u.allowed_workspaces_json);
+                  const webStateLabel =
+                    u.web_state === 'ACTIVE'
+                      ? '已激活'
+                      : u.web_state === 'PENDING_MFA_BIND'
+                        ? '待绑定'
+                        : u.web_state === 'PENDING_ACTIVATION'
+                          ? '待激活'
+                          : u.web_state === 'DR_UNVERIFIED'
+                            ? '待恢复核实'
+                            : '未开通';
+                  const hasMfa = Boolean(u.totp_secret_enc && u.totp_confirmed_at);
                   return `<tr class="hover:bg-surface-subtle/50">
                     <td class="px-5 py-3.5">
                       <div class="flex items-center gap-2.5">
@@ -287,12 +306,33 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
                           : `<div class="flex flex-wrap gap-1">${ws.map((w) => `<span class="${PILL} fkb-badge-brand">${escapeHtml(w)}</span>`).join('')}</div>`
                       }
                     </td>
+                    <td class="px-4 py-3.5 whitespace-nowrap">
+                      <div class="flex flex-wrap items-center gap-1">
+                        <span class="${PILL} ${u.web_state === 'ACTIVE' ? 'fkb-badge-ok' : 'fkb-badge-warn'}">${webStateLabel}</span>
+                        <span class="${PILL} ${hasMfa ? 'fkb-badge-brand' : 'fkb-badge-neutral'}">${hasMfa ? '已绑 MFA' : '未绑 MFA'}</span>
+                      </div>
+                    </td>
                     <td class="px-4 py-3.5 whitespace-nowrap"><span class="${PILL} ${u.status === 'ACTIVE' ? 'fkb-badge-ok' : 'fkb-badge-danger'}">${u.status === 'ACTIVE' ? '正常' : '已停用'}</span></td>
                     <td class="px-5 py-3.5 text-right whitespace-nowrap">
-                      <form method="post" action="/users/${encodeURIComponent(u.user_id)}/status?tab=access" class="inline">
-                        <input type="hidden" name="status" value="${u.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'}" />
-                        <button type="submit" class="${BTN_GHOST} h-7 px-2.5 py-0 text-xs">${u.status === 'ACTIVE' ? '停用' : '启用'}</button>
-                      </form>
+                      <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        ${
+                          u.role === 'member' && u.status === 'ACTIVE'
+                            ? u.web_state === 'ACTIVE'
+                              ? `<form method="post" action="/users/${encodeURIComponent(u.user_id)}/reset-code?tab=access" class="inline">
+                                  <button type="submit" class="${BTN_GHOST} h-7 px-2 py-0 text-xs">签发重置码</button>
+                                </form>`
+                              : u.web_state === 'DR_UNVERIFIED'
+                                ? `<span class="text-[11px] text-warn">需 CLI 离线核实后赴 /recover 重验</span>`
+                                : `<form method="post" action="/users/${encodeURIComponent(u.user_id)}/activation-code?tab=access" class="inline">
+                                    <button type="submit" class="${BTN_GHOST} h-7 px-2 py-0 text-xs">${u.web_state === 'UNPROVISIONED' ? '开通并签发激活码' : '重发激活码'}</button>
+                                  </form>`
+                            : `<span class="text-[11px] text-ink-muted">${u.role === 'admin' ? 'CLI 维护' : ''}</span>`
+                        }
+                        <form method="post" action="/users/${encodeURIComponent(u.user_id)}/status?tab=access" class="inline">
+                          <input type="hidden" name="status" value="${u.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'}" />
+                          <button type="submit" class="${BTN_GHOST} h-7 px-2.5 py-0 text-xs">${u.status === 'ACTIVE' ? '停用' : '启用'}</button>
+                        </form>
+                      </div>
                     </td>
                   </tr>`;
                 })

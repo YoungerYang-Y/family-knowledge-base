@@ -12,7 +12,7 @@ import {
   clampInt,
   canReadAdminProposalContent,
   escapeHtml,
-  getClientIp,
+  readJsonOrFormBody,
   respondError,
   respondFkbError,
   respondOrRedirect,
@@ -185,7 +185,10 @@ export function registerReviewRoutes(
 
   app.post('/tickets/:id/approve', async (c) => {
     const sessionUser = authTools.getSessionUser(c);
-    if (sessionUser && sessionUser.role !== 'admin') {
+    if (!sessionUser) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: 'Authentication required' }, '请先登录管理员账号', 401);
+    }
+    if (sessionUser.role !== 'admin') {
       return respondError(c, { error: 'Admin role required' }, '仅管理员可批准访问票据', 403);
     }
     const ticketId = c.req.param('id');
@@ -193,14 +196,28 @@ export function registerReviewRoutes(
     if (!ticket || ticket.status !== 'PENDING') {
       return respondError(c, { error: 'Ticket not found or not pending' }, '票据不存在或非待审批状态', 404);
     }
-    const body = await c.req.parseBody();
-    const totp = typeof body['totp'] === 'string' ? body['totp'] : undefined;
+    const body = await readJsonOrFormBody(c);
+    const totp = typeof body['totp'] === 'string' ? body['totp'].trim() : undefined;
     const ttlMinutes = clampInt(body['ttl_minutes'], 15, 1, 120);
     const maxReads = clampInt(body['max_reads'], 3, 1, 20);
-    const check = authTools.checkTotpIfConfigured(getClientIp(c.req.raw), totp, sessionUser);
+    const check = authTools.verifyUserPersonalTotp(
+      c,
+      sessionUser,
+      totp,
+      'TICKET_APPROVE',
+      'APPROVE_TICKET',
+    );
     if (!check.ok) {
+      if (check.status === 503) {
+        return c.json({ error: check.error }, 503);
+      }
       return respondError(c, { error: check.error }, check.error, check.status);
     }
+    engine.controlDb.auth.clearAuthFailures({
+      purpose: 'TICKET_APPROVE',
+      accountId: sessionUser.user_id,
+      verifiedNonLoopbackIp: authTools.getVerifiedNonLoopbackIp(c),
+    });
     const parseTicketTargetIds = (rawJson: string, fallbackId: string): string[] => {
       try {
         const parsed = JSON.parse(rawJson);
@@ -213,7 +230,7 @@ export function registerReviewRoutes(
     engine.approveTicket(ticketId, ttlMinutes, maxReads);
     engine.auditStore.append({
       timestamp: engine.currentTime().toISOString(),
-      actor_user_id: sessionUser?.user_id ?? 'admin-ui',
+      actor_user_id: sessionUser.user_id,
       actor_client_id: 'admin-console',
       action: 'TICKET_APPROVED',
       target_ids: parseTicketTargetIds(ticket.target_ids_json, ticketId),
@@ -228,7 +245,10 @@ export function registerReviewRoutes(
 
   app.post('/tickets/:id/deny', (c) => {
     const sessionUser = authTools.getSessionUser(c);
-    if (sessionUser && sessionUser.role !== 'admin') {
+    if (!sessionUser) {
+      return respondError(c, { code: 'ERR_UNAUTHORIZED', error: 'Authentication required' }, '请先登录管理员账号', 401);
+    }
+    if (sessionUser.role !== 'admin') {
       return respondError(c, { error: 'Admin role required' }, '仅管理员可拒绝访问票据', 403);
     }
     const ticketId = c.req.param('id');
@@ -246,7 +266,7 @@ export function registerReviewRoutes(
     }
     engine.auditStore.append({
       timestamp: engine.currentTime().toISOString(),
-      actor_user_id: sessionUser?.user_id ?? 'admin-ui',
+      actor_user_id: sessionUser.user_id,
       actor_client_id: 'admin-console',
       action: 'TICKET_DENIED',
       target_ids: targetIds,

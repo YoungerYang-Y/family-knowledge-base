@@ -11,6 +11,7 @@ import { renderEntriesTab } from './tabs/entries.js';
 import { renderGovernanceTab } from './tabs/governance.js';
 import { renderOverviewTab } from './tabs/overview.js';
 import { renderProposalsTab } from './tabs/proposals.js';
+import { renderSecurityTab } from './tabs/security.js';
 import { renderTicketsTab } from './tabs/tickets.js';
 import { renderTodosTab } from './tabs/todos.js';
 import { BTN_DARK, BTN_GHOST, ICON, INPUT, NAV_ITEM, renderAvatarMonogram } from './tokens.js';
@@ -35,83 +36,49 @@ function renderThemeControlsHtml(): string {
   </div>`;
 }
 
-/** 渲染管理员登录页 */
-export function renderLoginPage(opts: { error?: string; requireTotp: boolean; showTotp?: boolean }): string {
-  const showTotpInput = opts.showTotp ?? opts.requireTotp;
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>FKB · 管理员登录</title>
-  ${renderThemeBootScript()}
-  <link rel="stylesheet" href="/assets/admin.css" />
-</head>
-<body class="fkb-login-bg relative flex min-h-screen items-center justify-center p-4 text-ink">
-  <div class="fixed top-4 right-4 z-20">${renderThemeControlsHtml()}</div>
-  <div class="fkb-modal-card w-full max-w-sm rounded-2xl border border-line bg-surface-elevated p-7 shadow-[0_12px_36px_-12px_rgba(15,23,42,0.16)]">
-    <div class="mb-6 flex items-center gap-3">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-brand text-xs font-bold tracking-tight text-brand-fg shadow-xs">FKB</div>
-      <div>
-        <div class="text-base font-semibold tracking-tight text-ink">FKB 家庭知识库</div>
-        <div class="text-xs text-ink-secondary">本地管理控制台 · 会话空间隔离</div>
+/** 渲染一次性敏感结果横幅（经单次内存闪存交付，不入 URL、刷新即消失） */
+function renderOneTimeSecretBanner(vm: AdminDashboardViewModel): string {
+  const secret = vm.oneTimeSecret;
+  if (!secret) return '';
+  if (secret.kind === 'bearer_token') {
+    const agyCmd = `agy mcp add --header "Authorization: Bearer ${secret.token}" fkb http://127.0.0.1:8787/mcp`;
+    const codexToml = `[mcp_servers.fkb]\nurl = "http://127.0.0.1:8787/mcp"\nhttp_headers = { "Authorization" = "Bearer ${secret.token}" }\ntool_timeout_sec = 5`;
+    return `<div id="minted-banner" class="fkb-callout-ok rounded-2xl p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-sm font-medium">新凭证 (${escapeHtml(secret.clientId)}) 已签发 — Token 仅展示一次，请立即保存</div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" class="${BTN_DARK} py-1 text-xs" onclick="copyTextById('minted-token', 'Token 已复制')">复制 Token</button>
+          <button type="button" class="${BTN_GHOST} py-1 text-xs" onclick="copyTextById('minted-agy-cmd', 'agy 接入命令已复制')">复制 agy 命令</button>
+          <button type="button" class="${BTN_GHOST} py-1 text-xs" onclick="copyTextById('minted-codex-toml', 'Codex 配置片段已复制')">复制 Codex 配置</button>
+          <button type="button" onclick="dismissBanner('minted-banner')" class="cursor-pointer rounded-md px-1.5 py-0.5 text-xs opacity-75 hover:opacity-100">✕</button>
+        </div>
       </div>
-    </div>
-    ${
-      opts.error
-        ? `<div class="fkb-callout-danger mb-4 flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium">
-            <span class="mt-0.5 shrink-0">${ICON.alert}</span>
-            <span>${escapeHtml(opts.error)}</span>
-          </div>`
-        : ''
-    }
-    <form method="post" action="/login" class="space-y-4">
-      <div class="space-y-1.5">
-        <label class="block text-xs font-medium text-ink-secondary">用户 ID（可选，默认主管理员）</label>
-        <input name="user_id" placeholder="例如 u_admin 或 u_member_01" class="${INPUT}" />
+      <code id="minted-token" class="mt-2.5 block break-all rounded-xl border border-line bg-surface px-3.5 py-2.5 font-mono text-xs text-ink">${escapeHtml(secret.token)}</code>
+      <pre id="minted-agy-cmd" class="hidden">${escapeHtml(agyCmd)}</pre>
+      <pre id="minted-codex-toml" class="hidden">${escapeHtml(codexToml)}</pre>
+    </div>`;
+  }
+  if (secret.kind === 'activation_code' || secret.kind === 'reset_code') {
+    const label = secret.kind === 'activation_code' ? '一次性激活码（24 小时有效）' : '一次性密码重置码（30 分钟有效）';
+    const guide = secret.kind === 'activation_code' ? '请单独交付本人前往 /activate 完成激活。' : '请单独交付本人前往 /recover 完成重置（已绑定 MFA 者仍须提交个人动态码）。';
+    return `<div id="minted-banner" class="fkb-callout-ok rounded-2xl p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-sm font-medium">成员 ${escapeHtml(secret.userId)} 的${label} — 仅展示一次</div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" class="${BTN_DARK} py-1 text-xs" onclick="copyTextById('minted-code', '验证码已复制')">复制验证码</button>
+          <button type="button" onclick="dismissBanner('minted-banner')" class="cursor-pointer rounded-md px-1.5 py-0.5 text-xs opacity-75 hover:opacity-100">✕</button>
+        </div>
       </div>
-      <div class="space-y-1.5">
-        <label class="block text-xs font-medium text-ink-secondary">登录口令</label>
-        <input type="password" name="passphrase" placeholder="输入个人或主口令" required autofocus class="${INPUT}" />
-      </div>
-      ${
-        showTotpInput
-          ? `<div class="space-y-1.5">
-              <label class="block text-xs font-medium text-ink-secondary">TOTP 6 位动态码${opts.requireTotp ? '' : '（账户要求时必填，管理员可能使用全局动态码）'}</label>
-              <input name="totp" placeholder="000000" inputmode="numeric" ${opts.requireTotp ? 'required ' : ''}class="${INPUT} font-mono tracking-widest" />
-            </div>`
-          : ''
-      }
-      <button type="submit" class="${BTN_DARK} w-full py-2.5">进入控制台</button>
-    </form>
-    <div class="mt-5 flex items-center justify-center gap-1.5 border-t border-line-subtle pt-4 text-[11px] text-ink-muted">
-      ${ICON.lock}
-      <span>仅限本机回环监听 · 纯常量时间鉴权</span>
-    </div>
-  </div>
-  ${renderLoginClientScript()}
-</body>
-</html>`;
-}
-
-/** 渲染一次性签发 Token 提示条与接入命令片段 */
-function renderMintedBanner(vm: AdminDashboardViewModel): string {
-  if (!vm.mintedToken) return '';
-  const agyCmd = `agy mcp add --header "Authorization: Bearer ${vm.mintedToken}" fkb http://127.0.0.1:8787/mcp`;
-  const codexToml = `[mcp_servers.fkb]\nurl = "http://127.0.0.1:8787/mcp"\nhttp_headers = { "Authorization" = "Bearer ${vm.mintedToken}" }\ntool_timeout_sec = 5`;
-  return `<div id="minted-banner" class="fkb-callout-ok rounded-2xl p-4">
+      <p class="mt-1 text-xs opacity-85">${guide}</p>
+      <code id="minted-code" class="mt-2 block break-all rounded-xl border border-line bg-surface px-3.5 py-2.5 font-mono text-xs text-ink">${escapeHtml(secret.code)}</code>
+    </div>`;
+  }
+  return `<div id="minted-banner" class="fkb-callout-warn rounded-2xl p-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="text-sm font-medium">新凭证${vm.mintedClientId ? ` (${escapeHtml(vm.mintedClientId)})` : ''} 已签发 — Token 仅展示一次，请立即保存</div>
-      <div class="flex items-center gap-1.5">
-        <button type="button" class="${BTN_DARK} py-1 text-xs" onclick="copyTextById('minted-token', 'Token 已复制')">复制 Token</button>
-        <button type="button" class="${BTN_GHOST} py-1 text-xs" onclick="copyTextById('minted-agy-cmd', 'agy 接入命令已复制')">复制 agy 命令</button>
-        <button type="button" class="${BTN_GHOST} py-1 text-xs" onclick="copyTextById('minted-codex-toml', 'Codex 配置片段已复制')">复制 Codex 配置</button>
-        <button type="button" onclick="dismissBanner('minted-banner')" class="cursor-pointer rounded-md px-1.5 py-0.5 text-xs opacity-75 hover:opacity-100">✕</button>
-      </div>
+      <div class="text-sm font-medium">${escapeHtml(secret.title)} — 10 个一次性恢复码仅展示一次，请立即离线保存</div>
+      <button type="button" onclick="dismissBanner('minted-banner')" class="cursor-pointer rounded-md px-1.5 py-0.5 text-xs opacity-75 hover:opacity-100">✕</button>
     </div>
-    <code id="minted-token" class="mt-2.5 block break-all rounded-xl border border-line bg-surface px-3.5 py-2.5 font-mono text-xs text-ink">${escapeHtml(vm.mintedToken)}</code>
-    <pre id="minted-agy-cmd" class="hidden">${escapeHtml(agyCmd)}</pre>
-    <pre id="minted-codex-toml" class="hidden">${escapeHtml(codexToml)}</pre>
+    <pre class="mt-2.5 grid grid-cols-1 gap-1.5 rounded-xl border border-line bg-surface p-3 font-mono text-xs text-ink sm:grid-cols-2">${secret.codes.map((c) => `<span>${escapeHtml(c)}</span>`).join('')}</pre>
   </div>`;
 }
 
@@ -155,6 +122,7 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
     entries: { group: '知识资产', title: '知识条目' },
     access: { group: '权限与系统', title: '成员与凭证' },
     governance: { group: '权限与系统', title: '安全与运维' },
+    security: { group: '个人设置', title: '账号安全' },
   };
   const activeTabMeta = tabTitleMap[vm.activeTab] ?? tabTitleMap['overview']!;
 
@@ -220,6 +188,13 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
         </button>
         <button type="button" data-tab="governance" data-active="${vm.activeTab === 'governance'}" class="${NAV_ITEM} shrink-0">
           <span class="flex items-center gap-2.5">${ICON.shield}<span>安全与运维</span></span>
+        </button>
+      </div>
+
+      <div class="flex shrink-0 gap-1 lg:flex-col lg:gap-0.5">
+        <div class="hidden px-2.5 pb-1.5 text-[11px] font-medium tracking-wider text-ink-muted lg:block">个人设置</div>
+        <button type="button" data-tab="security" data-active="${vm.activeTab === 'security'}" class="${NAV_ITEM} shrink-0">
+          <span class="flex items-center gap-2.5">${ICON.lock}<span>账号安全</span></span>
         </button>
       </div>
     </nav>
@@ -302,7 +277,7 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
       <datalist id="fkb-domains-list">
         ${allDomainsForDatalist.map((d) => `<option value="${escapeHtml(d)}"></option>`).join('')}
       </datalist>
-      ${renderMintedBanner(vm)}
+      ${renderOneTimeSecretBanner(vm)}
       ${
         vm.flash
           ? `<div id="flash-banner" class="fkb-card flex items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm text-ink transition-opacity duration-300">
@@ -327,6 +302,7 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
       ${renderEntriesTab(vm, clientLabels)}
       ${renderAccessTab(vm)}
       ${renderGovernanceTab(vm, clientLabels)}
+      ${renderSecurityTab(vm)}
       </div>
     </div>
   </main>
