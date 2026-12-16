@@ -50,6 +50,8 @@ sudo systemctl status fkb-server
 ```bash
 # 在构建机/CI 按目标架构构建并记录镜像摘要（生产机严禁使用 :latest）
 docker build --platform linux/amd64 -t fkb-server:v1.7.0 .
+# 国内主机如访问上游 Debian/npm 源不稳定，可附加构建参数（默认仍使用官方上游源）：
+# docker build --platform linux/amd64 --build-arg APT_MIRROR=mirrors.huaweicloud.com --build-arg NPM_REGISTRY=https://registry.npmmirror.com --build-arg NODE_DIST_URL=https://npmmirror.com/mirrors/node --build-arg BUILD_NATIVE_FROM_SOURCE=true -t fkb-server:v1.7.0 .
 
 # 从不存在 /etc/fkb 的干净环境显式准备独立数据盘与受限密钥目录（/etc/fkb 归 root:fkb 0750，/etc/fkb/auth 与数据盘归 fkb:fkb 0700）
 sudo install -d -o root -g fkb -m 0750 /etc/fkb

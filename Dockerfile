@@ -4,13 +4,31 @@
 FROM node:22-bookworm-slim AS builder
 
 ARG PNPM_VERSION=10.28.0
+ARG APT_MIRROR=deb.debian.org
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG NODE_DIST_URL=https://nodejs.org/dist
+ARG BUILD_NATIVE_FROM_SOURCE=false
 WORKDIR /opt/fkb
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 make g++ git ca-certificates \
+RUN APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::No-Cache=true -o Acquire::BrokenProxy=true"; \
+    if [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+      APT_OPTS="${APT_OPTS} -o Acquire::http::Proxy=false"; \
+      if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+      fi; \
+    fi \
+  && apt-get ${APT_OPTS} update \
+  && apt-get ${APT_OPTS} install -y --no-install-recommends python3 make g++ git ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable \
-  && corepack prepare "pnpm@${PNPM_VERSION}" --activate
+  && if [ "${NPM_REGISTRY}" != "https://registry.npmjs.org" ]; then \
+       env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+         COREPACK_NPM_REGISTRY="${NPM_REGISTRY}" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+         corepack prepare "pnpm@${PNPM_VERSION}" --activate; \
+     else \
+       COREPACK_NPM_REGISTRY="${NPM_REGISTRY}" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+         corepack prepare "pnpm@${PNPM_VERSION}" --activate; \
+     fi
 
 # 优先复制依赖清单以最大化 Docker 层缓存命中率
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
@@ -21,7 +39,13 @@ COPY packages/core/package.json ./packages/core/
 COPY packages/eval/package.json ./packages/eval/
 COPY apps/server/package.json ./apps/server/
 
-RUN pnpm install --frozen-lockfile
+RUN if [ "${NPM_REGISTRY}" != "https://registry.npmjs.org" ]; then \
+      unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; \
+    fi \
+  && npm_config_registry="${NPM_REGISTRY}" \
+     npm_config_disturl="${NODE_DIST_URL}" \
+     npm_config_build_from_source="${BUILD_NATIVE_FROM_SOURCE}" \
+     pnpm install --frozen-lockfile
 
 # 复制工作区源码与运行时静态资源
 COPY tsconfig.typecheck.json ./
@@ -30,18 +54,29 @@ COPY apps/server ./apps/server
 COPY ops/skill/SKILL.canonical.md ./ops/skill/SKILL.canonical.md
 
 RUN pnpm build \
-  && pnpm prune --prod
+  && CI=true pnpm install --prod --frozen-lockfile --offline --ignore-scripts
 
 # 阶段 2：最小非 root 运行镜像（不含任何编译工具链）
 FROM node:22-bookworm-slim AS runtime
 
 ARG FKB_UID=10001
 ARG FKB_GID=10001
+ARG APT_MIRROR=deb.debian.org
 
 WORKDIR /opt/fkb
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates \
+RUN APT_OPTS="-o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::No-Cache=true -o Acquire::BrokenProxy=true"; \
+    if [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+      APT_OPTS="${APT_OPTS} -o Acquire::http::Proxy=false"; \
+      if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+      fi; \
+    fi \
+  && apt-get ${APT_OPTS} update \
+  && apt-get ${APT_OPTS} install -y --no-install-recommends git ca-certificates \
+  && if [ "${APT_MIRROR}" != "deb.debian.org" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|${APT_MIRROR}|deb.debian.org|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --gid "${FKB_GID}" fkb \
   && useradd --uid "${FKB_UID}" --gid fkb --home-dir /tmp --no-create-home --shell /usr/sbin/nologin fkb \
