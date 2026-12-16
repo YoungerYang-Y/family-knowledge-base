@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { rebuildIndex } from '@fkb/storage';
+import { preflightProductionDataDir, rebuildIndex } from '@fkb/storage';
 
 export function runReconcileCli(argv: string[]): void {
   let rebuild = false;
@@ -20,6 +20,11 @@ export function runReconcileCli(argv: string[]): void {
     process.exitCode = 1;
     return;
   }
+
+  // v1.7 §2.4：在重建索引、补建目录或可写开库之前，先执行只读预检
+  preflightProductionDataDir(dataDir, {
+    idempotencyHmacKey: process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
+  });
 
   const result = rebuildIndex(dataDir);
   console.log(

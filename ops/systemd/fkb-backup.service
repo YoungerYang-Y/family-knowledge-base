@@ -7,5 +7,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 Group=root
+EnvironmentFile=-/etc/fkb/backup-mode.env
 ExecStart=/bin/bash /opt/fkb/ops/systemd/fkb-backup.sh
+TimeoutStartSec=15m
 MemoryMax=512M

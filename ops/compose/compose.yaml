@@ -1,0 +1,84 @@
+# FKB 单机单容器 Docker Compose 编排模板（v1.7）
+# 启动命令：docker compose --env-file ops/compose/fkb.env -p fkb -f ops/compose/compose.yaml up -d
+# 配置核对：docker compose --env-file ops/compose/fkb.env -p fkb -f ops/compose/compose.yaml config
+# 严禁使用 latest 标签；必须在 ops/compose/fkb.env 中将 FKB_IMAGE 固定为构建标签或 sha256 摘要，并显式传 --env-file 参与变量插值。
+
+services:
+  fkb:
+    image: ${FKB_IMAGE:?Set FKB_IMAGE to a pinned tag or sha256 digest}
+    restart: unless-stopped
+    stop_grace_period: 45s
+    user: "${FKB_UID:-995}:${FKB_GID:-995}"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    env_file:
+      - path: ./fkb.env
+        required: false
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: ${FKB_NODE_OPTIONS:---max-old-space-size=768}
+      HOME: /tmp
+      GIT_CONFIG_NOSYSTEM: "1"
+      GIT_AUTHOR_NAME: FKB Server
+      GIT_AUTHOR_EMAIL: fkb@local
+      GIT_COMMITTER_NAME: FKB Server
+      GIT_COMMITTER_EMAIL: fkb@local
+      FKB_DATA_DIR: /var/lib/fkb
+      FKB_HOST: 0.0.0.0
+      FKB_PORT: "8787"
+      FKB_ADMIN_HOST: 0.0.0.0
+      FKB_ADMIN_PORT: "8788"
+      FKB_AUTH_KEY_FILE: /run/secrets/fkb_admin_auth_key
+      FKB_SHUTDOWN_DRAIN_TIMEOUT_MS: "25000"
+    ports:
+      # 仅绑定宿主机回环地址；公网经宿主机 Caddy 进入，私网管理台经 Tailscale Serve 或 SSH 隧道访问
+      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:8788:8788"
+    volumes:
+      # bind.create_host_path=false 防止云盘未挂载时 Docker 自动补建空目录替代原库
+      - type: bind
+        source: ${FKB_HOST_DATA_DIR:-/var/lib/fkb}
+        target: /var/lib/fkb
+        bind:
+          create_host_path: false
+      # v1.6 独立管理面 MFA 加密密钥，存于 /etc/fkb/auth (fkb:fkb 0700)，与 /var/lib/fkb 分开保管并单独加密备份
+      - type: bind
+        source: ${FKB_HOST_AUTH_KEY_FILE:-/etc/fkb/auth/admin-auth.key}
+        target: /run/secrets/fkb_admin_auth_key
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - fkb_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/health').then(async (r) => { const b = await r.json().catch(() => ({})); process.exit(r.ok && b.status === 'ok' ? 0 : 1); }).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 768M
+          cpus: "1.50"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  fkb_internal:
+    driver: bridge

@@ -1,0 +1,20 @@
+{
+  "_comment": "Tailscale Serve 示例：仅将私网 tailnet HTTPS 反代至本机回环管理面 127.0.0.1:8788。严禁开启 Tailscale Funnel 或公网暴露 8788。",
+  "TCP": {
+    "443": {
+      "HTTPS": true
+    }
+  },
+  "Web": {
+    "${TS_CERT_DOMAIN}:443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8788"
+        }
+      }
+    }
+  },
+  "AllowFunnel": {
+    "${TS_CERT_DOMAIN}:443": false
+  }
+}

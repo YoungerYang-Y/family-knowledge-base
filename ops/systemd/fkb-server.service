@@ -10,9 +10,11 @@ WorkingDirectory=/opt/fkb
 Environment=NODE_ENV=production
 Environment=NODE_OPTIONS=--max-old-space-size=768
 Environment=FKB_DATA_DIR=/var/lib/fkb
+Environment=FKB_AUTH_KEY_FILE=/etc/fkb/auth/admin-auth.key
 ExecStart=/usr/bin/node /opt/fkb/apps/server/dist/index.js
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=45
 MemoryMax=768M
 NoNewPrivileges=true
 PrivateTmp=true

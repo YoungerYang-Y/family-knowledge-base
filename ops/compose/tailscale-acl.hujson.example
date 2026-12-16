@@ -1,0 +1,18 @@
+// FKB 私网管理台 Tailscale ACL / Grants 策略示例（v1.7 §1）
+// 在 Tailscale 管理台的前置配置：
+// 1. 为所有新加入的电脑与手机启用设备审批（Device Approval）。
+// 2. 为运行 FKB 的 ECS 主机打上 tag:fkb-admin 标签。
+// 3. 严禁为 tag:fkb-admin 开启 Funnel。
+// 4. Tailnet 身份仅控制网络可达性，不能替代 FKB v1.6 个人密码与 TOTP 登录。
+{
+  "tagOwners": {
+    "tag:fkb-admin": ["autogroup:admin"]
+  },
+  "grants": [
+    {
+      "src": ["group:fkb-family"],
+      "dst": ["tag:fkb-admin"],
+      "ip": ["tcp:443"]
+    }
+  ]
+}

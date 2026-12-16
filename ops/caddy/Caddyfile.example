@@ -1,4 +1,5 @@
-# Example Caddy reverse proxy config for FKB (MCP + attachments only; Admin UI stays on 127.0.0.1:8788 via SSH tunnel)
+# FKB 公网入口 Caddy 反代配置示例：严格仅放行 /mcp、/api/attachments、/health。
+# 管理面仅绑定本机 127.0.0.1:8788（经 Tailscale Serve 私网 HTTPS 或 SSH 隧道访问），禁止从公网反代。
 fkb.example.com {
   handle /mcp {
     reverse_proxy 127.0.0.1:8787 {
