@@ -1,4 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import {
+  computeAuthKeyCheck,
+  decryptPendingTotpSecret,
+  decryptTotpSecret,
+  encryptPendingTotpSecret,
+  encryptTotpSecret,
+  generateAuthSecretKeyHex,
+  parseAuthSecretKey,
+} from './auth-cipher.js';
 import { VaultKeyring } from './keyring.js';
 import { detectL3Violation } from './l3-detector.js';
 
@@ -61,5 +70,48 @@ describe('detectL3Violation', () => {
     expect(
       detectL3Violation('sha256: e3b0c4111111111111111a8f9b110105194912310029cd1234567890abcd'),
     ).toBeNull();
+  });
+
+  it('blocks otpauth URIs and FKB v1.6 auth codes/tokens without false positives on ULIDs', () => {
+    expect(
+      detectL3Violation('扫码绑定 otpauth://totp/FKB:u_admin?secret=JBSWY3DPEHPK3PXP&issuer=FKB'),
+    ).toBe('TOTP_OTPAUTH_URI');
+    for (const prefix of ['act', 'rst', 'emg', 'rec', 'sess', 'dev', 'mfa', 'authkey']) {
+      expect(
+        detectL3Violation(`凭据 fkb_${prefix}_1234567890ABCDEF123456`),
+        prefix,
+      ).toBe('FKB_AUTH_SECRET');
+    }
+    expect(detectL3Violation('正常条目 01J00000000000000000000001 与说明 fkb_note')).toBeNull();
+  });
+});
+
+describe('auth-cipher (v1.6 independent TOTP encryption)', () => {
+  it('encrypts/decrypts active and pending TOTP secrets bound to userId/enrollmentId', () => {
+    const keyHex = generateAuthSecretKeyHex();
+    const key = parseAuthSecretKey(keyHex);
+    const otherKey = parseAuthSecretKey(generateAuthSecretKeyHex());
+
+    expect(computeAuthKeyCheck(key)).toMatch(/^[a-f0-9]{64}$/);
+    expect(computeAuthKeyCheck(key)).not.toBe(computeAuthKeyCheck(otherKey));
+    expect(() => parseAuthSecretKey('short-key')).toThrow(/ERR_AUTH_KEY_INVALID/);
+    expect(() => parseAuthSecretKey('G'.repeat(64))).toThrow(/ERR_AUTH_KEY_INVALID/);
+
+    const sealed = encryptTotpSecret(key, 'u_admin', 'JBSWY3DPEHPK3PXP');
+    expect(sealed).not.toContain('JBSWY3DPEHPK3PXP');
+    expect(decryptTotpSecret(key, 'u_admin', sealed)).toBe('JBSWY3DPEHPK3PXP');
+    expect(() => decryptTotpSecret(otherKey, 'u_admin', sealed)).toThrow(/ERR_AUTH_SECRET_CORRUPTED/);
+    expect(() => decryptTotpSecret(key, 'u_other', sealed)).toThrow(/ERR_AUTH_SECRET_CORRUPTED/);
+    expect(() => decryptTotpSecret(key, 'u_admin', `${sealed.slice(0, -2)}00`)).toThrow(
+      /ERR_AUTH_SECRET_CORRUPTED/,
+    );
+
+    const pending = encryptPendingTotpSecret(key, 'u_member_01', '01J00000000000000000000055', 'NBSWY3DP');
+    expect(decryptPendingTotpSecret(key, 'u_member_01', '01J00000000000000000000055', pending)).toBe(
+      'NBSWY3DP',
+    );
+    expect(() =>
+      decryptPendingTotpSecret(key, 'u_member_01', '01J00000000000000000000056', pending),
+    ).toThrow(/ERR_AUTH_SECRET_CORRUPTED/);
   });
 });

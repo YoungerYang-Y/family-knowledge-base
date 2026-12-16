@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import type { Audience } from '@fkb/schema';
 import Database from 'better-sqlite3';
+import { ControlAuthStore, type WebState } from './control-auth.js';
 import { CONTROL_DDL, runControlMigrations } from './control-schema.js';
 
 export interface UserRow {
@@ -15,6 +16,13 @@ export interface UserRow {
   created_at: string;
   admin_password_hash?: string | null;
   totp_secret?: string | null;
+  web_state?: WebState;
+  totp_secret_enc?: string | null;
+  totp_binding_id?: string | null;
+  totp_confirmed_at?: string | null;
+  mfa_ever_bound?: number;
+  recovery_codes_pending_claim?: number;
+  dr_reconfirm_allowed?: number;
 }
 
 export interface ClientCredentialRow {
@@ -99,6 +107,7 @@ export function computeIdempotencyHmac(hmacKey: string, payload: unknown): strin
 
 export class ControlDatabase {
   public readonly db: Database.Database;
+  public readonly auth: ControlAuthStore;
   private readonly stmtCache = new Map<string, Database.Statement>();
 
   constructor(dbPath: string) {
@@ -110,6 +119,7 @@ export class ControlDatabase {
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(CONTROL_DDL);
     runControlMigrations(this.db);
+    this.auth = new ControlAuthStore(this);
   }
 
   /** 懒加载并复用控制库高频 SQL 预编译语句（鉴权、幂等、提案、票据）。 */
@@ -257,10 +267,14 @@ export class ControlDatabase {
     this.stmt(
       `INSERT INTO users (
         user_id, display_name, role, allowed_workspaces_json, l2_arbiter_user_id,
-        status, created_at, admin_password_hash, totp_secret
+        status, created_at, admin_password_hash, totp_secret,
+        web_state, totp_secret_enc, totp_binding_id, totp_confirmed_at,
+        mfa_ever_bound, recovery_codes_pending_claim, dr_reconfirm_allowed
       ) VALUES (
         @user_id, @display_name, @role, @allowed_workspaces_json, @l2_arbiter_user_id,
-        @status, @created_at, @admin_password_hash, @totp_secret
+        @status, @created_at, @admin_password_hash, @totp_secret,
+        @web_state, @totp_secret_enc, @totp_binding_id, @totp_confirmed_at,
+        @mfa_ever_bound, @recovery_codes_pending_claim, @dr_reconfirm_allowed
       )
       ON CONFLICT(user_id) DO UPDATE SET
         display_name = excluded.display_name,
@@ -269,13 +283,42 @@ export class ControlDatabase {
         l2_arbiter_user_id = excluded.l2_arbiter_user_id,
         status = excluded.status,
         admin_password_hash = COALESCE(excluded.admin_password_hash, users.admin_password_hash),
-        totp_secret = COALESCE(excluded.totp_secret, users.totp_secret)`,
+        totp_secret = COALESCE(excluded.totp_secret, users.totp_secret),
+        web_state = CASE
+          WHEN @has_web_state = 1 THEN excluded.web_state
+          ELSE users.web_state
+        END,
+        totp_secret_enc = COALESCE(excluded.totp_secret_enc, users.totp_secret_enc),
+        totp_binding_id = COALESCE(excluded.totp_binding_id, users.totp_binding_id),
+        totp_confirmed_at = COALESCE(excluded.totp_confirmed_at, users.totp_confirmed_at),
+        mfa_ever_bound = CASE
+          WHEN excluded.mfa_ever_bound = 1 THEN 1
+          ELSE users.mfa_ever_bound
+        END,
+        recovery_codes_pending_claim = CASE
+          WHEN @has_recovery_pending = 1 THEN excluded.recovery_codes_pending_claim
+          ELSE users.recovery_codes_pending_claim
+        END,
+        dr_reconfirm_allowed = CASE
+          WHEN @has_dr_reconfirm = 1 THEN excluded.dr_reconfirm_allowed
+          ELSE users.dr_reconfirm_allowed
+        END`,
     ).run({
       ...row,
       admin_password_hash: row.admin_password_hash ?? null,
       totp_secret: row.totp_secret ?? null,
+      web_state: row.web_state ?? 'UNPROVISIONED',
+      totp_secret_enc: row.totp_secret_enc ?? null,
+      totp_binding_id: row.totp_binding_id ?? null,
+      totp_confirmed_at: row.totp_confirmed_at ?? null,
+      mfa_ever_bound: row.mfa_ever_bound ?? 0,
+      recovery_codes_pending_claim: row.recovery_codes_pending_claim ?? 0,
+      dr_reconfirm_allowed: row.dr_reconfirm_allowed ?? 0,
+      has_web_state: row.web_state !== undefined ? 1 : 0,
+      has_recovery_pending: row.recovery_codes_pending_claim !== undefined ? 1 : 0,
+      has_dr_reconfirm: row.dr_reconfirm_allowed !== undefined ? 1 : 0,
     });
-    if (row.admin_password_hash || row.totp_secret) {
+    if (row.admin_password_hash || row.totp_secret || row.totp_secret_enc) {
       this.markAdminSessionAuthEnabled();
     }
   }

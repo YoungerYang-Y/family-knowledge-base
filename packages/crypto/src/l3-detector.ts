@@ -9,9 +9,17 @@ const SECRET_PATTERNS: ReadonlyArray<{ code: string; regex: RegExp }> = [
     code: 'API_BEARER_SECRET',
     regex: /(?<![0-9A-Za-z])(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{36}|fkb_live_[A-Za-z0-9]{32,})(?![0-9A-Za-z])/,
   },
+  {
+    code: 'TOTP_OTPAUTH_URI',
+    regex: /\botpauth:\/\/(?:totp|hotp)\/[^\s"'<>]+/i,
+  },
+  {
+    code: 'FKB_AUTH_SECRET',
+    regex: /(?<![0-9A-Za-z])fkb_(?:act|rst|emg|rec|sess|dev|mfa|authkey)_[A-Za-z0-9_-]{16,}(?![0-9A-Za-z])/,
+  },
 ];
 
-// Major card BINs: UnionPay 62, Visa 4, Mastercard 51-55 / 2221-2720, Amex 34/37 (15 digits), JCB 3528-3589
+// 主流卡组织 BIN：银联 62、Visa 4、Mastercard 51-55 / 2221-2720、Amex 34/37（15 位）、JCB 3528-3589
 const MAJOR_CARD_BIN_REGEX =
   /^(?:62\d{14,17}|4\d{15}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|35(?:2[89]|[3-8]\d)\d{12,15})$/;
 
@@ -52,8 +60,8 @@ interface DigitToken {
 }
 
 /**
- * Synchronous in-memory L3 hard-block detector (INV-01).
- * Must be called before any disk write or log emission.
+ * 内存同步 L3 强特征硬拒检测器（INV-01）。
+ * 必须在任何落盘、写库或输出日志之前同步执行。
  */
 export function detectL3Violation(rawText: string): string | null {
   const text = rawText.normalize('NFKC');
@@ -66,7 +74,7 @@ export function detectL3Violation(rawText: string): string | null {
     if (isValidCnResidentId(id)) return 'CN_RESIDENT_ID';
   }
 
-  // Extract standalone digit groups (excluding digits inside hex hashes / ULIDs)
+  // 提取独立数字分段（排除十六进制哈希或 ULID 内部嵌入的数字）
   const digitRegex = /(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])/g;
   const tokens: DigitToken[] = [];
   let match: RegExpExecArray | null;
@@ -78,7 +86,7 @@ export function detectL3Violation(rawText: string): string | null {
     });
   }
 
-  // Sliding window across space/hyphen-separated digit tokens prevents prefix/suffix greedy swallowing
+  // 在空格或短横线分隔的数字段上做滑动窗口拼接，防止前后无关数字吞并卡号
   for (let i = 0; i < tokens.length; i++) {
     let clean = '';
     for (let j = i; j < tokens.length; j++) {

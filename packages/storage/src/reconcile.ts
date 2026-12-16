@@ -1,10 +1,11 @@
-import { existsSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, renameSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import { recoverPublication } from './archive-publication.js';
 import { ControlDatabase } from './control-db.js';
 import { GitArchiveRepo } from './git-repo.js';
 import { IndexDatabase, nextFirstValidFrom } from './index-db.js';
 import { CaptureStreamStore } from './jsonl-streams.js';
-import { ensureDataLayout } from './paths.js';
+import { resolveDataPaths } from './paths.js';
 
 export interface RebuildIndexResult {
   entriesIndexed: number;
@@ -21,12 +22,36 @@ function removeSqliteSidecars(dbPath: string): void {
   }
 }
 
+function assertReconcileDirectory(dirPath: string, label: string, expectedUid?: number): void {
+  if (!existsSync(dirPath)) {
+    throw new Error(`ERR_PREFLIGHT_MISSING_DATA: missing required directory ${label} (${dirPath})`);
+  }
+  const stat = lstatSync(dirPath);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`ERR_PREFLIGHT_INVALID_LAYOUT: ${label} must be a regular directory (${dirPath})`);
+  }
+  if (expectedUid !== undefined && stat.uid !== expectedUid) {
+    throw new Error(
+      `ERR_PREFLIGHT_BAD_OWNER: ${label} owner UID ${stat.uid} does not match expected UID ${expectedUid}`,
+    );
+  }
+}
+
 /**
- * Losslessly rebuilds state/index.sqlite from Git archive + active L1 capture streams (INV-10).
- * Never mutates or drops control.sqlite tables; updates system_state.last_reconciled_git_head.
+ * 从 Git 归档与活跃 L1 流水无损重建 state/index.sqlite（INV-10）。
+ * 不修改或删除 control.sqlite 业务表，仅更新 system_state.last_reconciled_git_head。
  */
-export function rebuildIndex(dataDir: string): RebuildIndexResult {
-  const paths = ensureDataLayout(dataDir);
+export function rebuildIndex(
+  dataDir: string,
+  opts?: { expectedUid?: number },
+): RebuildIndexResult {
+  const paths = resolveDataPaths(dataDir);
+  const expectedUid = opts?.expectedUid ?? process.getuid?.();
+  assertReconcileDirectory(paths.root, 'data root', expectedUid);
+  assertReconcileDirectory(paths.repoDir, 'repo', expectedUid);
+  assertReconcileDirectory(join(paths.repoDir, '.git'), 'repo/.git', expectedUid);
+  assertReconcileDirectory(paths.casDir, 'cas', expectedUid);
+  assertReconcileDirectory(paths.casSha256Dir, 'cas/sha256', expectedUid);
   recoverPublication(paths);
   const gitRepo = new GitArchiveRepo(paths.repoDir);
   const captureStore = new CaptureStreamStore(paths.capturesDir);
@@ -56,21 +81,21 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
       headEntries.push(parsed);
     }
 
-    // Determine which entries are currently eligible for historical L1 indexing (INV-03/INV-08/P1-03)
+    // 筛选当前允许入历史索引的 L1 非删除条目（INV-03/INV-08/P1-03）
     const eligibleHistoryIds = new Set<string>(
       headEntries
         .filter((e) => e.frontmatter.sensitivity === 'L1' && e.frontmatter.stage !== 'deleted')
         .map((e) => e.frontmatter.id),
     );
 
-    // Replay surviving non-reverted Git history purely from Git trailers (INV-10)
+    // 纯按 Git trailer 回放未被撤回的有效历史版本（INV-10）
     const historyByEntry = gitRepo.readSurvivingEntryHistory();
     gitRepo.assertClean();
     const activeCaptures = captureStore.readAllActiveCaptures();
     const decisionGovs = gitRepo.listDecisionGovernanceFiles();
     const domainPacks = gitRepo.listDomainPackFiles();
 
-    // Populate the rebuilt index inside a single SQLite transaction to eliminate per-row WAL fsync overhead
+    // 在单次 SQLite 事务内批量灌入重建索引，消除逐行 WAL 落盘开销
     const populate = tmpIndexDb.db.transaction(() => {
       const earliestValidFromById = new Map<string, string>();
       const indexedHistoryKeys = new Set<string>();
@@ -107,10 +132,10 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
         entriesIndexed++;
       }
 
-      // Re-purge observation FTS rows (current & per-version historical) for any deleted/non-L1/missing source lineage (P1-05/P1-08)
+      // 对来源已删、升敏或缺失的观察条目重清当前与历史 FTS 记录（P1-05/P1-08）
       tmpIndexDb.purgeInvalidatedObservationFts({ treatMissingAsInvalid: true });
 
-      // Rebuild decision governance & domain pack rules from repo/governance/ (INV-10)
+      // 从 repo/governance/ 重建决定治理记录与问题场景域包（INV-10）
       for (const gov of decisionGovs) {
         tmpIndexDb.upsertDecisionGovernance(gov);
       }
@@ -137,7 +162,7 @@ export function rebuildIndex(dataDir: string): RebuildIndexResult {
     });
     populate();
 
-    // Checkpoint WAL into main database file before atomic swap
+    // 原子替换前将 WAL 合并回主索引文件
     tmpIndexDb.db.pragma('wal_checkpoint(TRUNCATE)');
   } catch (err) {
     failed = true;

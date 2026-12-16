@@ -137,6 +137,14 @@ export class GitArchiveRepo {
       cwd: this.repoDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      // 容器以宿主机映射数字 UID 运行且该 UID 不在容器 /etc/passwd 中时，显式兜底 Git 提交身份，防止 getpwuid 失败
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] || 'FKB Server',
+        GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] || 'fkb@local',
+        GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] || 'FKB Server',
+        GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] || 'fkb@local',
+      },
     }).trim();
   }
 
