@@ -12,9 +12,9 @@ export const RequestAccessMcpInputSchema = z
   .object({
     action: RequestAccessActionEnum.optional(),
     mode: z.enum(['curate', 'consume']).optional(),
-    target_ids: z.array(z.string().ulid()).min(1).max(20).optional(),
+    target_ids: z.array(z.ulid()).min(1).max(20).optional(),
     intent: z.string().max(4000).optional(),
-    ticket_ids: z.array(z.string().ulid()).min(1).max(20).optional(),
+    ticket_ids: z.array(z.ulid()).min(1).max(20).optional(),
     totp: z.string().optional(),
     ttl_minutes: z.number().int().min(1).max(1440).optional(),
     max_reads: z.number().int().min(1).max(50).optional(),
@@ -27,9 +27,9 @@ export const RequestAccessInputSchema = z
   .object({
     action: RequestAccessActionEnum.default('request'),
     mode: z.enum(['curate', 'consume']).optional(),
-    target_ids: z.array(z.string().ulid()).min(1).max(20).optional(),
+    target_ids: z.array(z.ulid()).min(1).max(20).optional(),
     intent: z.string().min(1).max(280).optional(),
-    ticket_ids: z.array(z.string().ulid()).min(1).max(20).optional(),
+    ticket_ids: z.array(z.ulid()).min(1).max(20).optional(),
     totp: z.string().optional(),
     ttl_minutes: z.number().int().min(1).max(1440).optional(),
     max_reads: z.number().int().min(1).max(50).optional(),
@@ -40,17 +40,17 @@ export const RequestAccessInputSchema = z
   .superRefine((data, ctx) => {
     if (data.action === 'request') {
       if (!data.mode) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mode'], message: 'mode is required for action "request"' });
+        ctx.addIssue({ code: 'custom', path: ['mode'], message: 'mode is required for action "request"' });
       }
       if (!data.target_ids || data.target_ids.length === 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['target_ids'],
           message: 'target_ids is required for action "request"',
         });
       }
       if (!data.intent) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['intent'], message: 'intent is required for action "request"' });
+        ctx.addIssue({ code: 'custom', path: ['intent'], message: 'intent is required for action "request"' });
       }
       if (
         data.ticket_ids !== undefined ||
@@ -60,7 +60,7 @@ export const RequestAccessInputSchema = z
         data.reason !== undefined
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['action'],
           message: 'approve/deny fields are not allowed for action "request"',
         });
@@ -68,13 +68,13 @@ export const RequestAccessInputSchema = z
     } else if (data.action === 'approve') {
       if (!data.ticket_ids || data.ticket_ids.length === 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ticket_ids'],
           message: 'ticket_ids is required for action "approve"',
         });
       } else if (new Set(data.ticket_ids).size !== data.ticket_ids.length) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ticket_ids'],
           message: 'ticket_ids must not contain duplicates',
         });
@@ -86,7 +86,7 @@ export const RequestAccessInputSchema = z
         data.reason !== undefined
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['action'],
           message: 'request/deny fields are not allowed for action "approve"',
         });
@@ -94,13 +94,13 @@ export const RequestAccessInputSchema = z
     } else if (data.action === 'deny') {
       if (!data.ticket_ids || data.ticket_ids.length === 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ticket_ids'],
           message: 'ticket_ids is required for action "deny"',
         });
       } else if (new Set(data.ticket_ids).size !== data.ticket_ids.length) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ticket_ids'],
           message: 'ticket_ids must not contain duplicates',
         });
@@ -114,7 +114,7 @@ export const RequestAccessInputSchema = z
         data.max_reads !== undefined
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['action'],
           message: 'request/approve fields are not allowed for action "deny"',
         });
@@ -125,7 +125,7 @@ export type RequestAccessInput = z.input<typeof RequestAccessInputSchema>;
 
 export const RequestAccessPendingOutputSchema = z.object({
   status: z.literal('PENDING'),
-  ticket_id: z.string().ulid(),
+  ticket_id: z.ulid(),
   instruction: z.literal('STOP_TOOL_LOOP_UNTIL_USER_CONFIRMS'),
 });
 export type RequestAccessPendingOutput = z.infer<typeof RequestAccessPendingOutputSchema>;
@@ -135,9 +135,9 @@ export const RequestAccessTicketsUpdatedOutputSchema = z.object({
   action: z.enum(['approve', 'deny']),
   tickets: z.array(
     z.object({
-      ticket_id: z.string().ulid(),
+      ticket_id: z.ulid(),
       status: z.enum(['APPROVED', 'DENIED']),
-      expires_at: z.string().datetime({ offset: true }).optional(),
+      expires_at: z.iso.datetime({ offset: true }).optional(),
       max_reads: z.number().int().min(1).optional(),
     }),
   ),

@@ -52,12 +52,12 @@ export type DomainPackRule = z.infer<typeof DomainPackRuleSchema>;
 
 export const QuestionPackItemSchema = z.object({
   category: z.enum(['decision', 'constraint', 'pending_confirmation']),
-  id: z.string().ulid(),
+  id: z.ulid(),
   version: z.number().int().min(1).optional(),
   revision: RevisionRefSchema.optional(),
   stub_title: z.string(),
   summary: z.string(),
-  visible_source_ids: z.array(z.string().ulid()).default([]),
+  visible_source_ids: z.array(z.ulid()).default([]),
   confirmed: z.boolean().optional(),
   execution_status: ExecutionStatusEnum.optional(),
 });
@@ -68,7 +68,7 @@ export const QuestionPackOutputSchema = z.object({
   domain: DomainSchema,
   question: z.string(),
   purpose: z.string(),
-  generated_at: z.string().datetime({ offset: true }),
+  generated_at: z.iso.datetime({ offset: true }),
   truncated: z.boolean().default(false),
   items: z.array(QuestionPackItemSchema),
 });
@@ -84,7 +84,7 @@ export const ContextInputSchema = z.object({
 export type ContextInput = z.input<typeof ContextInputSchema>;
 
 export const ContextDirectoryItemSchema = z.object({
-  id: z.string().ulid(),
+  id: z.ulid(),
   stub_title: z.string(),
   aliases: z.array(z.string()),
   domain: DomainSchema,
@@ -93,11 +93,11 @@ export const ContextDirectoryItemSchema = z.object({
 });
 
 export const ContextOutputSchema = z.object({
-  generated_at: z.string().datetime({ offset: true }),
+  generated_at: z.iso.datetime({ offset: true }),
   entities_directory: z.array(ContextDirectoryItemSchema),
   calibrations: z.array(
     z.object({
-      id: z.string().ulid(),
+      id: z.ulid(),
       domain: DomainSchema,
       stub_title: z.string(),
       summary: z.string(),
@@ -105,7 +105,7 @@ export const ContextOutputSchema = z.object({
   ),
   redlines: z.array(
     z.object({
-      id: z.string().ulid(),
+      id: z.ulid(),
       domain: DomainSchema,
       // 原始脱敏摘要仍最多120字；返回时为他人文本预留完整包装边界。
       redline_l1_summary: z.string().max(320),
@@ -113,17 +113,17 @@ export const ContextOutputSchema = z.object({
   ),
   active_focus: z.array(
     z.object({
-      id: z.string().ulid(),
+      id: z.ulid(),
       type: EntryTypeEnum,
       domain: DomainSchema,
       stub_title: z.string(),
-      updated_at: z.string().datetime({ offset: true }),
+      updated_at: z.iso.datetime({ offset: true }),
     }),
   ),
   domain_pack: z
     .array(
       z.object({
-        id: z.string().ulid(),
+        id: z.ulid(),
         stub_title: z.string(),
         importance: z.enum(['high', 'critical']),
         summary: z.string(),
@@ -135,8 +135,8 @@ export const ContextOutputSchema = z.object({
   steward_summary: z
     .object({
       unconsolidated_l1_count: z.number().int().min(0).optional(),
-      pending_l2_stub_ids: z.array(z.string().ulid()).optional(),
-      review_observation_ids: z.array(z.string().ulid()).optional(),
+      pending_l2_stub_ids: z.array(z.ulid()).optional(),
+      review_observation_ids: z.array(z.ulid()).optional(),
       pending_proposal_count: z.number().int().min(0).optional(),
       pending_l2_proposal_count: z.number().int().min(0).optional(),
       pending_ticket_count: z.number().int().min(0).optional(),
@@ -160,7 +160,7 @@ export const ContextOutputSchema = z.object({
     ...heatMap
   } = data;
   if (JSON.stringify(heatMap).length > 1500) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: '热地图序列化JSON不得超过1500个UTF-16代码单元（域包单独计量）' });
+    ctx.addIssue({ code: 'custom', message: '热地图序列化JSON不得超过1500个UTF-16代码单元（域包单独计量）' });
   }
 });
 export type ContextOutput = z.infer<typeof ContextOutputSchema>;
@@ -170,45 +170,45 @@ export * from './tools-search.js';
 
 /* ------------------------------- 3. get ------------------------------- */
 
-export const GetInputSchema = z
-  .object({
-    ids: z.array(z.string().ulid()).min(1).max(10).optional(),
-    proposal_ids: z.array(z.string().ulid()).min(1).max(10).optional(),
-    ticket_ids: z.array(z.string().ulid()).min(1).max(10).optional(),
-    ticket_id: z.string().ulid().optional(),
-    revisions: z.array(RevisionRefSchema).min(1).max(10).optional(),
-    // 偏移仅针对每个实体当次可见的、按 ID 升序排列的切片。
-    slice_offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
-    proposal_view: z.enum(['summary', 'full']).optional(),
-  })
-  .superRefine((data, ctx) => {
+export const GetMcpInputSchema = z.object({
+  ids: z.array(z.ulid()).min(1).max(10).optional(),
+  proposal_ids: z.array(z.ulid()).min(1).max(10).optional(),
+  ticket_ids: z.array(z.ulid()).min(1).max(10).optional(),
+  ticket_id: z.ulid().optional(),
+  revisions: z.array(RevisionRefSchema).min(1).max(10).optional(),
+  // 偏移仅针对每个实体当次可见的、按 ID 升序排列的切片。
+  slice_offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  proposal_view: z.enum(['summary', 'full']).optional(),
+});
+
+export const GetInputSchema = GetMcpInputSchema.superRefine((data, ctx) => {
     const hasIds = (data.ids?.length ?? 0) > 0;
     const hasProposals = (data.proposal_ids?.length ?? 0) > 0;
     const hasTickets = (data.ticket_ids?.length ?? 0) > 0;
     if (!hasIds && !hasProposals && !hasTickets) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['ids'],
         message: 'At least one of ids, proposal_ids, or ticket_ids must be provided',
       });
     }
     if (data.ticket_id !== undefined && !hasIds) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['ticket_id'],
         message: 'ticket_id requires ids',
       });
     }
     if (data.slice_offset !== undefined && !hasIds) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['slice_offset'],
         message: 'slice_offset requires ids',
       });
     }
     if (data.proposal_view !== undefined && !hasProposals) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['proposal_view'],
         message: 'proposal_view requires proposal_ids',
       });
@@ -217,7 +217,7 @@ export const GetInputSchema = z
       const uniqueProposalCount = new Set(data.proposal_ids ?? []).size;
       if (uniqueProposalCount !== 1 || hasIds || hasTickets) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['proposal_view'],
           message: 'proposal_view "full" only supports a single proposal_id without ids or ticket_ids',
         });
@@ -226,21 +226,21 @@ export const GetInputSchema = z
     if (data.revisions !== undefined) {
       if (!hasIds) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ids'],
           message: 'revisions requires ids',
         });
       }
       if (data.ticket_id !== undefined) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ticket_id'],
           message: 'revisions cannot be combined with ticket_id',
         });
       }
       if (hasProposals || hasTickets || data.proposal_view !== undefined) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['revisions'],
           message: 'revisions cannot be combined with proposal_ids, ticket_ids, or proposal_view',
         });
@@ -248,14 +248,14 @@ export const GetInputSchema = z
       if (data.ids) {
         if (data.revisions.length !== data.ids.length) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['revisions'],
             message: 'revisions must match ids length 1-to-1',
           });
         }
         if (new Set(data.ids).size !== data.ids.length) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['ids'],
             message: 'ids must not contain duplicates when revisions is provided',
           });
@@ -263,7 +263,7 @@ export const GetInputSchema = z
         data.revisions.forEach((rev, idx) => {
           if (data.ids![idx] !== rev.entry_id) {
             ctx.addIssue({
-              code: z.ZodIssueCode.custom,
+              code: 'custom',
               path: ['revisions', idx, 'entry_id'],
               message: 'revisions[i].entry_id must equal ids[i]',
             });
@@ -277,7 +277,7 @@ export const GetInputSchema = z
         new Set(data.ticket_ids ?? []).size;
       if (totalUnique > 10) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ids'],
           message: 'combined deduplicated count of ids, proposal_ids, and ticket_ids cannot exceed 10',
         });
@@ -290,10 +290,10 @@ export const MAX_SLICE_ENTRIES = 8;
 export const MAX_SLICE_CHARS = 4000;
 
 export const GetEntryItemSchema = z.object({
-  id: z.string().ulid(),
+  id: z.ulid(),
   revision: RevisionRefSchema.optional(),
   validity: ValidityStatusEnum.optional(),
-  superseded_by_id: z.string().ulid().optional(),
+  superseded_by_id: z.ulid().optional(),
   frontmatter: EntryFrontmatterReadSchema,
   body: z.string().nullable(),
   locked_l2: z.boolean().default(false),
@@ -302,7 +302,7 @@ export const GetEntryItemSchema = z.object({
   slice_entries: z
     .array(
       z.object({
-        id: z.string().ulid(),
+        id: z.ulid(),
         version: z.number().int().min(1),
         type: EntryTypeEnum,
         sensitivity: SensitivityEnum,
@@ -316,7 +316,7 @@ export const GetEntryItemSchema = z.object({
     .max(MAX_SLICE_ENTRIES)
     .superRefine((entries, ctx) => {
       if (JSON.stringify(entries).length > MAX_SLICE_CHARS) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `实体切片序列化JSON不得超过${MAX_SLICE_CHARS}个UTF-16代码单元` });
+        ctx.addIssue({ code: 'custom', message: `实体切片序列化JSON不得超过${MAX_SLICE_CHARS}个UTF-16代码单元` });
       }
     })
     .optional(),
@@ -332,11 +332,11 @@ export const GetEntryItemSchema = z.object({
 
 export const GetOutputSchema = z.object({
   items: z.array(GetEntryItemSchema),
-  missing_ids: z.array(z.string().ulid()).default([]),
+  missing_ids: z.array(z.ulid()).default([]),
   proposals: z.array(GetProposalItemSchema).optional(),
-  missing_proposal_ids: z.array(z.string().ulid()).default([]),
+  missing_proposal_ids: z.array(z.ulid()).default([]),
   tickets: z.array(GetTicketItemSchema).optional(),
-  missing_ticket_ids: z.array(z.string().ulid()).default([]),
+  missing_ticket_ids: z.array(z.ulid()).default([]),
 });
 export type GetOutput = z.infer<typeof GetOutputSchema>;
 
@@ -348,7 +348,7 @@ export const CaptureInputSchema = z.object({
   kind: z.enum(['note', 'event']).default('note'),
   audience: AudienceEnum.optional(),
   sensitivity_hint: z.enum(['L1', 'L2']).optional(),
-  occurred_at: z.string().datetime({ offset: true }).optional(),
+  occurred_at: z.iso.datetime({ offset: true }).optional(),
   idempotency_key: IdempotencyKeySchema,
 });
 export type CaptureInput = z.infer<typeof CaptureInputSchema>;
@@ -356,13 +356,13 @@ export type CaptureInput = z.infer<typeof CaptureInputSchema>;
 export const CaptureOutputSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('CAPTURED'),
-    capture_id: z.string().ulid(),
+    capture_id: z.ulid(),
     audience: AudienceEnum,
-    recorded_at: z.string().datetime({ offset: true }),
+    recorded_at: z.iso.datetime({ offset: true }),
   }),
   z.object({
     status: z.literal('SEALED_PENDING_ARCHIVE'),
-    capture_id: z.string().ulid(),
+    capture_id: z.ulid(),
     message: z.string().min(1),
   }),
 ]);

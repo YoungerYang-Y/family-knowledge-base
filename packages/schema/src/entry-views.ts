@@ -11,14 +11,14 @@ import {
 export const EntryFrontmatterReadSchema = EntryFrontmatterBaseSchema.superRefine((data, ctx) => {
   if (data.audience === 'private' && !data.owner_id) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['owner_id'],
       message: 'owner_id is required when audience is private',
     });
   }
   if (data.audience !== 'private' && data.owner_id !== undefined) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['owner_id'],
       message: 'owner_id must be omitted unless audience is private',
     });
@@ -26,7 +26,7 @@ export const EntryFrontmatterReadSchema = EntryFrontmatterBaseSchema.superRefine
   if (data.merged_into_id !== undefined) {
     if (data.type !== 'entity' || data.stage !== 'deprecated' || data.merged_into_id === data.id) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['merged_into_id'],
         message: 'merged_into_id is only allowed on deprecated entity entries pointing to a different id',
       });
@@ -36,25 +36,25 @@ export const EntryFrontmatterReadSchema = EntryFrontmatterBaseSchema.superRefine
     const parsed = TodoExtReadSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
       }
     }
   } else if (data.sensitivity === 'L3_POINTER') {
     const parsed = L3PointerExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
       }
     }
   } else if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     const parsed = GoalExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
       }
     }
   }
-}).transform((data) => {
+}).transform((data): z.infer<typeof EntryFrontmatterBaseSchema> => {
   if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     return { ...data, ext: TodoExtReadSchema.parse(data.ext) };
   }
@@ -80,12 +80,12 @@ export const ProposalFrontmatterViewSchema = EntryFrontmatterBaseSchema.extend({
   source: z.object({
     user_id: SafeActorIdSchema,
     client_id: SafeActorIdSchema,
-    capture_ids: z.array(z.string().ulid()).default([]),
+    capture_ids: z.array(z.ulid()).default([]),
     session_ref: z.string().optional(),
   }),
   aliases: z.array(z.string().min(1)).default([]),
   tags: z.array(z.string().min(1).max(160)).max(5).optional(),
   stub_title: z.string().min(1).max(320),
-  ext: z.record(z.unknown()).optional(),
+  ext: z.record(z.string(), z.unknown()).optional(),
 });
 export type ProposalFrontmatterView = z.infer<typeof ProposalFrontmatterViewSchema>;

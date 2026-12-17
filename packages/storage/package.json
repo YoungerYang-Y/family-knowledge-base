@@ -1,6 +1,6 @@
 {
   "name": "@fkb/storage",
-  "version": "0.1.0",
+  "version": "1.8.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -18,11 +18,11 @@
   "dependencies": {
     "@fkb/crypto": "workspace:*",
     "@fkb/schema": "workspace:*",
-    "better-sqlite3": "^11.8.0",
+    "better-sqlite3": "^13.2.0",
     "gray-matter": "^4.0.3",
     "ulid": "^2.3.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.12"
+    "@types/better-sqlite3": "^9.6.0"
   }
 }

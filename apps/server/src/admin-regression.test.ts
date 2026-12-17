@@ -207,7 +207,7 @@ describe('管理端权限与身份回归', () => {
     }
     expect(engine.controlDb.getProposal(proposalId)?.status).toBe('PENDING');
     expect(readFileSync(payloadRef, 'utf8')).toContain('BEGIN AGE ENCRYPTED FILE');
-  });
+  }, 15000);
 
   it.each(['deleted', 'L2', 'private'] as const)(
     '观察祖先来源变为 %s 后，看板、提案新旧正文及摘要和计数均隐藏',

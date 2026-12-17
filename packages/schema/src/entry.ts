@@ -64,7 +64,7 @@ export const KnowledgeKindEnum = z.enum([
 export type KnowledgeKind = z.infer<typeof KnowledgeKindEnum>;
 
 export const RevisionRefSchema = z.object({
-  entry_id: z.string().ulid(),
+  entry_id: z.ulid(),
   version: z.number().int().min(1),
   content_hash: z.string().regex(/^[a-f0-9]{64}$/),
 });
@@ -74,7 +74,7 @@ export const EvidenceRoleEnum = z.enum(['supports', 'contradicts']);
 export type EvidenceRole = z.infer<typeof EvidenceRoleEnum>;
 
 export const ObservationEvidenceItemSchema = z.object({
-  entry_id: z.string().ulid(),
+  entry_id: z.ulid(),
   version: z.number().int().min(1),
   content_hash: z.string().regex(/^[a-f0-9]{64}$/),
   role: EvidenceRoleEnum,
@@ -122,8 +122,8 @@ export type ValidityStatus = z.infer<typeof ValidityStatusEnum>;
 export const GoalExtSchema = z.object({
   horizon: z.enum(['short', 'mid', 'long']),
   status: z.enum(['draft', 'active', 'blocked', 'completed', 'dropped']),
-  parent_goal_id: z.string().ulid().optional(),
-  review_at: z.string().datetime({ offset: true }).optional(),
+  parent_goal_id: z.ulid().optional(),
+  review_at: z.iso.datetime({ offset: true }).optional(),
   progress_summary: z.string().max(280).optional(),
 });
 export type GoalExt = z.infer<typeof GoalExtSchema>;
@@ -133,21 +133,21 @@ export const L3PointerExtSchema = z.object({
   holder_label: z.string().min(1).max(40),
   masked_hint: z.string().max(60),
   vault_pointer: z.string().max(160),
-  expires_at: z.string().date().optional(),
+  expires_at: z.iso.date().optional(),
   alert_days_before: z.number().int().min(1).max(365).default(180),
 });
 export type L3PointerExt = z.infer<typeof L3PointerExtSchema>;
 
 export const SafeActorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 
-const TodoTimeSchema = z.string().datetime({ offset: true });
+const TodoTimeSchema = z.iso.datetime({ offset: true });
 
 export const TodoExtSchema = z
   .object({
     status: TodoStatusEnum,
     quadrant: TodoQuadrantEnum,
     priority: TodoPriorityEnum.default('medium'),
-    project_id: z.string().ulid().optional(),
+    project_id: z.ulid().optional(),
     assignee_id: SafeActorIdSchema.optional(),
     due_at: TodoTimeSchema.optional(),
     scheduled_at: TodoTimeSchema.optional(),
@@ -167,13 +167,13 @@ export const TodoExtReadSchema = TodoExtSchema.extend({
 }).strict();
 
 export const DecisionGovernanceRecordSchema = z.object({
-  entry_id: z.string().ulid(),
+  entry_id: z.ulid(),
   revision: RevisionRefSchema,
   confirmed_by: SafeActorIdSchema,
-  confirmed_at: z.string().datetime({ offset: true }),
+  confirmed_at: z.iso.datetime({ offset: true }),
   execution_status: ExecutionStatusEnum.default('unknown'),
   status_updated_by: SafeActorIdSchema.optional(),
-  status_updated_at: z.string().datetime({ offset: true }).optional(),
+  status_updated_at: z.iso.datetime({ offset: true }).optional(),
   implementation_evidence: z.array(RevisionRefSchema).default([]),
   validation_evidence: z.array(RevisionRefSchema).default([]),
   validation_scope: ValidationScopeSchema.optional(),
@@ -183,7 +183,7 @@ export type DecisionGovernanceRecord = z.infer<typeof DecisionGovernanceRecordSc
 export const DecisionStateViewSchema = z.object({
   confirmed: z.boolean(),
   confirmed_by: SafeActorIdSchema.optional(),
-  confirmed_at: z.string().datetime({ offset: true }).optional(),
+  confirmed_at: z.iso.datetime({ offset: true }).optional(),
   confirmed_revision: RevisionRefSchema.optional(),
   execution_status: ExecutionStatusEnum,
   implementation_evidence: z.array(RevisionRefSchema).optional(),
@@ -197,8 +197,8 @@ export const ObservationStatusViewSchema = z.object({
   contested: z.boolean(),
   proof_count: z.number().int().min(0),
   recheck_pending_captures: z.boolean().default(false),
-  active_support_ids: z.array(z.string().ulid()).default([]),
-  active_contradict_ids: z.array(z.string().ulid()).default([]),
+  active_support_ids: z.array(z.ulid()).default([]),
+  active_contradict_ids: z.array(z.ulid()).default([]),
 });
 export type ObservationStatusView = z.infer<typeof ObservationStatusViewSchema>;
 
@@ -211,10 +211,10 @@ export const TagSchema = z
   .refine((t) => t.length > 0 && t.length <= 32, 'tag must be 1-32 non-empty characters');
 
 export const EntryFrontmatterBaseSchema = z.object({
-  id: z.string().ulid(),
+  id: z.ulid(),
   version: z.number().int().min(1),
-  supersedes_id: z.string().ulid().optional(),
-  merged_into_id: z.string().ulid().optional(),
+  supersedes_id: z.ulid().optional(),
+  merged_into_id: z.ulid().optional(),
   stage: StageEnum,
   sensitivity: SensitivityEnum,
   importance: ImportanceEnum,
@@ -230,15 +230,15 @@ export const EntryFrontmatterBaseSchema = z.object({
   redline_l1_summary: z.string().max(120).optional(),
   domain: z.string().regex(/^[a-z0-9-]+$/),
   scope: z.string().max(120).default('global'),
-  recorded_at: z.string().datetime({ offset: true }),
-  occurred_at: z.string().datetime({ offset: true }).optional(),
-  valid_from: z.string().datetime({ offset: true }),
-  valid_until: z.string().datetime({ offset: true }).optional(),
-  deprecated_at: z.string().datetime({ offset: true }).optional(),
+  recorded_at: z.iso.datetime({ offset: true }),
+  occurred_at: z.iso.datetime({ offset: true }).optional(),
+  valid_from: z.iso.datetime({ offset: true }),
+  valid_until: z.iso.datetime({ offset: true }).optional(),
+  deprecated_at: z.iso.datetime({ offset: true }).optional(),
   source: z.object({
     user_id: SafeActorIdSchema,
     client_id: SafeActorIdSchema,
-    capture_ids: z.array(z.string().ulid()).default([]),
+    capture_ids: z.array(z.ulid()).default([]),
     session_ref: z.string().optional(),
   }),
   confidence: z.enum(['verified', 'inferred', 'tentative']).default('verified'),
@@ -246,36 +246,36 @@ export const EntryFrontmatterBaseSchema = z.object({
   tags: z
     .array(TagSchema)
     .max(5)
-    .optional()
-    .transform((arr) => (arr ? Array.from(new Set(arr)) : undefined)),
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
   relations: z
     .array(
       z.object({
-        target_id: z.string().ulid(),
+        target_id: z.ulid(),
         rel: RelationTypeEnum,
       }),
     )
     .default([]),
   evidence: z.array(ObservationEvidenceItemSchema).max(50).optional(),
   derived_by: SafeActorIdSchema.optional(),
-  derived_at: z.string().datetime({ offset: true }).optional(),
+  derived_at: z.iso.datetime({ offset: true }).optional(),
   origin_verified: z.boolean().optional(),
   attachments: z.array(z.string().regex(/^[a-f0-9]{64}$/)).default([]),
   stub_title: z.string().min(1).max(100),
-  ext: z.record(z.unknown()).optional(),
+  ext: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((data, ctx) => {
   if (data.audience === 'private' && !data.owner_id) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['owner_id'],
       message: 'owner_id is required when audience is private',
     });
   }
   if (data.audience !== 'private' && data.owner_id !== undefined) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['owner_id'],
       message: 'owner_id must be omitted unless audience is private',
     });
@@ -283,7 +283,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   if (data.merged_into_id !== undefined) {
     if (data.type !== 'entity' || data.stage !== 'deprecated' || data.merged_into_id === data.id) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['merged_into_id'],
         message: 'merged_into_id is only allowed on deprecated entity entries pointing to a different id',
       });
@@ -291,21 +291,21 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   }
   if (data.is_redline && !data.redline_l1_summary) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['redline_l1_summary'],
       message: 'redline_l1_summary is required when is_redline is true',
     });
   }
   if (data.is_redline && data.stage === 'frozen') {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['stage'],
       message: 'redline entries cannot be frozen',
     });
   }
   if (data.valid_until !== undefined && !(Date.parse(data.valid_until) > Date.parse(data.valid_from))) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['valid_until'],
       message: 'valid_until must be strictly after valid_from',
     });
@@ -317,7 +317,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
       data.knowledge_kind === 'observation')
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['knowledge_kind'],
       message: 'suggestion, reference, or observation cannot be typed as decision',
     });
@@ -325,7 +325,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   if (data.knowledge_kind === 'observation') {
     if (data.sensitivity !== 'L1') {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['sensitivity'],
         message: 'observations are restricted to L1 sensitivity',
       });
@@ -333,7 +333,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
     const ev = data.evidence ?? [];
     if (ev.length === 0 || !ev.some((item) => item.role === 'supports')) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['evidence'],
         message: 'observation must include at least one supports evidence item',
       });
@@ -342,7 +342,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
     for (const item of ev) {
       if (seenIds.has(item.entry_id)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['evidence'],
           message: 'duplicate or dual-role evidence entry_id is forbidden',
         });
@@ -357,21 +357,21 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
   if (data.type === 'todo') {
     if (data.sensitivity === 'L3_POINTER') {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['sensitivity'],
         message: 'todo entries only support L1 or L2 sensitivity',
       });
     }
     if (data.knowledge_kind !== undefined && data.knowledge_kind !== 'assertion') {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['knowledge_kind'],
         message: 'todo entries only accept assertion or omitted knowledge_kind',
       });
     }
     if (data.valid_until !== undefined) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['valid_until'],
         message: 'todo entries must not use valid_until; use ext.due_at instead',
       });
@@ -380,7 +380,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
       const parsed = TodoExtSchema.safeParse(data.ext);
       if (!parsed.success) {
         for (const issue of parsed.error.issues) {
-          ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+          ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
         }
       } else if (
         data.audience === 'private' &&
@@ -388,7 +388,7 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
         parsed.data.assignee_id !== data.owner_id
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['ext', 'assignee_id'],
           message: 'private todo assignee_id must match owner_id',
         });
@@ -398,18 +398,18 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
     const parsed = L3PointerExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
       }
     }
   } else if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     const parsed = GoalExtSchema.safeParse(data.ext);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
+        ctx.addIssue({ code: 'custom', path: ['ext', ...issue.path], message: issue.message });
       }
     }
   }
-}).transform((data) => {
+}).transform((data): z.infer<typeof EntryFrontmatterBaseSchema> => {
   if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
     return { ...data, ext: TodoExtSchema.parse(data.ext) };
   }

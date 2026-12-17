@@ -3,10 +3,10 @@ import {
   CaptureInputSchema,
   ContextInputSchema,
   FkbError,
-  GetInputSchema,
+  GetMcpInputSchema,
   ProposeMcpInputSchema,
   RequestAccessMcpInputSchema,
-  SearchInputSchema,
+  SearchMcpInputSchema,
   type CaptureInput,
   type ContextInput,
   type GetInput,
@@ -56,7 +56,7 @@ export interface CreateMcpServerOptions {
  */
 export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
   const { engine, ctx, limiter, dailyWriteQuota } = opts;
-  const server = new McpServer({ name: 'fkb-server', version: '0.1.0' });
+  const server = new McpServer({ name: 'fkb-server', version: '1.8.0' });
 
   const enforceWriteQuota = (): void => {
     if (limiter && dailyWriteQuota !== undefined) {
@@ -90,7 +90,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
       description:
         'Search visible knowledge and todos. Prefer a few specific keywords; use todo_statuses/todo_quadrants/project_id/without_project/assignee_id/unassigned/due_after/due_before for todo board queries, as_of or include_history for historical revisions, trace for match details.',
       // SDK 仅从对象 schema 生成工具声明；完整交叉校验仍由核心入口执行。
-      inputSchema: SearchInputSchema.innerType(),
+      inputSchema: SearchMcpInputSchema,
     },
     async (args) => {
       try {
@@ -107,7 +107,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     {
       description:
         'Read up to 10 combined entries, queued proposals, or access tickets. Use proposal_view:"full" for single-proposal lossless preview. L2 entries require resident permission (unlocked) or an approved ticket_id.',
-      inputSchema: GetInputSchema.innerType(),
+      inputSchema: GetMcpInputSchema,
     },
     async (args) => {
       try {

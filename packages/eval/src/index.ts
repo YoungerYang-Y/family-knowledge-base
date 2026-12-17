@@ -1,4 +1,4 @@
-export const EVAL_PACKAGE_VERSION = '1.0.0';
+export const EVAL_PACKAGE_VERSION = '1.8.0';
 export * from './cases.js';
 export * from './disk-scan.js';
 export * from './fixtures/seed-data.js';

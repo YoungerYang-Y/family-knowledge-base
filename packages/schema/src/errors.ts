@@ -22,7 +22,7 @@ export type FkbErrorCode = z.infer<typeof FkbErrorCodeEnum>;
 export const FkbErrorPayloadSchema = z.object({
   code: FkbErrorCodeEnum,
   message: z.string().min(1),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 export type FkbErrorPayload = z.infer<typeof FkbErrorPayloadSchema>;
 

@@ -3,7 +3,7 @@
 # 阶段 1：在目标 Node 22 glibc ABI 环境下编译全仓代码与原生 better-sqlite3 模块
 FROM node:22-bookworm-slim AS builder
 
-ARG PNPM_VERSION=10.28.0
+ARG PNPM_VERSION=11.9.0
 ARG APT_MIRROR=deb.debian.org
 ARG NPM_REGISTRY=https://registry.npmjs.org
 ARG NODE_DIST_URL=https://nodejs.org/dist
