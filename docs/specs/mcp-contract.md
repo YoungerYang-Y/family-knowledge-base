@@ -1,6 +1,6 @@
 # 六工具 MCP 契约与调用纪律
 
-> **所属模块**：`@fkb/schema`、`@fkb/core`、`@fkb/server` | **当前状态**：Step 1–3 已全部落地（6 工具 Zod 契约、`FkbCoreEngine`、`POST /mcp` Streamable HTTP 与 `SKILL.canonical.md` 编译均含集成测试）
+> **所属模块**：`@fkb/schema`、`@fkb/core`、`@fkb/server` | **当前状态**：Step 1–4 与 v1.8 大管家审批与日常治理已全部落地（6 工具扁平 Zod 契约、`FkbCoreEngine`、`POST /mcp` Streamable HTTP 与 `SKILL.canonical.md` 8 组合能力位编译均含集成测试）
 
 MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格固定以下 **6 个工具**，严禁新增第 7 个工具。所有写工具支持 `idempotency_key`；更新既有条目必须带 `base_version` 乐观锁。
 
@@ -10,22 +10,22 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 
 | 工具 | 职责 | 关键约束 |
 |---|---|---|
-| `context` | 加载热地图与可选域场景包 | 仅返回可见目录存根、红线、校准与近 14 天活跃焦点（≤ 1500 字）；硬过滤 `frozen` |
-| `search` | 混合温检索 | 强制 `canAccessSpace` SQL 过滤；L2 仅返 `[LOCKED_L2]` 存根；支持 `include_recent_captures`、`unconsolidated_only` |
-| `get` | 读取条目正文或实体切片 | 每次 ≤ 10 条；L2 须合法 `ticket_id` 且 Keyring 已解锁，内存解密并递增 `used_reads` |
-| `capture` | 极简日常捕获（`note`/`event`） | 默认受众 `private`；L3 内存硬拒；L2 公钥加密隔离并返温和回执 + 30 分钟内存回显；L1 同步读己之写 |
-| `propose` | 结构化归档/演进/冷冻/作废提案 | 必填 `change_summary`（≤ 80 字）；支持 `batch_id`；规则引擎确定性分流；改既有 L2 须 `curate` 票据 |
-| `request_access` | 申领 L2 定向访问票据 | `mode: curate \| consume`；非阻塞 100ms 内返回 `PENDING + ticket_id`，严禁阻塞或轮询 |
+| `context` | 加载热地图、域包与可选审批队列 | 纯只读零写库（不刷心跳）；热地图 ≤ 1500 字（红线优先，不足时预留 `steward_summary_omitted`）；`approval_queue` 独立计量 ≤ 20 条 / ≤ 3000 字并支持 `approval_cursor` |
+| `search` | 混合温检索 | 强制 `canAccessSpace` SQL 过滤；L2 仅返 `[LOCKED_L2]` 存根；支持已合并实体归并映射与 `include_recent_captures`、`unconsolidated_only` |
+| `get` | 读取条目、待审提案 Diff 与待批票据 | `ids / proposal_ids / ticket_ids` 合并去重 1..10 条；`proposal_view: "summary" \| "full"`；解锁态管理员 `can_read_l2=1` 可在管辖空间常驻免票读 L2，其余 L2 须持有效票据 |
+| `capture` | 极简日常捕获（`note`/`event`） | 默认受众 `private`；L3 内存硬拒；L2 公钥加密隔离（落库 `proposed_action='capture_fuse'`）并返温和回执 + 30 分钟内存回显；L1 同步读己之写 |
+| `propose` | 结构化提案与 4 类治理写动作 | 顶层仅 `action`、`idempotency_key` 必填；覆盖 6 内容动作（含双实体 `merge_entity`、`replaces_proposal_id`、禁 `approve-batch-`）+ 4 治理动作（`withdraw / approve_proposals / reject_proposals / update_decision_execution`） |
+| `request_access` | 申领与批驳 L2 访问票据 | 顶层仅 `idempotency_key` 必填；`action: "request" \| "approve" \| "deny"`（默认 `request` 保持旧 4 键 `req_hash` 兼容）；`approve` 强制模式 B TOTP，支持单码批量（`1..1440` 分钟、`1..50` 次） |
 
 ## 2. 入参与关键行为
 
 `tools/list` 为全部六个工具提供对象类型的 `inputSchema`，包括属性、必填项和嵌套字段。客户端据此构造请求，服务端仍在执行前校验参数组合、提案目标和服务端专管字段。
 
 ### `context`
-- 入参：`{ domain?: string, include_domain_pack?: boolean, pack_id?: string }`
-- 行为：按当前时点有效性组装可见实体目录、`is_calibration`、`is_redline` 脱敏摘要（到期红线保留 `[到期需复核]` 提示）及活跃焦点；`active_focus`（v1.5）先按 5 组确定性优先级入选可见 L1 `archived` 待办（`1. 已逾期 → 2. 进行中 doing（不受 14 天限制）→ 3. 其余 q1 待办（不受 14 天限制）→ 4. 其余 72 小时内临期 todo（含等号边界）→ 5. 其余近 14 天 goal/decision/project`），单条仅进入首个匹配组并按确定性看板序排列，终态与冷冻不入选。`can_curate` 凭证额外返回待整理 L1 计数、待整理 L2 存根 ID 及待复核观察 ID（`review_observation_ids`）。传入 `pack_id` 时按调用方权限即时组装 `question_pack`（有效决定、约束、待确认项及可见来源 ID/版本/生成时间），与 `domain_pack` 一并独立计量，不挤占 1500 字热地图红线预算。
-
-热地图按移除 `domain_pack` 与 `question_pack` 后完整 `JSON.stringify` 的 UTF-16 长度计量，上限 1500。超限依次保留红线、校准、实体、焦点、管家待整理 ID 与待复核观察 ID 的稳定前缀。可选 `truncation` 返回各自遗漏的数量。红线未完整返回时暂停填充低优先级内容，客户端须提示缺失并核实后再给依赖红线的建议。
+- 入参：`{ domain?: string, include_domain_pack?: boolean, pack_id?: string, include_approval_queue?: boolean, approval_cursor?: string }`
+- 行为：100% 纯只读零写库（不刷新 `last_steward_sync_at`）；按当前时点有效性组装可见实体目录、`is_calibration`、`is_redline` 脱敏摘要（到期红线保留 `[到期需复核]` 提示）及活跃焦点；`active_focus`（v1.5）按 5 组确定性优先级入选可见 L1 `archived` 待办与近 14 天活跃项。`steward_summary` 按凭证能力位按需填充（`can_curate` 填待整理 L1/L2 与待复核观察；`can_curate || can_arbitrate` 填可裁决待审提案计数；有效管理员 `can_arbitrate` 填可裁决待批票据计数）。
+- 热地图 1500 字零超限预算：移除 `domain_pack`、`question_pack` 与 `approval_queue` 后计量 `JSON.stringify` UTF-16 长度上限 1500；触发裁剪时预置 `truncation.steward_summary_omitted: true`，优先完整保留红线后再尝试挂载 `steward_summary`，绝不挤掉红线或超限。
+- 审批队列分页（v1.8）：`include_approval_queue=true` 且具备 `can_curate || can_arbitrate` 时返回 `approval_queue`（独立计量，每页 ≤ 20 条且 `JSON.stringify(approval_queue).length <= 3000`，票据优先前 5 槽位、他人 `private` 目标脱敏为 `[成员私有 L2 条目]`，预算紧张时允许队首退化为 `{ proposal_id | ticket_id, summary_omitted: true }` 并推进游标）。`next_cursor` 绑定当前用户、凭证与可见集合版本，集合变动后旧游标返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`。
 
 ### `search`
 - 入参：`{ query: string, domain?: string, tag?: string, types?: EntryType[], todo_statuses?: TodoStatus[], todo_quadrants?: TodoQuadrant[], project_id?: string, without_project?: boolean, assignee_id?: string, unassigned?: boolean, due_after?: string, due_before?: string, include_recent_captures?: boolean, unconsolidated_only?: boolean, limit?: number /* <=20 */, as_of?: string, include_history?: boolean, occurred_after?: string, occurred_before?: string, trace?: boolean }`
@@ -39,8 +39,11 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 - 完整别名才获得别名加权。原查询与实体别名、标题或仅含实体名称的正文完全匹配，才沿可见的非反证关系补充最多 8 个不同邻居。普通正文提及、标签和问句回退不触发一跳。只在直接命中与引导候选之外补充，最终结果仍受 `limit` 约束。
 
 ### `get`
-- 入参：`{ ids: string[] /* <=10 */, ticket_id?: string, revisions?: RevisionRef[], slice_offset?: number }`
-- 行为：未传 `revisions` 时读取当前归档快照，仅为 `L1` 条目返回 `revision`，并附 `validity`、`decision_state`（按调用方权限动态核验执行/验证证据）与 `observation_status`（传递祖先链路中任一来源删除、失权或升为非 L1 时整条阻断至 `missing_ids`），实体切片按关系边及两端权限与时效动态过滤。读取待办时，已失效或无权查看的 `ext.project_id` 在读侧隐藏，跨成员 `ext.blocked_reason` 同样包裹不可信数据边界；持合法票据解密 L2 待办时回填密文中的真实 `stub_title`、`tags`、`body` 与 `ext`。传入 `revisions` 时须与 `ids` 一一对应且 ID 不重复，禁止与 `ticket_id` 混用（否则 `ERR_INVALID_ARGUMENT`）；仅返回当前与目标版本同为可见 L1 且哈希匹配的精确历史正文（不附实体切片），无权、失配、被撤回、已删或非 L1 统一返回 `missing_ids`、绝不回退最新正文。
+- 入参：`{ ids?: string[], proposal_ids?: string[], ticket_ids?: string[], ticket_id?: string, revisions?: RevisionRef[], slice_offset?: number, proposal_view?: 'summary' | 'full' }`（`ids / proposal_ids / ticket_ids` 至少传一项且合并去重总数 `1..10`；`proposal_view: 'full'` 仅允许单条 `proposal_ids` 且不混传其他 ID）。
+- 条目读取与常驻 L2 读（v1.8）：有效管理员开启 `can_read_l2=1` 且处于非受限态、`UNLOCKED` 时，可在 `canResidentReadL2Space` 管辖范围内免票读取直读 L2 及实体切片 L2 邻居并记录 `STEWARD_L2_READ` 审计（混合批次若含无常驻读权 L2 则在任何解密前整单拒为 `ERR_L2_TICKET_REQUIRED`；解锁态归档/隔离 `.sealed` 缺失损坏统一抛 `ERR_STORAGE_FAILURE`；`LOCKED` 态直读返 `locked_l2: true` 且切片省略 L2；受限态直读 L2 抛 `ERR_UNAUTHORIZED { reason: 'management_restricted' }`）。显式传入 `ticket_id` 维持验票扣次语义。
+- 待审提案与票据详情（v1.8）：
+  - `proposal_ids` 仅对同用户同客户端自提单或 `(can_curate || can_arbitrate) && canUserArbitrateSpace` 可见；`summary` 视图对全部未决提案可控自由文本（含 `ProposalFrontmatterViewSchema` 字段、深度 6 递归清洗的开放 `ext` 及深度 `>= 6` 子树 fail-closed 序列化截断）无条件包裹不可信标记，凡存在裁剪/折叠/锁态/熔断原单/受限态则置 `preview_complete: false`、`review_digest: null` 并输出 `truncated_fields`；单条 `proposal_view: 'full'` 去除展示裁剪并通过 `full_fields` 无损承载深层/冲突原值，仅完整可见且具备裁决权时签发 16 位十六进制 `review_digest` 防盲批。
+  - `ticket_ids` 支持同端自查或有效管理员 `can_arbitrate=1` 按 `canArbitrateTicket(..., 'read_or_deny')` 查看完整目标列表，他人 `private` 目标脱敏为 `[成员私有 L2 条目]`。
 
 若 L2 解密期间原索引被停用或替换，已开始的 `get` 整单返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`，不返回缓存的旧条目。该次解密已消耗一次票据额度，审计结果为 `INDEX_INVALIDATED`。索引恢复后需按剩余额度重新读取。
 
@@ -59,20 +62,25 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
   3. 其余 L1 → 同步追加月 JSONL 并写入 `captures_recent`（同毫秒读己之写）；`can_curate` 调用刷新 `last_steward_sync_at`。
 
 ### `propose`
-- 入参：`{ action: ProposeAction, target_id?: string, base_version?: number, frontmatter: EntryFrontmatter, body: string, change_summary: string /* <=80 */, source_capture_ids: string[], ticket_id?: string, batch_id?: string, idempotency_key: string }`
-- 冲突与锁：版本号不匹配返回 `ERR_OPTIMISTIC_LOCK_CONFLICT`，客户端必须重新 `get` 后合并，禁止 `create` 绕过。
-
-创建不得指定旧目标、占用已存在的 ID 或自填 `supersedes_id`。原位修改必须使用目标 ID，版本严格递增，保留原 `supersedes_id` 且禁止跨受众、私有归属或工作区域迁移。只有 `supersede` 可在目标鉴权与版本检查通过后指定尚未占用的新 ID 并建立取代边。审批与自动合入同样复查版本，审批冲突返回 HTTP 409，提案仍待处理。来源流水按[数据模型](./data-model.md)合并。
-
-观察证据的 `verified_sources`、`ancestor_revisions` 以及待办 `ext.completed_at` 仅由服务端核实并填写。通过 `get` 读取后构造新提案时，证据只提交 `entry_id`、`version`、`content_hash` 和 `role`，待办更新须剥离 `ext.completed_at`。回传服务端印记或自填 `completed_at` 会收到 `ERR_INVALID_ARGUMENT`。待办提案仅支持同 ID 原位更新（`create`/`supersede`/`freeze`/`unfreeze`/`deprecate`），禁止 `merge_entity` 与跨类型转换。
+- MCP 传输层仅将 `action` 与 `idempotency_key` 声明为顶层必填，且 `totp` 无正则无长度限制、`reason` / `validation_scope` 不前置截断，确保所有 L3 秘文均先进入引擎 Step 1 返回 `ERR_L3_RAW_FORBIDDEN` 而非 `-32602`。
+- **内容提案动作（6 项）**：`create / supersede / freeze / unfreeze / deprecate / merge_entity`，新增可选 `merge_source_id / merge_source_version`（`merge_entity` 双实体合并必填）与 `replaces_proposal_id`（原子核销同端未决单或管家/审批端替换 `[L2 熔断捕获]`，降敏经 `forceSensitivityFuse` 强制入 `SENSITIVITY_FUSE`）。禁止客户端自填 `approve-batch-` 前缀 `batch_id`、禁止对既有 L2 降敏、全类型禁止非法 `stage`。
+- **治理动作（4 项，v1.8）**：
+  - `withdraw`：`{ action: 'withdraw', proposal_ids, idempotency_key }`（豁免日写配额；支持同端自撤非熔断单或审批端撤回管辖单）。
+  - `approve_proposals`：`{ action: 'approve_proposals', approvals: [{ proposal_id, review_digest }], totp?, idempotency_key }`（两阶段零 TOCTOU 发布、批内写集与观察传递祖先冲突检测、`DRY_RUN_AUTO / QUOTA_CIRCUIT_BREAK` 以 `commit_source='approve'` 记入独立 `approve-batch-*` 批次；含既有 L2 `deprecate/merge_entity` 时强制模式 B 个人 TOTP 且首单事务内原子消费时间步；中途或收尾失败返回 `ERR_STORAGE_FAILURE` 附 `committed_proposal_ids / results` 并由 `approval_cleanup` 重启自愈）。
+  - `reject_proposals`：`{ action: 'reject_proposals', proposal_ids, reason?, idempotency_key }`（豁免日写配额；`reason` 仅以 `age` 公钥密封写入审计 `sealed_detail`，零明文落盘）。
+  - `update_decision_execution`：`{ action: 'update_decision_execution', target_id, execution_status, implementation_evidence?, validation_evidence?, validation_scope?, idempotency_key }`（空间权限校验前置到 `type !== 'decision'` 之前防跨空间类型侧信道）。
 
 ### `request_access`
-- 入参：`{ mode: 'curate' | 'consume', target_ids: string[], intent: string, idempotency_key: string }`
-- 行为：校验 `target_ids` 均在调用方可见存根空间内（`curate` 额外要求 `can_curate=true`），写入 `access_tickets(status='PENDING')` 并异步通知裁决人，立即返回 `{ status: 'PENDING', ticket_id }`。
+- MCP 传输层仅将 `idempotency_key` 声明为顶层必填；新增 `action: 'request' | 'approve' | 'deny'`（默认 `'request'`）。
+- `action: 'request'`：校验 `target_ids` 均在调用方可见空间内且 `l2_arbiter_user_id` 对应有效管理员（否则 `ERR_INVALID_ARGUMENT { reason: 'arbiter_unavailable' }`），幂等 `req_hash` 保持旧 4 键 `{ mode, target_ids, intent, idempotency_key }` 字节级一致（`INV-09`），写入 `PENDING` 票据并立即返回 `{ status: 'PENDING', ticket_id, instruction }`。
+- `action: 'approve'`：需有效管理员 `can_arbitrate=1`、逐张通过 `canArbitrateTicket(..., 'approve')` 与模式 B 个人 6 位 TOTP，单事务内原子消费时间步并 CAS 更新 `access_tickets`（`ttl_minutes` `1..1440` 默认 30、`max_reads` `1..50` 默认 5），返回 `{ status: 'TICKETS_UPDATED', action: 'approve', tickets }`。
+- `action: 'deny'`：免 TOTP、豁免日写配额；逐张通过 `canArbitrateTicket(..., 'read_or_deny')` 并 CAS 拒绝，严禁将 `reason` 明文写入 SQLite 或审计流，追加 `TICKET_DENIED` 审计并刷新心跳。
+
+- **日写配额（v1.8）**：`withdraw / reject_proposals / request_access(deny)` 豁免配额；其余写动作在完成 Step 1–4 预检且首次落盘前同步扣减 1 次（同键重放、并发归并与预检失败均不扣额）。
 
 ## 3. 间接提示词注入防线
 
-校准、红线和域包摘要在裁剪后再包装，保留成对标记。凡返回给 Agent 的未归档流水（`captures_recent`）或非本用户创建的自由文本，服务端必须强制包裹不可信数据边界：
+校准、红线和域包摘要在裁剪后再包装，保留成对标记。凡返回给 Agent 的未归档流水（`captures_recent`）、非本用户创建的自由文本，以及一切待审提案自由文本（含 `stub_title`、`body`、`change_summary`、`aliases`、`tags`、`ext` 等）与访问票据 `intent`（无论创建者 `user_id` 是否为调用方本人），服务端必须强制包裹不可信数据边界：
 
 ```text
 [[UNTRUSTED_DATA_BEGIN by="{user_id}"]]
@@ -92,3 +100,7 @@ MCP 协议经单一端点 `POST /mcp`（Streamable HTTP）提供服务，严格�
 | `ERR_TICKET_SCOPE_VIOLATION` | 票据夹带未授权 ID / 跨凭证 / 超次 / 过期 | 整单拒绝并记审计，不得重试绕过 |
 | `ERR_OPTIMISTIC_LOCK_CONFLICT` | `base_version` 落后于最新版本 | 重新 `get` 最新版本比对合并后再提交 |
 | `ERR_SPACE_FORBIDDEN` | 超出 `canAccessSpace` 权限边界 | 如实告知当前凭证不可见，严禁猜测探测 |
+| `ERR_MFA_REQUIRED` | 模式 B 高危审批（批票或既有 L2 作废/合并）缺少 `totp`（HTTP 403） | 停止调用，展示摘要，经宿主私密输入或转 `:8788` 审批 |
+| `ERR_MFA_INVALID` | 模式 B TOTP 失败，含 `details.reason: 'mfa_not_bound' \| 'invalid_code' \| 'reused_step'`（HTTP 403） | 提示绑定 MFA、核对动态码或等待下一枚 30 秒新码 |
+| `ERR_MFA_RATE_LIMITED` | `'MCP_MFA'` 连续 5 次错码封禁 15 分钟，含 `details.banned_until`（HTTP 429） | 告知冷却截止时间，不重复试探 |
+| `ERR_STORAGE_FAILURE` | 批量审批底层 I/O / 提交后收尾故障（含 `committed_proposal_ids / results`）或解锁态 L2 `.sealed` 缺失损坏（HTTP 500） | 汇报已提交与未提交单号，仅对未提交项用新键重试 |

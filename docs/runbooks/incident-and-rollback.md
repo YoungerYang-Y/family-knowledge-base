@@ -21,6 +21,9 @@
 
 - **回滚冲突（409）**。记录冲突提交 `conflictSha` 和本次已撤回的提交 `revertedShas`。表单会显示冲突提交和数量。先核对后续人工修改，已撤回的提交无需重复处理。
 - **索引停用（503）**。暂停批次操作，核对磁盘空间、目录权限和归档状态。排除故障后用已登录的管理员会话请求 `POST /ops/reconcile`，或按[停服重建流程](./backup-and-restore.md#2-派生索引无损重建inv-10)处理。重建成功后核对 Git 撤回记录、批次状态和实际检索结果，再决定是否继续处理剩余提交。不要因收到 503 就假设 Git 未变更。
+- **批量审批批次（`approve-batch-*`，`commit_source='approve'`）与双实体合并恢复（v1.8）**：
+  - 经 MCP `approve_proposals` 批准 `DRY_RUN_AUTO` / `QUOTA_CIRCUIT_BREAK` 提案时，服务端以独立 `approve-batch-<ulid>` 批号与 `commit_source='approve'` 写入 `auto_commit_batches`（不计入管家 24h P5 自动配额），可在 `:8788` 批次视图按同套逆序回滚流程单独撤销，互不干扰同小时内其他审批批次或自动归档批次。
+  - 若需撤销已执行的 `merge_entity` 双实体合并，切勿直接对已置 `merged_into_id` 的源实体发起在线修改；先停服并对 `/var/lib/fkb` 制作隔离副本，使用 `git show <pre-merge-sha>:entries/...` 核对合并前目标与源实体 Markdown（L2 条目同时配对备份快照中的 `vault_l2/archived/<id>.sealed`），按[备份与恢复手册](./backup-and-restore.md)还原合并前一致快照并执行 `reconcile --rebuild-index` 后再恢复服务。
 
 ## 3. 管理面账号锁定、验证器丢失与零管理员恢复（v1.6）
 

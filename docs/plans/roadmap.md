@@ -14,6 +14,7 @@
 - **v1.5**：已按[待办事项与四象限看板方案](./v1.5-todo-management.md)完成核心引擎、管理台双视图与 AC1–AC13 验收落地。
 - **v1.6**：已按[管理面多因子登录方案](./v1.6-mfa-authentication.md)完成个人账号两步登录、管理员强制 TOTP、成员可选 MFA 与 30 天可信设备、8 小时服务端会话、恢复码/换绑/CLI 应急恢复与控制库灾备清理及全部 10 项验收测试。
 - **v1.7**：已按[单机容器化部署与私网接入方案](./v1.7-container-deployment.md)完成多阶段 `Dockerfile`、`ops/compose/*`、容器安全首装交付、只读启动预检、优雅停机排空与 `systemd`/`compose` 双模式备份脚本及本地契约/模拟验收；目标 2C2G ECS 镜像构建、Tailscale/Android 真机与线上阿里云 OSS 实测待上机执行。
+- **v1.8**：已按[大管家审批与日常治理方案](./v1.8-mcp-steward-governance.md)与 [ADR-0002](../adr/0002-steward-arbitration-and-l2-residency.md) 完成三布尔位能力模型（`can_curate / can_arbitrate / can_read_l2`）、四级授权（L0 / 模式 A 防盲批 / 模式 B 个人 TOTP / L3 物理禁区）、两阶段零 TOCTOU 批量审批与 `approval_cleanup` 重启自愈、双实体合并（`merged_into_id`）、`:8788` 凭证热编辑与裁决交接、`admin-auth` / `compile-skill` CLI 扩展、Skill 8 组合能力位编译与三层全量自动化验收。
 
 现有 Q01–Q20 与 14 天 dry-run 转正条件保持不变。
 

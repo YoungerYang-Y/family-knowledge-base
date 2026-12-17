@@ -29,8 +29,8 @@
 - **INV-03（索引零泄露）**：`index.sqlite` 的 `entries_meta.body_plain`、`ext_json` 及 `entries_fts` 中严禁出现任何 L2 明文；`idempotency_store` 严禁缓存 L2 明文响应，`req_hash` 使用 HMAC。
 - **INV-04（双重空间隔离）**：所有读写路径必须经过 `canAccessSpace(ctx, target)` 求值（用户权限 ∩ 凭证 `allowed_audiences` ∩ `workspace_whitelist`）。日常接口中 admin 同样不得跨读他人 `private`。
 - **INV-05（实体切片投影）**：实体页按调用方权限动态过滤组装 L1 条目；禁止因关联了 L2 或他人私有条目导致整页不可见。
-- **INV-06（票据防越权复用）**：L2 `get` 必须同时校验票据 `APPROVED`、未过期、`client_id` 匹配、`target_ids` 白名单覆盖全部请求 ID、`used_reads < max_reads` 及 Keyring 已解锁；夹带任一未授权 ID 整单拒绝并记审计。
-- **INV-07（管家无自批）**：`can_curate=true` 仅能走 `propose` 和 `request_access(mode:"curate")`，无审批、无删除、无常驻 L2 读。
+- **INV-06（票据防越权复用与常驻 L2 边界）**：持票 L2 `get` 必须同时校验票据 `APPROVED`、未过期、`client_id` 匹配、`target_ids` 白名单覆盖全部请求 ID、`used_reads < max_reads` 及 Keyring 已解锁，夹带任一未授权 ID 整单拒绝并记审计；按 [ADR-0002](./docs/adr/0002-steward-arbitration-and-l2-residency.md)，仅有效管理员显式开启 `can_read_l2=1` 的凭证在 `UNLOCKED` 且非受限态下可在管辖裁决空间免票读取 L2（记 `STEWARD_L2_READ` / `PROPOSAL_L2_PREVIEWED` 审计，严禁触达他人 `private`）。
+- **INV-07（三布尔位分级与模式 B 强验证）**：按 [ADR-0002](./docs/adr/0002-steward-arbitration-and-l2-residency.md)，普通整理端（`can_curate=1, can_arbitrate=0`）仍无审批、无删除、无常驻 L2 读；仅有效管理员显式授予 `can_arbitrate=1` 的凭证可通过 `propose` / `request_access` 审批管辖空间内提案与本人裁决票据（防盲批 `review_digest` 校验），批票与既有 L2 `deprecate`/`merge_entity` 强制执行模式 B 个人 6 位 TOTP；密钥、账号、凭证、灾备与 Git 回滚控制面永不走 MCP。
 - **INV-08 / INV-09 / INV-10**：删除/回滚传播清理索引与切片；幂等 + 读己之写；删除 `index.sqlite` 后可无损重建且不影响 `control.sqlite`。
 
 ## 3. 编码与技术栈规范
@@ -62,7 +62,7 @@ pnpm test       # 运行 Vitest 单元测试与不变量测试
 
 - 文档演进规范与代码同步矩阵：[docs/README.md](./docs/README.md)
 - 系统真源规范（`docs/specs/`）：[architecture.md](./docs/specs/architecture.md) · [data-model.md](./docs/specs/data-model.md) · [storage-schema.md](./docs/specs/storage-schema.md) · [mcp-contract.md](./docs/specs/mcp-contract.md) · [security-invariants.md](./docs/specs/security-invariants.md) · [eval-matrix.md](./docs/specs/eval-matrix.md)
-- 架构决策记录（`docs/adr/`）：[ADR 索引](./docs/adr/README.md) · [ADR-0001](./docs/adr/0001-core-architecture-baseline.md)
-- 路线图与迭代计划（`docs/plans/`）：[roadmap.md](./docs/plans/roadmap.md) · [step-1-foundation.md](./docs/plans/step-1-foundation.md) · [v1.1-resilience-patches.md](./docs/plans/v1.1-resilience-patches.md)
+- 架构决策记录（`docs/adr/`）：[ADR 索引](./docs/adr/README.md) · [ADR-0001](./docs/adr/0001-core-architecture-baseline.md) · [ADR-0002](./docs/adr/0002-steward-arbitration-and-l2-residency.md)
+- 路线图与迭代计划（`docs/plans/`）：[roadmap.md](./docs/plans/roadmap.md) · [step-1-foundation.md](./docs/plans/step-1-foundation.md) · [v1.1-resilience-patches.md](./docs/plans/v1.1-resilience-patches.md) · [v1.8-mcp-steward-governance.md](./docs/plans/v1.8-mcp-steward-governance.md)
 - 运维与接入手册（`docs/runbooks/`）：[deployment-2c2g.md](./docs/runbooks/deployment-2c2g.md) · [client-onboarding.md](./docs/runbooks/client-onboarding.md) · [backup-and-restore.md](./docs/runbooks/backup-and-restore.md) · [incident-and-rollback.md](./docs/runbooks/incident-and-rollback.md)
 - Canonical Skill 母版：[ops/skill/SKILL.canonical.md](./ops/skill/SKILL.canonical.md)

@@ -1,6 +1,6 @@
 # 存储层 Schema 与物理文件格式规范
 
-> **所属模块**：`@fkb/storage` | **当前状态**：已落地（双 SQLite / v1.6 多因子认证表与迁移 / v1.7 只读启动预检 / Git 事务 / `vault_l2` / 月分片 JSONL 与哈希链审计 / CAS / `fts-segmenter` / `rebuildIndex` 及 CLI）
+> **所属模块**：`@fkb/storage` | **当前状态**：已落地（双 SQLite / v1.6 多因子认证 / v1.7 只读启动预检 / v1.8 凭证三能力位、`approval_cleanup` 与 `merged_into_id` 幂等迁移 / Git 事务 / `vault_l2` / 月分片 JSONL 与哈希链审计 / CAS / `fts-segmenter` / `rebuildIndex` 及 CLI）
 
 本规范定义 `/var/lib/fkb` 下双 SQLite 数据库的精确 DDL，以及 Git Markdown、`age` 密文文件、月分片 JSONL 与 CAS 附件的落盘格式契约。
 
@@ -45,6 +45,8 @@ CREATE TABLE client_credentials (
   allowed_audiences_json TEXT NOT NULL,  -- JSON Array: ['private','family','workspace'] 子集
   workspace_whitelist_json TEXT,         -- NULL 表示继承用户 allowed_workspaces；[] 表示拒绝全部工作区
   can_curate INTEGER NOT NULL DEFAULT 0 CHECK (can_curate IN (0, 1)),
+  can_arbitrate INTEGER NOT NULL DEFAULT 0 CHECK (can_arbitrate IN (0, 1)), -- v1.8 审批与票据裁决权（仅限 admin）
+  can_read_l2 INTEGER NOT NULL DEFAULT 0 CHECK (can_read_l2 IN (0, 1)),     -- v1.8 解锁态常驻 L2 读权（仅限 admin）
   rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
   daily_write_quota INTEGER NOT NULL DEFAULT 300,
   revoked_at TEXT,
@@ -75,6 +77,11 @@ CREATE TABLE proposals_queue (
   new_summary_line TEXT NOT NULL,        -- 审批卡第 2 行：change_summary（<=80 字）
   source_line TEXT NOT NULL,             -- 审批卡第 3 行：来源用户/客户端/流水引用
   payload_ref TEXT NOT NULL,             -- L2 指向 vault_l2/quarantine/{id}.sealed；L1 指向暂存提案载荷
+  proposed_action TEXT CHECK (           -- v1.8 脱敏动作列（存量密文未回填留 NULL）
+    proposed_action IS NULL OR proposed_action IN (
+      'create', 'supersede', 'freeze', 'unfreeze', 'deprecate', 'merge_entity', 'capture_fuse'
+    )
+  ),
   arbiter_user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
   created_at TEXT NOT NULL,
@@ -117,7 +124,7 @@ CREATE TABLE system_state (
   updated_at TEXT NOT NULL
 );
 
--- v1.1 P5：管家自动合入批次追踪与逆序回滚索引
+-- v1.1 P5 & v1.8：自动合入与批量审批批次追踪与逆序回滚索引（commit_source='auto' 计入 P5 24h 配额，'approve' 独立回滚且不计配额）
 CREATE TABLE auto_commit_batches (
   commit_sha TEXT PRIMARY KEY,
   batch_id TEXT NOT NULL,
@@ -125,7 +132,27 @@ CREATE TABLE auto_commit_batches (
   previous_entry_id TEXT,
   client_id TEXT NOT NULL,
   committed_at TEXT NOT NULL,
-  reverted_at TEXT
+  reverted_at TEXT,
+  commit_source TEXT NOT NULL DEFAULT 'auto' CHECK (commit_source IN ('auto', 'approve'))
+);
+
+-- v1.8 批量审批提交后收尾自愈表（重启自动补做发布日志清理、索引擦除、隔离密文删除、回显移除与去重审计；严禁存 L2 明文）
+CREATE TABLE approval_cleanup (
+  event_id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL,
+  proposal_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  target_ids_json TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  actor_client_id TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  event_ym TEXT NOT NULL,
+  has_sealed_quarantine INTEGER NOT NULL DEFAULT 0 CHECK (has_sealed_quarantine IN (0, 1)),
+  needs_scrub INTEGER NOT NULL DEFAULT 0 CHECK (needs_scrub IN (0, 1)),
+  created_at TEXT NOT NULL,
+  completed_at TEXT
 );
 
 -- v1.6 一次性激活码、30 分钟密码重置码与 CLI 应急恢复码（仅存 SHA-256 摘要，绑定账号、用途与签发时角色）
@@ -231,6 +258,8 @@ CREATE INDEX idx_recovery_codes_user ON recovery_codes(user_id, binding_id);
 CREATE INDEX idx_web_auth_flows_user ON web_auth_flows(user_id, purpose);
 CREATE INDEX idx_web_sessions_user ON web_sessions(user_id, revoked_at);
 CREATE INDEX idx_trusted_devices_user ON trusted_devices(user_id, revoked_at);
+CREATE INDEX idx_approval_cleanup_pending ON approval_cleanup(completed_at);
+CREATE INDEX idx_approval_cleanup_idem ON approval_cleanup(idem_key, client_id);
 ```
 
 ---
@@ -255,6 +284,7 @@ CREATE TABLE entries_meta (
   id TEXT PRIMARY KEY,
   version INTEGER NOT NULL,
   supersedes_id TEXT,
+  merged_into_id TEXT,                   -- v1.8 双实体合并后被作废源实体指向的保留目标 ID（带索引 idx_entries_merged_into）
   stage TEXT NOT NULL,
   sensitivity TEXT NOT NULL,
   importance TEXT NOT NULL,
@@ -399,6 +429,7 @@ CREATE TABLE captures_recent (
 
 CREATE INDEX idx_entries_lookup ON entries_meta(audience, domain, stage, type);
 CREATE INDEX idx_entries_supersedes ON entries_meta(supersedes_id);
+CREATE INDEX idx_entries_merged_into ON entries_meta(merged_into_id);
 CREATE INDEX idx_captures_recent_lookup ON captures_recent(audience, domain, consolidated, recorded_at);
 ```
 

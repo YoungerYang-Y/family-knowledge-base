@@ -85,6 +85,7 @@ docker run --rm --user "$(id -u fkb):$(id -g fkb)" \
   ```
 - Compose 强约束：`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`、`bind.create_host_path: false`（云盘脱盘时禁止自动建空目录）、`stop_grace_period: 45s`（长于 `FKB_SHUTDOWN_DRAIN_TIMEOUT_MS=25000`），仅发布 `127.0.0.1:8787:8787` 与 `127.0.0.1:8788:8788`。
 - **从 systemd 迁移至 Compose**：① 暂停 `fkb-backup.timer` 并等待在途备份结束；② 手动执行一次完整备份验证；③ `systemctl disable --now fkb-server` 并确认进程已退出；④ 留存冷副本、准备 `/etc/fkb/auth/admin-auth.key` 并执行 `admin-auth migrate`（首次升级按 v1.6 规则收口旧库；对已迁移的 v1.6 实例重跑保持幂等，保留已有账号进度及有效会话/设备/流程）；⑤ 使用 `--env-file ops/compose/fkb.env` 启动 Compose 单容器并核验 `/health`、MCP 与管理台；⑥ 将 `/etc/fkb/backup-mode.env` 切为 `FKB_BACKUP_MODE=compose`（并与 `FKB_HOST_DATA_DIR` 保持一致），手动验证一次完整备份后再恢复 `fkb-backup.timer`。
+- **v1.8 升级说明**：服务启动自动幂等补齐 `client_credentials.{can_arbitrate, can_read_l2}`（存量默认全 `0`，零权限放大）、`proposals_queue.proposed_action`、`auto_commit_batches.commit_source`、`approval_cleanup` 表与 `entries_meta.merged_into_id` 索引，并由 `bootProductionServer()` 将 `FKB_AUTH_KEY_FILE` / `FKB_AUTH_SECRET_KEY` 单一注入 `createProductionEngine` 供 MCP 模式 B TOTP 与 `:8788` 管理台共享，启动同时补做未完成的 `approval_cleanup` 审批收尾任务。升级后按[接入手册](./client-onboarding.md)为管理员主力终端开启对应能力开关并重新编译分发 Skill。
 
 ## 4. 公网反向代理（Caddy）与私网管理台（Tailscale Serve / SSH）
 

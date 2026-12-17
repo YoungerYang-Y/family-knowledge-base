@@ -7,6 +7,7 @@
 | 编号 | 标题 | 状态 | 日期 |
 |---|---|---|---|
 | [0001](./0001-core-architecture-baseline.md) | 核心架构基线与五条不可逾越红线 | Accepted | 2026-12-13 |
+| [0002](./0002-steward-arbitration-and-l2-residency.md) | 管理员大管家显式能力分级、四级人机授权与常驻 L2 读演进 | Accepted | 2026-12-17 |
 
 ## 新建 ADR 模板
 

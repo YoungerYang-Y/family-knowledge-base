@@ -67,7 +67,7 @@ sudo systemctl start fkb-server
      dr-allow-reconfirm --data-dir /var/lib/fkb --user-id u_admin
    ```
    本人前往 `/recover` 使用个人密码和当前动态码完成重验并一次性领取 **10 个新恢复码**（无法确认原因素仍有效时，改为运行 `admin-auth.js issue-emergency-code --user-id <id>` 走受限重绑）。
-3. **L2 锁态开放管理面**：启动服务（默认 `VaultKeyring` 处于 `LOCKED`），经核实的管理员在 **L2 锁定状态**下完成个人密码 + TOTP 两步登录后自动解除受限模式，开放管理面；若快照中无可用启用管理员，先按[应急手册 §3](./incident-and-rollback.md#3-管理面账号锁定验证器丢失与零管理员恢复)执行 `bootstrap-admin`。
+3. **L2 锁态开放管理面与失效裁决绑定修复（v1.8）**：启动服务（默认 `VaultKeyring` 处于 `LOCKED`），经核实的管理员在 **L2 锁定状态**下完成个人密码 + TOTP 两步登录后自动解除受限模式，开放管理面；若快照中无可用启用管理员，先按[应急手册 §3](./incident-and-rollback.md#3-管理面账号锁定验证器丢失与零管理员恢复)执行 `bootstrap-admin`。解除受限后，进入 `:8788`「成员与凭证」页检查顶部失效裁决绑定提示（`listBrokenArbiterBindings`）：若原裁决管理员已停用/降级或处于未激活状态，逐位成员显式选择有效管理员并提交修复（`POST /users/:userId/repair-arbiter`），在同一事务内修复成员默认 `l2_arbiter_user_id` 及存量孤儿 `PENDING` 票据并写入 `TICKET_REASSIGNED` 审计，严禁跳过修复直接放任无效裁决绑定。
 
 ## 3. 离线逃生包演练（P8 Break-Glass）
 

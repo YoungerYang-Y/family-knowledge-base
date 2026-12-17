@@ -1,19 +1,34 @@
 # Runbook：Agent 客户端接入与 Skill 编译手册
 
-## 1. Canonical Skill 母版与两档编译规则
+## 1. Canonical Skill 母版与三档 / 八组合能力位编译规则（v1.8）
 
-母版真源位于 [ops/skill/SKILL.canonical.md](../../ops/skill/SKILL.canonical.md)（控制在 110 行 / ~650 Token 以内）。按凭证权限分两档输出：
+母版真源位于 [ops/skill/SKILL.canonical.md](../../ops/skill/SKILL.canonical.md)，由 `@fkb/core` 零 IO 纯函数 `compileCanonicalSkill(canonicalMarkdown, variant, capabilities?)` 按三布尔位（位序：`can_curate / can_arbitrate / can_read_l2`，对应 `000..111`）裁剪 5 组条件标记（`STEWARD_EXTENSION`、`ARBITER_EXTENSION`、`RESIDENT_L2`、`DAILY_STEWARD_L2_TICKET`、`STEWARD_ONLY_L2`）：
 
-1. **基础版（`can_curate = false`：日常 Agent、编码 Agent、家庭成员 WorkBuddy）**
-   - 裁剪掉 `<!-- [STEWARD_EXTENSION_BEGIN] ... -->` 至 `<!-- [STEWARD_EXTENSION_END] -->` 之间的第 6 节（管家统筹专职纪律），避免普通凭证误调 `unconsolidated_only` 或 `request_access(mode:"curate")`。
-2. **管家完整版（`can_curate = true`：云端管家 Muse）**
-   - 保留完整第 0–6 节，仅剥离 HTML 注释标记。
+1. **`daily`（默认 `000`，亦支持 `001`）**：普通日常端、编码收窄端、家庭成员端；剥离整理与审批扩展。
+2. **`steward`（默认 `100`，亦支持 `101`）**：整理管家端；保留 `STEWARD_EXTENSION`，无 `can_read_l2` 时保留 `DAILY_STEWARD_L2_TICKET` 与 `STEWARD_ONLY_L2`。
+3. **`arbiter`（默认 `111`，亦支持 `010 / 011 / 110`）**：管理员大管家审批端；保留 `ARBITER_EXTENSION`（四级授权 L0 / 模式 A 单次汇总确认 / 模式 B 个人 TOTP 与 `proposal_view:"full"` 完整审阅），剥离普通端申票停机块，开启 `can_read_l2` 时保留 `RESIDENT_L2`。
 
-更新母版后重新编译并分发对应版本。客户端需识别 `context.truncation` 与 `[到期需复核]` 红线提示；按查询时点 `validity` 采信并在历史问答核对 `search` 与 `get(revisions)` 的 `revision` 引用；区分 `reference`/`suggestion`/`observation` 与人工确认的 `decision`。明确可执行的待办新建、认领、改期、状态与象限更新直接走 `propose(type:"todo")`，模糊想法先记 `capture`；更新待办时须先 `get` 最新版本并剥离服务端只读托管字段 `ext.completed_at`（回传会被拒）。原位更新请保留空间并递增版本。管家先完成整理和心跳，最后报批，收到 `PENDING` 后结束本轮工具调用。
+编译与凭证能力热编辑命令（不轮换 Token、即时生效）：
+
+```bash
+# 按主模板或精确三能力位编译 Skill（未知 --variant 或位串与模板不匹配以非零码退出）
+pnpm fkb:compile-skill --variant arbiter --capabilities 111 --out ./SKILL.arbiter.md
+pnpm fkb:compile-skill --variant steward --capabilities 100 --out ./SKILL.steward.md
+pnpm fkb:compile-skill --variant daily --out ./SKILL.daily.md
+
+# 只读查询凭证能力位（零密钥输出）与热编辑开关（仅 admin 可开 can_arbitrate / can_read_l2）
+node apps/server/dist/cli/admin-auth.js list-credentials --data-dir /var/lib/fkb --user-id u_admin
+node apps/server/dist/cli/admin-auth.js set-credential-perms --data-dir /var/lib/fkb \
+  --client-id c_admin_workbench --can-curate 1 --can-arbitrate 1 --can-read-l2 1
+```
+
+也可直接在 `:8788` 管理台「成员与凭证」页对活跃凭证行内保存三开关（`POST /credentials/:clientId/permissions`，不轮换密钥）；变更能力位后请重新编译分发对应 Skill，服务端每次请求仍以实时凭证能力为准。
+
+客户端需识别 `context.truncation` 与 `[到期需复核]` 红线提示；按查询时点 `validity` 采信并在历史问答核对 `search` 与 `get(revisions)` 的 `revision` 引用；区分 `reference`/`suggestion`/`observation` 与人工确认的 `decision`。明确可执行的待办新建、认领、改期、状态与象限更新直接走 `propose(type:"todo")`，模糊想法先记 `capture`；更新待办时须先 `get` 最新版本并剥离服务端只读托管字段 `ext.completed_at`（回传会被拒）。原位更新请保留空间并递增版本。管家先完成整理和心跳，最后报批，收到 `PENDING` 后结束本轮工具调用。
 
 ## 2. 通用连接参数与 P7 离线快败红线
 
-服务升级后重新建立 MCP 连接并刷新工具列表。检查 `tools/list` 中 `search` 有 `query`，`get` 有 `ids` 和 `slice_offset`，`propose` 含完整的 `frontmatter`。检索建议用主体和少量区分词，只有明确要求实体整体情况时才按实体名加载关联资料。按[切片分页契约](../specs/mcp-contract.md#get)读取所需页，首屏没有命中不能直接推断整个实体没有记录。
+服务升级后重新建立 MCP 连接并刷新工具列表。检查 `tools/list` 仍严格为 6 个工具，`search` 必填 `query`，`get` 无全局必填 ID（支持 `ids / proposal_ids / ticket_ids / proposal_view`），`propose` 顶层仅必填 `action` 与 `idempotency_key`，`request_access` 顶层仅必填 `idempotency_key`。检索建议用主体和少量区分词，只有明确要求实体整体情况时才按实体名加载关联资料。按[切片分页契约](../specs/mcp-contract.md#get)读取所需页，首屏没有命中不能直接推断整个实体没有记录。
 
 - **端点**：`https://<your-fkb-domain>/mcp`（Streamable HTTP）
 - **请求头**：`Authorization: Bearer fkb_live_<32位随机Base62>`
@@ -22,6 +37,14 @@
   - 首轮工具报超时/网络/5xx 时，Agent 必须本轮立即停止调用任何 FKB 工具并降级正常回答；遇到 `401 Unauthorized` 严禁冒充离线，须直接提示凭证失效或错误。
 
 ## 3. 各客户端接入与行为调优要点
+
+### 3.0 主力大管家工作台（`c_admin_workbench`，`1/1/1`）
+- **凭证能力**：归属有效 `admin` 账号，在 `:8788`「成员与凭证」或 `admin-auth set-credential-perms` 开启 `can_curate=1, can_arbitrate=1, can_read_l2=1`（不轮换 Token、即时生效），空间上限按需覆盖自身 `private`、`family` 与授权 `workspace`。
+- **Skill 编译**：使用 `pnpm fkb:compile-skill --variant arbiter --capabilities 111 --out ./SKILL.arbiter.md` 编译分发（含 YAML frontmatter、`ARBITER_EXTENSION` 与 `RESIDENT_L2`，剥离普通端申票停机块）。若工作台不开启常驻 L2 读，则编译 `--variant arbiter --capabilities 110`（仅审 L1 与票据，遇非依赖 `[LOCKED_L2]` 提案可跳过先审其余 L1）。
+- **审批与私密输入行为**：
+  - **模式 A（L1 / 新建 L2 / 非销毁性 L2 提案）**：须先通过 `get(proposal_ids)`（遇摘要截断时改用 `proposal_view: "full"`）核对完整变更并获取 `review_digest`，再向用户发起**单次汇总确认**（不支持弹窗的宿主输出单张编号清单并停机等明确回复），严禁静默批量提交。
+  - **模式 B（票据批复与既有 L2 `deprecate / merge_entity`）**：服务端硬锁个人 6 位 TOTP；仅在宿主具备独立私密输入通道时收集后直传 `totp`（且严禁把动态码回显到对话或日志），无私密输入通道的宿主必须停机引导至 `:8788` 完成确认，确认后严禁自动重提。
+- **密钥环锁态协同**：服务端重启后密钥环默认 `LOCKED`，常驻读端仍可正常阅读 L1 与审批纯 L1 提案；涉及 L2 正文阅读或 L2 提案预审/审批前，先在 `:8788`「概览与密钥环」使用主口令解锁。
 
 ### 3.1 云端管家 Muse（`c_admin_steward`，`can_curate = true`）
 - 新会话先加载热地图。续接整理任务需要同时查看流水、归档目标和敏感存根时，使用 `search(query:"", include_recent_captures:true, limit:20)`。单独筛选未整理流水才传 `unconsolidated_only:true`。

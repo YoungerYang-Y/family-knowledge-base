@@ -1,6 +1,6 @@
 # 安全不变量与纵深防线
 
-> **所属模块**：`@fkb/crypto`、`@fkb/core`、`@fkb/eval` | **当前状态**：Step 2 已全部落地，**INV-01 ~ INV-10 自动化测试 100% 全绿**
+> **所属模块**：`@fkb/crypto`、`@fkb/core`、`@fkb/eval` | **当前状态**：v1.8 已全部落地，**INV-01 ~ INV-10 与三布尔位/模式 B 治理不变量自动化测试全绿**
 
 ## 1. 十条硬不变量（INV-01 ~ INV-10）
 
@@ -13,8 +13,8 @@
 | **INV-03** | 索引零泄露 | 对 `control.sqlite` 与 `index.sqlite` 做二进制扫描，零 L2 正文明文；`idempotency_store` 不存 L2 明文 |
 | **INV-04** | 双重空间隔离 | `member` 探不到 `admin private`；`admin` 日常探不到 `member private`；`coding` 凭证读不到 `family`/`private` |
 | **INV-05** | 实体切片不消失 | 某实体关联 1 条 L2 + 1 条私有 + 5 条家庭 L1，`member` 调用 `get` 恰得 5 条 L1 |
-| **INV-06** | 票据防越权复用 | 票据夹带未授权 ID、超 `max_reads`、过期或跨 `client_id` 使用，整单拒绝并写入审计 |
-| **INV-07** | 管家无自批 | `can_curate` 凭证发起的 L2 变更与四类例外 100% 进入确认队列，无任何自动落库路径 |
+| **INV-06** | 票据防越权复用与常驻 L2 边界 | 票据夹带未授权 ID、超 `max_reads`、过期或跨 `client_id` 使用整单拒绝并记审计；按 [ADR-0002](../adr/0002-steward-arbitration-and-l2-residency.md)，仅有效管理员 `can_read_l2=1` 在 `UNLOCKED` 非受限态下可在管辖裁决空间免票读 L2 并记审计 |
+| **INV-07** | 三布尔位分级与模式 B 强验证 | 普通整理端（`can_curate=1, can_arbitrate=0`）仍无审批、无删除、无常驻 L2 读；有效管理员 `can_arbitrate=1` 须过 `review_digest` 防盲批，批票与既有 L2 作废/合并强制模式 B 个人 TOTP，安全控制面永不走 MCP |
 | **INV-08** | 删除传播 | 作废或整批回滚后，实体切片、热地图与 FTS5 索引同步清除 |
 | **INV-09** | 幂等与读己之写 | 同 `idempotency_key` 并发 10 次仅落 1 条；写入后同毫秒 `search` 可命中 |
 | **INV-10** | 索引无损重建 | 删除 `index.sqlite` 执行 `reconcile` 重建后，检索/目标/切片结果完全一致且 `control.sqlite` 完好 |
@@ -30,6 +30,11 @@
 - INV-04（v1.2–v1.4）：管理面会话绑定 `user_id` 并执行 `private` 隔离，禁止管理员查看或代批他人私有决定；观察类条目任一来源不可见时整条隐藏；实体一跳与 `question_pack` 按调用方权限即时过滤。
 - INV-05 / INV-06 先按权限汇总直接读取和关联切片中需要的 L2 目标，去重后在首个异步解密前原子扣次。额度为 1 时并发请求最多一单取得受控正文。扣次之后解密失败仍消耗额度并记录失败，避免重复释放。无票据时 L1 切片照常返回。
 - INV-09 原客户端、幂等键和请求在重启或配对恢复后回放原结果。已有记录时，缺少密钥或与已存校验值不匹配均拒绝启动。
+- INV-01 / INV-03 / INV-04 / INV-06 / INV-07（v1.8 大管家治理，[ADR-0002](../adr/0002-steward-arbitration-and-l2-residency.md)）：
+  - 全写入口（`propose` 全 10 动作与 `request_access` 全 3 动作）在 Step 1 同步对全载荷（明确覆盖 `totp / reason / intent / validation_scope` 及开放 `ext` 键值）执行 `detectL3InPayload`，MCP 传输层不做前置正则/短截断，确保 L3 秘文在幂等前直接硬拒 `ERR_L3_RAW_FORBIDDEN`；
+  - `reject_proposals.reason` 仅以 `age` 公钥密封写入审计 `sealed_detail`，`request_access(deny).reason` 严禁以明文写入 SQLite 或审计流，`totp` 在计算幂等哈希与持久化前彻底剥离，确保全盘零 L2 明文与零动态码残留；
+  - 票据他人 `private` 目标在 `:8788` 与 MCP 队列/详情视图一律脱敏为 `[成员私有 L2 条目]`；窄权凭证访问孤儿/已删票据目标先返 `ERR_SPACE_FORBIDDEN` 防侧信道探测；成员裁决人变更与管理员停用/降级须在同事务内完成有效接任管理员交接（缺接任人返 `409`）并逐票记录 `TICKET_REASSIGNED`；
+  - 灾备受限态门禁 `assertNotManagementRestricted` 独立于空间谓词，受限态下阻断一切治理写与常驻 L2 读（返回 `ERR_UNAUTHORIZED { reason: 'management_restricted' }`）但不阻断日常 L1；模式 B 采用独立限流桶 `'MCP_MFA'`（5 次错码封禁 15 分钟且与 `:8788` Web 登录隔离），在首单发布事务或批票单事务内原子执行 `consumeTotpTimeStep`。
 - INV-10 启动对账包含未压实流水、Git 历史版本（依据 `FKB-Reverts` trailer 纯 Git 剔除撤回提交）与 `repo/governance/` 治理文件。压实逐条确认索引中存在对应 ID 且均已整理，缺少记录时保留原分片并发出告警。
 
 ## 2. L2 非对称密钥环（`VaultKeyring`）

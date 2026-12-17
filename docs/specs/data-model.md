@@ -1,6 +1,6 @@
 # 内容模型、生命周期与治理规则
 
-> **所属模块**：`@fkb/schema`、`@fkb/core` | **当前状态**：Step 2 已全部落地（`EntryFrontmatterSchema`、L2 熔断检测与确定性规则引擎均含单测）
+> **所属模块**：`@fkb/schema`、`@fkb/core` | **当前状态**：v1.8 已全部落地（含 9 类条目、防降敏护栏、双实体合并 `merged_into_id` 与两阶段批量治理单测）
 
 ## 1. 核心维度与 Frontmatter 契约
 
@@ -9,7 +9,8 @@
 - **受众（`audience`）**：`private`（必填 `owner_id`）、`family`、`workspace`（对应 `domain`）。`capture` 默认 `private`，`family` 必须显式指定。
 - **敏感度（`sensitivity`）**：`L1`（普通明文）、`L2`（存根明文 + 正文/ext age 密文分离）、`L3_POINTER`（高危资产脱敏指针卡，原文永不入库）。
 - **重要度（`importance`）**：`routine`、`high`、`critical`。
-- **阶段（`stage`）**：`archived`、`frozen`（v1.1 P4 冷冻退热地图，红线禁冻）、`superseded`、`deprecated`、`deleted`。
+- **阶段（`stage`）与防降敏护栏（v1.8）**：`archived`、`frozen`（v1.1 P4 冷冻退热地图，红线禁冻）、`superseded`、`deprecated`、`deleted`。全类型禁止客户端在 `propose` 传入 `stage: 'deleted' | 'superseded'`，仅允许 `action === 'deprecate'` 对应 `stage: 'deprecated'`、`action === 'freeze'` 对应 `stage: 'frozen'`；全类型禁止对既有 `L2` 条目降敏为 `L1` 或 `L3_POINTER`（硬拒 `ERR_INVALID_ARGUMENT`）。
+- **双实体合并指针（v1.8）**：服务端专管可选只读字段 `merged_into_id`（仅允许 `type === 'entity' && stage === 'deprecated'` 的被合并源实体携带，客户端禁止自填）。`action === 'merge_entity'` 须显式传入 `merge_source_id` 与 `merge_source_version`，要求两端同空间、同敏感级、不同 ID 且均为存活实体；批准后在同一 Git 提交中将目标实体递增版本（合并别名与正文）并将源实体标为 `stage: 'deprecated', merged_into_id: target_id`，后续检索、切片与别名自动归并至可见保留实体，拒绝继续变更已合并源实体。
 - **类型（`type`）**：`fact`、`preference`、`decision`、`ledger`、`goal`、`project`、`entity`、`procedure`、`todo`（v1.5 第九种一等条目）。
 - **知识性质与发言主体（v1.2）**：可选 `knowledge_kind`（`assertion`、`reference`、`suggestion`、`observation`）与 `speaker_id`。旧条目缺省保留未知，不批量推断；禁止把 `suggestion`/`reference`/`observation` 标为 `decision`，禁止客户端自填确认、执行状态、衍生或作废时间戳等服务端治理字段。
 - **领域与主题标签（`domain` / `tags`）**：`domain` 保持单选，承担工作区权限隔离与域包加载边界。`tags` 为可选轻量主题标签数组（最多 5 个，自动去重），用于横向主题聚合与检索，不进入热地图。写入和检索过滤统一去除前导 `#` 及其间空白，转为小写，重复校验不会再次改变标签值。
@@ -55,10 +56,10 @@
 2. **整理（管家 `can_curate`）**：外部管家定期拉取未整理流水，对齐实体 `aliases` 防裂变，通过 `propose` 提交结构化变更。
 3. **规则引擎分流（优先级自上而下）**：
    ```text
-   1. 触及 L2（新或旧为 L2）                     → SENSITIVITY_FUSE（强制入队，密文落 quarantine）
+   1. 触及 L2（新或旧为 L2，或替换降敏触发 `forceSensitivityFuse`） → SENSITIVITY_FUSE（强制入队，密文落 quarantine）
    2. 破坏性操作（deprecate / merge_entity）      → DESTRUCTIVE（入队）
    3. 跨成员改 decision/高优 fact 或含反证观察    → CONFLICT（入队，不覆盖）
-   4. importance !== 'routine' 或 is_calibration  → HIGH_IMPORTANCE（入队）
+   4. importance !== 'routine' 或新/旧快照含 is_redline / is_calibration（全类型新增/编辑/移除均覆盖） → HIGH_IMPORTANCE（入队）
    5. 所有 decision 新建/修改/取代（含 routine）  → DECISION_CONFIRM（强制人工确认，不受 dry_run 关闭豁免）
    6. 管家自动合入配额超限（单批>8 或 24h>12）    → QUOTA_CIRCUIT_BREAK（入队 + 告警）
    7. 常规 L1 待办（v1.5 直通）：

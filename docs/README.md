@@ -41,6 +41,7 @@
 ### 架构决策记录（`adr/`）
 - [README.md](./adr/README.md) — ADR 索引与新建模板
 - [0001-core-architecture-baseline.md](./adr/0001-core-architecture-baseline.md) — 五条核心架构红线基线决策
+- [0002-steward-arbitration-and-l2-residency.md](./adr/0002-steward-arbitration-and-l2-residency.md) — v1.8 三布尔位凭证能力模型、MCP 审批权与解锁态常驻 L2 读（演进 INV-06/INV-07）
 
 ### 路线图与迭代计划（`plans/`）
 - [roadmap.md](./plans/roadmap.md) — Step 1–4 实施里程碑、dry-run 转正四项硬指标、待定决策台账
@@ -56,10 +57,11 @@
 - [v1.6-mfa-authentication.md](./plans/v1.6-mfa-authentication.md) — v1.6 管理面多因子登录、账号激活与恢复、可信设备和存量迁移（已完成，全量自动化验收通过）
 - [v1.7-container-deployment.md](./plans/v1.7-container-deployment.md) — v1.7 单机 Docker Compose 部署、Tailscale 私网接入、在线备份与升级回滚（代码与本地模拟验收已完成，待目标 ECS/真机/OSS 实测）
 - [v1.6-v1.7-implementation-review.md](./plans/v1.6-v1.7-implementation-review.md) — v1.6–v1.7 实施审查清单，记录 12 项问题的证据与修复验收条件
+- [v1.8-mcp-steward-governance.md](./plans/v1.8-mcp-steward-governance.md) — v1.8 大管家审批与日常治理方案（已实施并通过全量自动化验收）
 
 ### 运维与接入手册（`runbooks/`）
 - [deployment-2c2g.md](./runbooks/deployment-2c2g.md) — 阿里云 2C2G 部署、内存防 OOM、systemd 与 Caddy 配置
-- [client-onboarding.md](./runbooks/client-onboarding.md) — Canonical Skill 两档编译规则、P7 快败配置与五端接入要点
+- [client-onboarding.md](./runbooks/client-onboarding.md) — Canonical Skill 三档（`daily/steward/arbiter`）与 8 组合能力位编译规则、凭证热编辑与多端接入要点
 - [backup-and-restore.md](./runbooks/backup-and-restore.md) — Restic → OSS 每日备份、`index.sqlite` 无损重建、P8 离线逃生包演练
 - [incident-and-rollback.md](./runbooks/incident-and-rollback.md) — P5 管家配额熔断、整批逆序回滚与巡检告警处置
 
