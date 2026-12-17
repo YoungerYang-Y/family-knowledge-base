@@ -37,7 +37,7 @@
 
 - **运行时与模块**：Node 22 LTS、纯 ESM（`"type": "module"`、`moduleResolution: "NodeNext"`，相对导入必须带 `.js` 后缀）。
 - **TypeScript 严格模式**：继承 `tsconfig.base.json`（`strict: true`、`noUncheckedIndexedAccess: true`、`composite: true`）。
-- **契约先行**：所有外部入参、frontmatter、工具载荷均在 `@fkb/schema` 用 Zod 定义；时间字段统一 `z.string().datetime({ offset: true })`（保留时区）；`ext` 必须按 `sensitivity × type` 判别校验。
+- **契约先行**：所有外部入参、frontmatter、工具载荷均在 `@fkb/schema` 用 Zod 定义；时间字段统一 `z.iso.datetime({ offset: true })`（保留时区）；`ext` 必须按 `sensitivity × type` 判别校验。
 - **SQLite 与分词**：使用 `better-sqlite3`（WAL 模式、`synchronous=NORMAL`、`foreign_keys=ON`）；中文全文检索统一通过 `@fkb/storage` 的 `tokenizeForFtsIndex` / `buildSafeFtsMatchQuery`（基于 `Intl.Segmenter('zh-CN')`）。
 - **防注入边界**：向 Agent 返回未归档流水或非本用户自由文本时，必须包裹 `[[UNTRUSTED_DATA_BEGIN by="{user_id}"]]...[[UNTRUSTED_DATA_END]]`。
 - **2C2G 友好**：禁止引入重量级原生 C++ 编译依赖或本地 embedding 推理库。

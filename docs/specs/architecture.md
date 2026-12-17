@@ -4,7 +4,7 @@
 
 ## 1. 运行拓扑
 
-单一 Node 22 LTS 进程（`fkb-server`）独占读写数据目录，消除多进程文件锁与 Git 并发冲突。远程 MCP 统一使用 Streamable HTTP（`/mcp`），Admin UI 默认仅监听 `127.0.0.1:8788` 通过 SSH 隧道访问。
+单一 Node 22 LTS 进程（`fkb-server`，支持原生 `systemd` 或单机 Docker Compose 部署）独占读写数据目录，消除多进程文件锁与 Git 并发冲突。远程 MCP 统一使用 Streamable HTTP（`/mcp`），Admin UI 默认仅监听 `127.0.0.1:8788`，经 Tailscale Serve 私网 HTTPS 或 SSH 隧道访问。
 
 ```text
 [公网接入客户端（与品牌解耦）]
@@ -16,14 +16,14 @@
 ┌─────────────────────────────────────────────────────────────┐
 │ Caddy / Nginx 反向代理 (TLS 卸载、IP 限流、Header 清洗)       │
 └─────────┬─────────────────────────────────────────┬─────────┘
-          │ /mcp, /api/attachments                  │ 127.0.0.1:8788 (SSH 隧道)
+          │ /mcp, /api/attachments                  │ 127.0.0.1:8788 (Tailscale Serve / SSH 隧道)
           ▼                                         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ fkb-server (Node 22 LTS, systemd, 单进程独占写锁)             │
+│ fkb-server (Node 22 LTS, systemd/Compose, 单进程独占写锁)    │
 │  ├─ Auth Gateway (纯 Bearer SHA-256 映射 → User + Client)    │
 │  ├─ Core Engine (RBAC + 空间收窄、熔断、自动流转、三层召回)     │
 │  ├─ Vault Keyring (仅驻内存 age 私钥，重启默认 LOCKED)        │
-│  └─ Admin SSR UI (Hono 直出 HTML，零前端构建)                 │
+│  └─ Admin SSR UI (Hono 直出 HTML + Tailwind v4 CSS，无 SPA)  │
 └────┬──────────────┬──────────────┬──────────────┬───────────┘
      ▼              ▼              ▼              ▼
 [Git 归档真源] [L2 密文载荷区] [JSONL 分片流水] [双 SQLite]

@@ -41,7 +41,7 @@ sudo systemctl status fkb-server
 
 服务通过只读预检后，在监听端口和运行巡检前完整重建索引，覆盖 Git HEAD 未变、索引缺失/部分缺行及只有活跃流水的情况。归档存在重复 ID 或重建失败时拒绝启动并保留原索引；请先处理报错。巡检压实遇到索引缺行会保留原流水并发出 `CAPTURE_COMPACTION_BLOCKED` 告警。
 
-## 3. 单机容器化部署（Docker Compose，v1.7）
+## 3. 单机容器化部署（Docker Compose，v1.8.0）
 
 镜像与编排模板位于仓库根目录 [Dockerfile](../../Dockerfile)、[.dockerignore](../../.dockerignore) 与 [ops/compose/](../../ops/compose/)（`compose.yaml`、`fkb.env.example`、`backup-mode.env.example`、`tailscale-serve.json.example`、`tailscale-acl.hujson.example`）。**单机始终仅运行一个 FKB 写入实例**（原生 `systemd` 与 Compose 不可同时运行）。
 
@@ -49,9 +49,9 @@ sudo systemctl status fkb-server
 
 ```bash
 # 在构建机/CI 按目标架构构建并记录镜像摘要（生产机严禁使用 :latest）
-docker build --platform linux/amd64 -t fkb-server:v1.7.0 .
+docker build --platform linux/amd64 -t fkb-server:v1.8.0 .
 # 国内主机如访问上游 Debian/npm 源不稳定，可附加构建参数（默认仍使用官方上游源）：
-# docker build --platform linux/amd64 --build-arg APT_MIRROR=mirrors.huaweicloud.com --build-arg NPM_REGISTRY=https://registry.npmmirror.com --build-arg NODE_DIST_URL=https://npmmirror.com/mirrors/node --build-arg BUILD_NATIVE_FROM_SOURCE=true -t fkb-server:v1.7.0 .
+# docker build --platform linux/amd64 --build-arg APT_MIRROR=mirrors.huaweicloud.com --build-arg NPM_REGISTRY=https://registry.npmmirror.com --build-arg NODE_DIST_URL=https://npmmirror.com/mirrors/node --build-arg BUILD_NATIVE_FROM_SOURCE=true -t fkb-server:v1.8.0 .
 
 # 从不存在 /etc/fkb 的干净环境显式准备独立数据盘与受限密钥目录（/etc/fkb 归 root:fkb 0750，/etc/fkb/auth 与数据盘归 fkb:fkb 0700）
 sudo install -d -o root -g fkb -m 0750 /etc/fkb
@@ -60,14 +60,14 @@ sudo install -d -o fkb -g fkb -m 0700 /etc/fkb/auth /var/lib/fkb /run/fkb-init-s
 # 一次性容器生成独立认证密钥并执行首装（0600 独占写入且重复执行不覆盖；Bearer 仅写入数据目录外 0600 文件，stdout 零回显）
 docker run --rm --user "$(id -u fkb):$(id -g fkb)" \
   -v /etc/fkb/auth:/etc/fkb/auth \
-  --entrypoint node fkb-server:v1.7.0 \
+  --entrypoint node fkb-server:v1.8.0 \
   apps/server/dist/cli/admin-auth.js generate-auth-key --out /etc/fkb/auth/admin-auth.key
 
 docker run --rm --user "$(id -u fkb):$(id -g fkb)" \
   -v /var/lib/fkb:/var/lib/fkb \
   -v /run/fkb-init-secrets:/run/init-secrets:ro \
   -v /run/fkb-init-delivery:/run/init-delivery \
-  --entrypoint node fkb-server:v1.7.0 \
+  --entrypoint node fkb-server:v1.8.0 \
   apps/server/dist/cli/init-vault.js \
   --data-dir /var/lib/fkb \
   --passphrase-file /run/init-secrets/master.pass \
