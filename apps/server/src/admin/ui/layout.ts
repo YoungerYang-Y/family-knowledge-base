@@ -90,6 +90,7 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
   );
   const currentSessionUser = vm.users.find((u) => u.user_id === vm.todoBoard.currentUserId);
   const sessionDisplayName = currentSessionUser?.display_name ?? vm.todoBoard.currentUserId;
+  const currentRoleLabel = currentSessionUser?.role === 'admin' ? '管理员' : '成员';
   const allDomainsForDatalist = Array.from(
     new Set([
       'home',
@@ -137,7 +138,7 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
 </head>
 <body class="bg-canvas text-ink">
 <div class="flex min-h-screen flex-col lg:flex-row">
-  <aside class="flex w-full shrink-0 flex-col border-b border-line bg-surface px-4 py-4 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:px-4 lg:py-6 fkb-scroll-thin">
+  <aside class="flex w-full shrink-0 flex-col border-b border-line bg-surface px-4 py-4 lg:sticky lg:top-0 lg:h-screen lg:w-60 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:px-3.5 lg:py-5 fkb-scroll-thin">
     <div class="flex items-center justify-between px-2 lg:mb-6">
       <div class="flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-brand text-xs font-bold tracking-tight text-brand-fg shadow-2xs">FKB</div>
@@ -200,43 +201,33 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
     </nav>
 
     <div class="mt-auto hidden pt-5 lg:block">
-      <div class="space-y-1.5 rounded-xl border border-line-subtle bg-surface-subtle p-2.5 text-xs">
-        <button type="button" onclick="switchTab('governance')" class="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface">
-          <span class="text-ink-secondary">L2 密钥环</span>
-          <span class="inline-flex items-center gap-1 font-mono text-[11px] font-medium ${vm.unlocked ? 'fkb-text-ok' : 'fkb-text-warn'}">
-            <span class="h-1.5 w-1.5 rounded-full ${vm.unlocked ? 'bg-ok-dot' : 'bg-warn-dot'}"></span>
-            ${vm.unlocked ? 'UNLOCKED' : 'LOCKED'}
-          </span>
-        </button>
-        <button type="button" onclick="switchTab('governance')" class="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface">
-          <span class="text-ink-secondary">自动归档</span>
-          <span class="text-[11px] font-medium ${vm.dryRun ? 'text-ink-secondary' : 'fkb-text-ok'}">${vm.dryRun ? 'Dry-Run 观察' : '已开启'}</span>
-        </button>
-        <div class="border-t border-line-subtle pt-2">
-          ${
-            vm.todoBoard.sessionBound
-              ? `<div class="space-y-2">
-                  <div class="flex items-center gap-2 px-1">
-                    ${renderAvatarMonogram(sessionDisplayName, vm.todoBoard.currentUserId, 'h-7 w-7 text-[11px]')}
-                    <div class="min-w-0 flex-1">
-                      <div class="truncate text-xs font-medium text-ink">${escapeHtml(sessionDisplayName)}</div>
-                      <div class="truncate font-mono text-[10px] text-ink-muted">${escapeHtml(vm.todoBoard.currentUserId)}</div>
+      <div class="rounded-xl border border-line-subtle bg-surface-subtle/80 p-3 text-xs">
+        ${
+          vm.todoBoard.sessionBound
+            ? `<div class="space-y-2.5">
+                <div class="flex items-center gap-2.5">
+                  ${renderAvatarMonogram(sessionDisplayName, vm.todoBoard.currentUserId, 'h-8 w-8 text-xs')}
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5">
+                      <span class="truncate text-xs font-semibold text-ink">${escapeHtml(sessionDisplayName)}</span>
+                      <span class="shrink-0 rounded-full bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary border border-line-subtle">${currentRoleLabel}</span>
                     </div>
+                    <div class="truncate font-mono text-[10px] text-ink-muted">${escapeHtml(vm.todoBoard.currentUserId)}</div>
                   </div>
-                  <form method="post" action="/logout">
-                    <button type="submit" class="${BTN_GHOST} h-8 w-full py-1 text-xs">切换 / 退出会话</button>
-                  </form>
-                </div>`
-              : `<a href="/login" class="${BTN_GHOST} block h-8 w-full py-1.5 text-center text-xs">登录用户会话</a>`
-          }
-        </div>
+                </div>
+                <form method="post" action="/logout">
+                  <button type="submit" class="${BTN_GHOST} h-8 w-full py-1 text-xs">切换 / 退出会话</button>
+                </form>
+              </div>`
+            : `<a href="/login" class="${BTN_GHOST} block h-8 w-full py-1.5 text-center text-xs">登录用户会话</a>`
+        }
       </div>
     </div>
   </aside>
 
   <main class="flex min-w-0 flex-1 flex-col">
-    <div class="sticky top-0 z-30 border-b border-line bg-surface/90 px-4 py-2.5 backdrop-blur-md sm:px-6 lg:px-8">
-      <div class="mx-auto flex w-full max-w-[1680px] flex-wrap items-center justify-between gap-2">
+    <div class="sticky top-0 z-30 border-b border-line bg-surface/90 px-5 py-2.5 backdrop-blur-md sm:px-6 lg:px-8">
+      <div class="mx-auto flex h-9 w-full max-w-[1440px] flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 text-xs text-ink-muted">
           <span id="topbar-active-group" class="font-medium text-ink-secondary">${escapeHtml(activeTabMeta.group)}</span>
           <span>/</span>
@@ -272,8 +263,8 @@ export function renderAdminDashboard(vm: AdminDashboardViewModel): string {
       </div>
     </div>
 
-    <div class="flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-6">
-      <div id="main-content-shell" class="mx-auto w-full max-w-[1680px] space-y-5">
+    <div class="flex-1 px-5 py-6 sm:px-6 lg:px-8 lg:py-7">
+      <div id="main-content-shell" class="mx-auto w-full max-w-[1440px] space-y-6">
       <datalist id="fkb-domains-list">
         ${allDomainsForDatalist.map((d) => `<option value="${escapeHtml(d)}"></option>`).join('')}
       </datalist>

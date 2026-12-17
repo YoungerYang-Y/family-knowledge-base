@@ -52,7 +52,7 @@ export function renderProposalsTab(
   const filterBtnCls =
     'prop-filter inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink data-[active=true]:border-brand data-[active=true]:bg-brand data-[active=true]:text-brand-fg';
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'proposals' ? '' : 'hidden'}" data-panel="proposals">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'proposals' ? '' : 'hidden'}" data-panel="proposals">
     ${renderPageHeader({
       title: '例外审批队列',
       subtitle: '高重要度变更、决定确认、冲突、L2 熔断或 Dry-Run 期间的入库提案都在这里裁决。',
@@ -78,50 +78,59 @@ export function renderProposalsTab(
     ${
       vm.proposals.length === 0
         ? renderEmptyState('当前没有待裁决提案', '所有入库队列已清空。', ICON.inbox)
-        : `<div id="proposals-list" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+        : `<div id="proposals-list" class="space-y-4">
             ${vm.proposals
               .map(({ row: p, previewHtml, requiresTotp }) => {
                 const badge = exceptionLabel(p.exception_type);
-                return `<article class="proposal-card ${CARD} fkb-card-hover ${exceptionAccentCls(p.exception_type)} p-5" data-ex="${escapeHtml(p.exception_type)}">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex flex-wrap items-center gap-1.5">
+                return `<article class="proposal-card ${CARD} fkb-card-hover ${exceptionAccentCls(p.exception_type)} p-5 sm:p-6" data-ex="${escapeHtml(p.exception_type)}">
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-2">
                       <span class="${badge.cls}">${badge.text}</span>
+                      ${p.proposed_action ? `<span class="${PILL} fkb-badge-neutral font-mono">${escapeHtml(p.proposed_action)}</span>` : ''}
+                      ${requiresTotp ? `<span class="${PILL} fkb-badge-warn">模式 B</span>` : ''}
                       ${renderClientBadge(p.proposer_client_id, clientLabels)}
-                      <span class="font-mono text-xs text-ink-muted" title="${escapeHtml(p.proposal_id)}">${escapeHtml(shortId(p.proposal_id))}</span>
                     </div>
-                    <span class="font-mono text-xs text-ink-muted tabular-nums">${escapeHtml(formatTime(p.created_at))}</span>
+                    <div class="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
+                      <span class="font-mono" title="${escapeHtml(p.proposal_id)}">${escapeHtml(shortId(p.proposal_id))}</span>
+                      <span class="font-mono tabular-nums">${escapeHtml(formatTime(p.created_at))}</span>
+                    </div>
                   </div>
-                  <div class="mt-3.5 grid grid-cols-1 gap-2.5 rounded-xl border border-line-subtle bg-surface-subtle/75 p-3.5 text-sm sm:grid-cols-2">
-                    <div class="space-y-1">
+                  <div class="mt-4 grid grid-cols-1 gap-4 rounded-xl border border-line-subtle bg-surface-subtle/70 p-4 text-sm md:grid-cols-2">
+                    <div class="space-y-1.5">
                       <div class="text-[11px] font-medium text-ink-muted">旧内容</div>
                       <div class="text-xs leading-relaxed text-ink-secondary break-words">${escapeHtml(p.old_summary_line ?? '新建条目 / 熔断捕获')}</div>
                     </div>
-                    <div class="space-y-1">
+                    <div class="space-y-1.5 md:border-l md:border-line-subtle md:pl-4">
                       <div class="text-[11px] font-medium text-ink-muted">建议修改</div>
                       <div class="text-xs font-medium leading-relaxed text-ink break-words">${escapeHtml(p.new_summary_line)}</div>
                     </div>
-                    <div class="border-t border-line-subtle pt-2 text-xs text-ink-secondary sm:col-span-2">
+                    <div class="border-t border-line-subtle pt-2.5 text-xs text-ink-secondary md:col-span-2">
                       <span class="text-ink-muted">来源：</span>${escapeHtml(p.source_line)}
                     </div>
                   </div>
-                  <details class="group mt-3">
-                    <summary class="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ink-secondary transition-colors hover:text-ink">
+                  <details class="group mt-3.5">
+                    <summary class="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-ink-secondary transition-colors hover:text-ink">
                       ${ICON.chevron}<span>查看完整载荷与 Diff</span>
                     </summary>
-                    <div class="mt-2">${previewHtml}</div>
+                    <div class="mt-3 rounded-xl border border-line-subtle bg-surface-subtle/40 p-4">${previewHtml}</div>
                   </details>
-                  <div class="mt-4 flex items-center justify-end gap-2 border-t border-line-subtle pt-3.5">
-                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/reject?tab=proposals" data-confirm="确认拒绝并清理该提案？" onsubmit="return confirm(this.dataset.confirm)">
-                      <button type="submit" class="${BTN_SOFT_DANGER} h-8 px-3 py-0 text-xs">拒绝</button>
-                    </form>
-                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/approve?tab=proposals" class="inline-flex flex-wrap items-center gap-2">
-                      ${
-                        requiresTotp
-                          ? `<input name="totp" placeholder="个人 6 位动态码" inputmode="numeric" maxlength="6" required title="模式 B：批准既有 L2 档案作废或合并须提交本人 6 位个人 TOTP 动态码" class="${INPUT_SM} w-32 font-mono" />`
-                          : ''
-                      }
-                      <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-3.5 py-0 text-xs">${requiresTotp ? '验码同意入库' : '同意入库'}</button>
-                    </form>
+                  <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-4">
+                    <span class="text-xs ${requiresTotp ? 'fkb-text-warn font-medium' : 'text-ink-muted'}">
+                      ${requiresTotp ? '高危变更：须输入本人 6 位个人 TOTP 动态码方可批准落库。' : '确认摘要与 Diff 无误后可批准入库。'}
+                    </span>
+                    <div class="flex flex-wrap items-center gap-2 sm:ml-auto">
+                      <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/reject?tab=proposals" data-confirm="确认拒绝并清理该提案？" onsubmit="return confirm(this.dataset.confirm)">
+                        <button type="submit" class="${BTN_SOFT_DANGER} h-8 px-3.5 py-0 text-xs">拒绝</button>
+                      </form>
+                      <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/approve?tab=proposals" class="inline-flex flex-wrap items-center gap-2">
+                        ${
+                          requiresTotp
+                            ? `<input name="totp" placeholder="个人 6 位动态码" inputmode="numeric" maxlength="6" required title="模式 B：批准既有 L2 档案作废或合并须提交本人 6 位个人 TOTP 动态码" class="${INPUT_SM} w-36 font-mono tracking-wider" />`
+                            : ''
+                        }
+                        <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-4 py-0 text-xs">${requiresTotp ? '验码同意入库' : '同意入库'}</button>
+                      </form>
+                    </div>
                   </div>
                 </article>`;
               })
@@ -156,11 +165,11 @@ export function renderProposalsTab(
                       .map((p) => {
                         const badge = exceptionLabel(p.exception_type);
                         return `<tr class="hover:bg-surface-subtle/50">
-                          <td class="px-5 py-2.5"><span class="${badge.cls}">${badge.text}</span></td>
-                          <td class="px-4 py-2.5">${renderClientBadge(p.proposer_client_id, clientLabels)}</td>
-                          <td class="px-4 py-2.5 text-ink-secondary">${escapeHtml(p.new_summary_line)}</td>
-                          <td class="px-4 py-2.5"><span class="${PILL} ${p.status === 'APPROVED' ? 'fkb-badge-ok' : 'fkb-badge-danger'}">${p.status === 'APPROVED' ? '已批准' : '已拒绝'}</span></td>
-                          <td class="px-5 py-2.5 text-right font-mono text-ink-muted whitespace-nowrap tabular-nums">${escapeHtml(formatShortTime(p.resolved_at ?? p.created_at))}</td>
+                          <td class="px-5 py-3"><span class="${badge.cls}">${badge.text}</span></td>
+                          <td class="px-4 py-3">${renderClientBadge(p.proposer_client_id, clientLabels)}</td>
+                          <td class="px-4 py-3 text-ink-secondary max-w-md break-words">${escapeHtml(p.new_summary_line)}</td>
+                          <td class="px-4 py-3"><span class="${PILL} ${p.status === 'APPROVED' ? 'fkb-badge-ok' : 'fkb-badge-danger'}">${p.status === 'APPROVED' ? '已批准' : '已拒绝'}</span></td>
+                          <td class="px-5 py-3 text-right font-mono text-ink-muted whitespace-nowrap tabular-nums">${escapeHtml(formatShortTime(p.resolved_at ?? p.created_at))}</td>
                         </tr>`;
                       })
                       .join('')}

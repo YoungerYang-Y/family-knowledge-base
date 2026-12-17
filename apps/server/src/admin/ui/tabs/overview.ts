@@ -79,7 +79,7 @@ export function renderOverviewTab(
     <button type="button" class="${BTN_DARK} text-xs sm:text-sm" onclick="switchTab('entries'); openPanel('new-entry-box')">${ICON.plus}<span>新建条目</span></button>
   `;
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'overview' ? '' : 'hidden'}" data-panel="overview">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'overview' ? '' : 'hidden'}" data-panel="overview">
     ${renderPageHeader({
       title: '总览',
       subtitle: '待办执行脉冲、待裁决事项、近期知识沉淀与主题导航。',
@@ -101,7 +101,7 @@ export function renderOverviewTab(
         : ''
     }
 
-    <div class="grid grid-cols-2 gap-3.5 sm:grid-cols-3 xl:grid-cols-5">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
       ${renderKpiCard({
         label: '活跃待办',
         value: vm.todoBoard.activeTotalCount,
@@ -146,7 +146,7 @@ export function renderOverviewTab(
       })}
     </div>
 
-    <div class="grid grid-cols-1 gap-4 xl:grid-cols-12">
+    <div class="grid grid-cols-1 gap-5 xl:grid-cols-12">
       <div class="${CARD} p-5 xl:col-span-7">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -183,7 +183,7 @@ export function renderOverviewTab(
       </div>
     </div>
 
-    <div class="grid grid-cols-1 gap-4 xl:grid-cols-12">
+    <div class="grid grid-cols-1 gap-5 xl:grid-cols-12">
       <div class="${CARD} p-5 xl:col-span-7">
         <div class="mb-3.5 flex items-center justify-between gap-2">
           <h2 class="text-sm font-semibold text-ink">最近动态（流水与归档）</h2>
@@ -196,21 +196,21 @@ export function renderOverviewTab(
         ${
           recentFeed.length === 0
             ? `<div class="rounded-xl border border-dashed border-line py-10 text-center text-xs text-ink-muted">还没有知识记录，点右上角开始记录。</div>`
-            : `<div class="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            : `<div class="divide-y divide-line-subtle rounded-xl border border-line-subtle bg-surface-subtle/40">
                 ${recentFeed
                   .map(
-                    (item) => `<div class="flex flex-col justify-between gap-2 rounded-xl border border-line-subtle border-l-[3px] ${item.accent} bg-surface-subtle/60 p-3 transition-colors hover:border-line hover:bg-surface">
-                      <div class="flex items-start justify-between gap-2">
-                        <p class="min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink line-clamp-2 break-words">${escapeHtml(item.title)}</p>
-                        <div class="shrink-0">${item.badge}</div>
-                      </div>
-                      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-                        <div class="flex min-w-0 items-center gap-1.5">
-                          ${renderClientBadge(item.clientId, clientLabels)}
-                          <span class="truncate">${escapeHtml(audienceLabel(item.audience))} · ${escapeHtml(item.domain)}</span>
+                    (item) => `<div class="flex items-start justify-between gap-4 border-l-[3px] ${item.accent} px-4 py-3 transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-surface">
+                      <div class="min-w-0 flex-1 space-y-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <div class="shrink-0">${item.badge}</div>
+                          <p class="min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink break-words">${escapeHtml(item.title)}</p>
                         </div>
-                        <span class="shrink-0 font-mono tabular-nums">${escapeHtml(formatShortTime(item.recordedAt))}</span>
+                        <div class="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted">
+                          ${renderClientBadge(item.clientId, clientLabels)}
+                          <span>${escapeHtml(audienceLabel(item.audience))} · ${escapeHtml(item.domain)}</span>
+                        </div>
                       </div>
+                      <span class="shrink-0 pt-0.5 font-mono text-[11px] text-ink-muted tabular-nums">${escapeHtml(formatShortTime(item.recordedAt))}</span>
                     </div>`,
                   )
                   .join('')}

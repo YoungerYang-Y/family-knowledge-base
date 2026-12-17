@@ -15,10 +15,10 @@ import {
 export function renderSecurityTab(vm: AdminDashboardViewModel): string {
   const sec = vm.accountSecurity;
   if (!sec) {
-    return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'security' ? '' : 'hidden'}" data-panel="security"></section>`;
+    return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'security' ? '' : 'hidden'}" data-panel="security"></section>`;
   }
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'security' ? '' : 'hidden'}" data-panel="security">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'security' ? '' : 'hidden'}" data-panel="security">
     ${renderPageHeader({
       title: '账号安全',
       subtitle: `管理 ${sec.userId} 的个人密码、TOTP 验证器、恢复码、活跃会话与可信设备。`,
@@ -129,7 +129,7 @@ export function renderSecurityTab(vm: AdminDashboardViewModel): string {
         </div>
         ${
           sec.role === 'admin'
-            ? `<div class="px-5 py-8 text-center text-xs text-ink-muted">${ICON.shield} 管理员已禁用设备信任。</div>`
+            ? `<div class="flex items-center justify-center gap-1.5 px-5 py-8 text-center text-xs text-ink-muted">${ICON.shield}<span>管理员已禁用设备信任。</span></div>`
             : sec.trustedDevices.length === 0
               ? `<div class="px-5 py-8 text-center text-xs text-ink-muted">当前没有已信任设备。</div>`
               : `<div class="divide-y divide-line-subtle">

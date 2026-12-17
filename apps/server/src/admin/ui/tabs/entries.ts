@@ -88,7 +88,7 @@ export function renderEntryItemsHtml(
                <form method="post" action="/entries/${encodeURIComponent(e.id)}/lifecycle?tab=entries" data-knowledge-ajax="entries" data-confirm="确认作废条目「${escapeHtml(e.stub_title)}」？"><input type="hidden" name="action" value="deprecate" /><button type="submit" class="${BTN_SOFT_DANGER} h-7 px-2.5 py-0 text-xs">作废</button></form>`
             : '';
 
-      return `<details class="entry-item fkb-card fkb-card-hover group rounded-xl p-4 open:xl:col-span-2 open:border-line-strong ${accentCls}" data-aud="${escapeHtml(e.audience)}" data-dom="${escapeHtml(e.domain)}" data-type="${escapeHtml(e.type)}" data-client="${escapeHtml(sourceClientId)}" data-stage="${escapeHtml(e.stage)}" data-sens="${escapeHtml(e.sensitivity)}" data-tags="${escapeHtml(entryTags.length ? `,${entryTags.join(',')},` : '')}">
+      return `<details class="entry-item fkb-card fkb-card-hover group rounded-xl p-4 sm:p-5 open:border-line-strong ${accentCls}" data-aud="${escapeHtml(e.audience)}" data-dom="${escapeHtml(e.domain)}" data-type="${escapeHtml(e.type)}" data-client="${escapeHtml(sourceClientId)}" data-stage="${escapeHtml(e.stage)}" data-sens="${escapeHtml(e.sensitivity)}" data-tags="${escapeHtml(entryTags.length ? `,${entryTags.join(',')},` : '')}">
         <summary class="cursor-pointer space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex min-w-0 flex-1 items-center gap-2">
@@ -188,6 +188,7 @@ export function renderEntriesTab(
   const entryClients = vm.entryClients;
   const f = vm.entryFilters;
   const filterDirty = Boolean(f.q || f.client || f.domain || f.tag || f.audience || f.type || f.stage || f.sensitivity);
+  const hasSecondaryEntryFilters = Boolean(f.client || f.tag || f.stage || f.sensitivity);
   const initialCountLabel = `显示 ${vm.entries.length} / ${vm.totalEntries} 条`;
 
   const newEntryFormHtml = `<form method="post" action="/entries?tab=entries" data-knowledge-ajax="entries" class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
@@ -249,38 +250,19 @@ export function renderEntriesTab(
     </div>
   </form>`;
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'entries' ? '' : 'hidden'}" data-panel="entries">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'entries' ? '' : 'hidden'}" data-panel="entries">
     ${renderPageHeader({
       title: '知识条目',
       subtitle: '已正式归档的长期知识、实体与红线规则，点击任意卡片展开双栏详情、编辑或管理阶段。',
       actionsHtml: `<button type="button" onclick="openPanel('new-entry-box')" class="${BTN_DARK} py-2 text-xs sm:text-sm">${ICON.plus}<span>新建条目</span></button>`,
     })}
 
-    <div class="${CARD} p-3.5 space-y-2.5">
-      <div class="flex flex-wrap items-center gap-2">
+    <div class="${CARD} p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-2.5">
         <div class="relative min-w-[220px] flex-1">
           <span class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted">${ICON.search}</span>
           <input id="entry-filter" value="${escapeHtml(f.q)}" placeholder="搜索标题、正文、别名、标签或 ID…" oninput="scheduleFilterEntries()" class="${INPUT_SM} w-full pl-8" />
         </div>
-        <select id="entry-client-filter" onchange="filterEntries()" aria-label="按来源筛选" class="${SELECT}">
-          <option value="">全部来源</option>
-          ${entryClients
-            .map(
-              (cid) =>
-                `<option value="${escapeHtml(cid)}"${f.client === cid ? ' selected' : ''}>${escapeHtml(clientLabels.get(cid) ?? cid)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="entry-dom-filter" onchange="filterEntries()" aria-label="按领域筛选" class="${SELECT}">
-          <option value="">全部领域</option>
-          ${topDomains.map(([d, cnt]) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)} (${cnt})</option>`).join('')}
-        </select>
-        <select id="entry-tag-filter" onchange="filterEntries()" aria-label="按主题标签筛选" class="${SELECT}">
-          <option value="">全部主题标签</option>
-          ${topTags
-            .map(([tag, cnt]) => `<option value="${escapeHtml(tag)}"${f.tag === tag ? ' selected' : ''}>#${escapeHtml(tag)} (${cnt})</option>`)
-            .join('')}
-        </select>
         <select id="entry-aud-filter" onchange="filterEntries()" aria-label="按空间筛选" class="${SELECT}">
           <option value="">全部空间</option>
           <option value="family"${f.audience === 'family' ? ' selected' : ''}>家庭共享</option>
@@ -299,30 +281,55 @@ export function renderEntriesTab(
           <option value="entity"${f.type === 'entity' ? ' selected' : ''}>实体</option>
           <option value="procedure"${f.type === 'procedure' ? ' selected' : ''}>流程</option>
         </select>
-        <select id="entry-stage-filter" onchange="filterEntries()" aria-label="按阶段筛选" class="${SELECT}">
-          <option value="">全部阶段</option>
-          <option value="archived"${f.stage === 'archived' ? ' selected' : ''}>已归档</option>
-          <option value="frozen"${f.stage === 'frozen' ? ' selected' : ''}>已冷冻</option>
-          <option value="superseded"${f.stage === 'superseded' ? ' selected' : ''}>已被取代</option>
-          <option value="deprecated"${f.stage === 'deprecated' ? ' selected' : ''}>已作废</option>
+        <select id="entry-dom-filter" onchange="filterEntries()" aria-label="按领域筛选" class="${SELECT}">
+          <option value="">全部领域</option>
+          ${topDomains.map(([d, cnt]) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)} (${cnt})</option>`).join('')}
         </select>
-        <select id="entry-sens-filter" onchange="filterEntries()" aria-label="按敏感度筛选" class="${SELECT}">
-          <option value="">敏感度</option>
-          <option value="L1"${f.sensitivity === 'L1' ? ' selected' : ''}>L1</option>
-          <option value="L2"${f.sensitivity === 'L2' ? ' selected' : ''}>L2 加密</option>
-          <option value="L3_POINTER"${f.sensitivity === 'L3_POINTER' ? ' selected' : ''}>L3 指针</option>
-        </select>
+        <button type="button" id="entry-reset-btn" onclick="resetEntryFilters()" class="${filterDirty ? '' : 'hidden '}inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink">${ICON.rotateCcw}<span>重置</span></button>
       </div>
-      <div class="flex items-center justify-between border-t border-line-subtle pt-2 text-xs text-ink-muted tabular-nums">
-        <span id="entry-count-label">${escapeHtml(initialCountLabel)}</span>
-        <button type="button" id="entry-reset-btn" onclick="resetEntryFilters()" class="${filterDirty ? '' : 'hidden '}h-7 cursor-pointer rounded-lg px-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"><span class="inline-flex items-center gap-1">${ICON.rotateCcw}<span>重置筛选</span></span></button>
-      </div>
+
+      <details class="group border-t border-line-subtle pt-2.5"${hasSecondaryEntryFilters ? ' open' : ''}>
+        <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary transition-colors hover:text-ink">
+          <span class="inline-flex items-center gap-1.5 font-medium">${ICON.chevron}<span>更多筛选（主题标签 / 来源 / 阶段 / 敏感度）</span></span>
+          <span class="text-ink-muted tabular-nums"><span id="entry-count-label">${escapeHtml(initialCountLabel)}</span></span>
+        </summary>
+        <div class="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <select id="entry-tag-filter" onchange="filterEntries()" aria-label="按主题标签筛选" class="${SELECT} w-full">
+            <option value="">全部主题标签</option>
+            ${topTags
+              .map(([tag, cnt]) => `<option value="${escapeHtml(tag)}"${f.tag === tag ? ' selected' : ''}>#${escapeHtml(tag)} (${cnt})</option>`)
+              .join('')}
+          </select>
+          <select id="entry-client-filter" onchange="filterEntries()" aria-label="按来源筛选" class="${SELECT} w-full">
+            <option value="">全部来源</option>
+            ${entryClients
+              .map(
+                (cid) =>
+                  `<option value="${escapeHtml(cid)}"${f.client === cid ? ' selected' : ''}>${escapeHtml(clientLabels.get(cid) ?? cid)}</option>`,
+              )
+              .join('')}
+          </select>
+          <select id="entry-stage-filter" onchange="filterEntries()" aria-label="按阶段筛选" class="${SELECT} w-full">
+            <option value="">全部阶段</option>
+            <option value="archived"${f.stage === 'archived' ? ' selected' : ''}>已归档</option>
+            <option value="frozen"${f.stage === 'frozen' ? ' selected' : ''}>已冷冻</option>
+            <option value="superseded"${f.stage === 'superseded' ? ' selected' : ''}>已被取代</option>
+            <option value="deprecated"${f.stage === 'deprecated' ? ' selected' : ''}>已作废</option>
+          </select>
+          <select id="entry-sens-filter" onchange="filterEntries()" aria-label="按敏感度筛选" class="${SELECT} w-full">
+            <option value="">全部敏感度</option>
+            <option value="L1"${f.sensitivity === 'L1' ? ' selected' : ''}>L1</option>
+            <option value="L2"${f.sensitivity === 'L2' ? ' selected' : ''}>L2 加密</option>
+            <option value="L3_POINTER"${f.sensitivity === 'L3_POINTER' ? ' selected' : ''}>L3 指针</option>
+          </select>
+        </div>
+      </details>
     </div>
 
     ${
       vm.totalEntries === 0
         ? renderEmptyState('知识库尚无正式归档条目', '点击右上角「新建条目」或从日常流水转归档。', ICON.book)
-        : `<div id="entries-list" class="grid grid-cols-1 items-start gap-3 xl:grid-cols-2">
+        : `<div id="entries-list" class="space-y-3">
             ${renderEntryItemsHtml(vm.entries, vm.unlocked, clientLabels, vm.visibleProjectTitles)}
           </div>
           <div id="entries-empty-filter" class="${vm.entries.length === 0 ? '' : 'hidden '}${CARD} py-12 text-center text-xs text-ink-muted">没有符合筛选条件的知识条目。</div>

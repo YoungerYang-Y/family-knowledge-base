@@ -45,7 +45,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
   const newUserFormHtml = renderNewUserFormHtml(vm.users);
   const brokenBannerHtml = renderBrokenArbiterBannerHtml(vm.brokenArbiterBindings, vm.users);
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'access' ? '' : 'hidden'}" data-panel="access">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'access' ? '' : 'hidden'}" data-panel="access">
     ${renderPageHeader({
       title: '成员与接入凭证',
       subtitle: '管理家庭成员权限、L2 裁决交接与各 AI 客户端的三布尔位能力开关（不轮换密钥热编辑）。',
@@ -57,7 +57,7 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
 
     ${brokenBannerHtml}
 
-    <div class="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
       ${renderKpiCard({
         label: '活跃客户端凭证',
         value: activeCreds.length,
@@ -88,25 +88,25 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
       })}
     </div>
 
-    <div class="grid grid-cols-1 items-start gap-5 2xl:grid-cols-12">
-      <div class="${CARD} overflow-hidden 2xl:col-span-7">
-        <div class="flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-4">
+    <div class="space-y-6">
+      <div class="${CARD} overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line-subtle px-5 py-4">
           <div>
             <h2 class="text-sm font-semibold text-ink">客户端凭证（${vm.credentials.length}）</h2>
             <p class="mt-0.5 text-xs text-ink-muted">可热编辑三项能力开关而不轮换 Token；审批与常驻 L2 读仅限管理员账号。</p>
           </div>
-          <button type="button" onclick="openPanel('new-cred-box')" class="${BTN_GHOST} h-8 px-2.5 py-0 text-xs">${ICON.plus}<span>签发</span></button>
+          <button type="button" onclick="openPanel('new-cred-box')" class="${BTN_GHOST} h-8 px-3 py-0 text-xs">${ICON.plus}<span>签发凭证</span></button>
         </div>
 
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-sm">
             <thead>
               <tr class="border-b border-line-subtle bg-surface-subtle/65 text-xs text-ink-muted">
-                <th class="px-5 py-2.5 font-medium">客户端</th>
-                <th class="px-4 py-2.5 font-medium">允许空间与能力位</th>
-                <th class="px-4 py-2.5 font-medium">配额</th>
-                <th class="px-4 py-2.5 font-medium">状态</th>
-                <th class="px-5 py-2.5 text-right font-medium">操作</th>
+                <th class="px-5 py-3 font-medium">客户端与归属</th>
+                <th class="px-4 py-3 font-medium">访问范围</th>
+                <th class="px-4 py-3 font-medium">治理能力（热编辑）</th>
+                <th class="px-4 py-3 font-medium">状态与配额</th>
+                <th class="px-5 py-3 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody id="credentials-tbody" class="divide-y divide-line-subtle">
@@ -120,54 +120,56 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
                   const isOwnerAdmin = owner?.role === 'admin';
                   const isRevoked = Boolean(cr.revoked_at);
                   const permForm = !isRevoked
-                    ? `<form method="post" action="/credentials/${encodeURIComponent(cr.client_id)}/permissions?tab=access" class="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-secondary">
-                        <label class="inline-flex items-center gap-1">
+                    ? `<form method="post" action="/credentials/${encodeURIComponent(cr.client_id)}/permissions?tab=access" class="inline-flex flex-wrap items-center gap-2.5 rounded-lg border border-line-subtle bg-surface-subtle/70 px-2.5 py-1.5 text-xs text-ink-secondary">
+                        <label class="inline-flex cursor-pointer items-center gap-1">
                           <input type="hidden" name="can_curate" value="0" />
                           <input type="checkbox" name="can_curate" value="1" ${cr.can_curate ? 'checked' : ''} class="rounded border-line-strong" />整理
                         </label>
-                        <label class="inline-flex items-center gap-1 ${isOwnerAdmin ? '' : 'opacity-50'}" title="${isOwnerAdmin ? '审批队列与票据裁决权' : '仅管理员账号可开启'}">
+                        <label class="inline-flex cursor-pointer items-center gap-1 ${isOwnerAdmin ? '' : 'opacity-50'}" title="${isOwnerAdmin ? '审批队列与票据裁决权' : '仅管理员账号可开启'}">
                           <input type="hidden" name="can_arbitrate" value="0" />
                           <input type="checkbox" name="can_arbitrate" value="1" ${cr.can_arbitrate ? 'checked' : ''} ${isOwnerAdmin ? '' : 'disabled'} class="rounded border-line-strong" />审批
                         </label>
-                        <label class="inline-flex items-center gap-1 ${isOwnerAdmin ? '' : 'opacity-50'}" title="${isOwnerAdmin ? '解锁态常驻 L2 明文读取权' : '仅管理员账号可开启'}">
+                        <label class="inline-flex cursor-pointer items-center gap-1 ${isOwnerAdmin ? '' : 'opacity-50'}" title="${isOwnerAdmin ? '解锁态常驻 L2 明文读取权' : '仅管理员账号可开启'}">
                           <input type="hidden" name="can_read_l2" value="0" />
                           <input type="checkbox" name="can_read_l2" value="1" ${cr.can_read_l2 ? 'checked' : ''} ${isOwnerAdmin ? '' : 'disabled'} class="rounded border-line-strong" />常驻L2
                         </label>
-                        <button type="submit" class="${BTN_GHOST} h-6 px-2 py-0 text-[11px]">保存开关</button>
+                        <button type="submit" class="${BTN_GHOST} h-6 px-2 py-0 text-[11px]">保存</button>
                       </form>`
-                    : '';
+                    : '<span class="text-xs text-ink-muted">凭证已失效</span>';
                   return `<tr class="hover:bg-surface-subtle/50">
-                    <td class="px-5 py-3.5">
+                    <td class="px-5 py-3.5 align-top">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="font-medium text-ink">${escapeHtml(cr.label)}</span>
                         ${cr.can_curate ? `<span class="${PILL} fkb-badge-vault">整理</span>` : ''}
                         ${cr.can_arbitrate ? `<span class="${PILL} fkb-badge-brand">审批</span>` : ''}
                         ${cr.can_read_l2 ? `<span class="${PILL} fkb-badge-warn">L2常驻</span>` : ''}
                       </div>
-                      <div class="mt-0.5 font-mono text-xs text-ink-muted">${escapeHtml(cr.client_id)} · ${escapeHtml(cr.user_id)}</div>
+                      <div class="mt-1 font-mono text-xs text-ink-muted">${escapeHtml(cr.client_id)} · ${escapeHtml(cr.user_id)}</div>
                     </td>
-                    <td class="px-4 py-3.5">
-                      <div class="flex flex-wrap items-center gap-1">
+                    <td class="px-4 py-3.5 align-top">
+                      <div class="flex flex-wrap items-center gap-1.5">
                         ${auds.map((a) => `<span class="${PILL} ${a === 'private' ? 'fkb-badge-vault' : 'fkb-badge-neutral'}">${escapeHtml(audienceLabel(a))}</span>`).join('')}
                         ${
                           wsList === null
-                            ? `<span class="text-[11px] text-ink-muted">· 继承工作区</span>`
+                            ? `<span class="text-xs text-ink-muted">· 继承工作区</span>`
                             : wsList.length === 0
-                              ? `<span class="text-[11px] text-ink-muted">· 无工作区</span>`
+                              ? `<span class="text-xs text-ink-muted">· 无工作区</span>`
                               : wsList.map((w) => `<span class="${PILL} fkb-badge-brand">仅 ${escapeHtml(w)}</span>`).join('')
                         }
                       </div>
-                      ${permForm}
                     </td>
-                    <td class="px-4 py-3.5 font-mono text-xs text-ink-secondary whitespace-nowrap tabular-nums">${cr.rate_limit_rpm}/分 · ${cr.daily_write_quota}/日</td>
-                    <td class="px-4 py-3.5 whitespace-nowrap">
-                      ${
-                        isRevoked
-                          ? `<span class="${PILL} fkb-badge-danger">已吊销</span>`
-                          : `<span class="${PILL} fkb-badge-ok"><span class="h-1.5 w-1.5 rounded-full bg-ok-dot"></span>活跃</span>`
-                      }
+                    <td class="px-4 py-3.5 align-top">${permForm}</td>
+                    <td class="px-4 py-3.5 align-top whitespace-nowrap">
+                      <div class="flex flex-col items-start gap-1">
+                        ${
+                          isRevoked
+                            ? `<span class="${PILL} fkb-badge-danger">已吊销</span>`
+                            : `<span class="${PILL} fkb-badge-ok"><span class="h-1.5 w-1.5 rounded-full bg-ok-dot"></span>活跃</span>`
+                        }
+                        <span class="font-mono text-xs text-ink-muted tabular-nums">${cr.rate_limit_rpm}/分 · ${cr.daily_write_quota}/日</span>
+                      </div>
                     </td>
-                    <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                    <td class="px-5 py-3.5 text-right align-top whitespace-nowrap">
                       <div class="inline-flex items-center gap-1.5">
                         ${
                           !isRevoked
@@ -186,25 +188,25 @@ export function renderAccessTab(vm: AdminDashboardViewModel): string {
         ${vm.credentials.length > 0 ? renderPaginationBar({ key: 'credentials', defaultSize: 5, sizeOptions: [5, 10, 20] }) : ''}
       </div>
 
-      <div class="${CARD} overflow-hidden 2xl:col-span-5">
-        <div class="flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-4">
+      <div class="${CARD} overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line-subtle px-5 py-4">
           <div>
             <h2 class="text-sm font-semibold text-ink">家庭成员（${vm.users.length}）</h2>
             <p class="mt-0.5 text-xs text-ink-muted">独立个人私有空间与 L2 裁决归属。</p>
           </div>
-          <button type="button" onclick="openPanel('new-user-box')" class="${BTN_GHOST} h-8 px-2.5 py-0 text-xs">${ICON.plus}<span>添加</span></button>
+          <button type="button" onclick="openPanel('new-user-box')" class="${BTN_GHOST} h-8 px-3 py-0 text-xs">${ICON.plus}<span>添加成员</span></button>
         </div>
 
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-sm">
             <thead>
               <tr class="border-b border-line-subtle bg-surface-subtle/65 text-xs text-ink-muted">
-                <th class="px-5 py-2.5 font-medium">成员</th>
-                <th class="px-4 py-2.5 font-medium">角色</th>
-                <th class="px-4 py-2.5 font-medium">工作区</th>
-                <th class="px-4 py-2.5 font-medium">激活与 MFA</th>
-                <th class="px-4 py-2.5 font-medium">状态</th>
-                <th class="px-5 py-2.5 text-right font-medium">操作</th>
+                <th class="px-5 py-3 font-medium">成员</th>
+                <th class="px-4 py-3 font-medium">角色</th>
+                <th class="px-4 py-3 font-medium">工作区</th>
+                <th class="px-4 py-3 font-medium">激活与 MFA</th>
+                <th class="px-4 py-3 font-medium">状态</th>
+                <th class="px-5 py-3 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody id="users-tbody" class="divide-y divide-line-subtle">

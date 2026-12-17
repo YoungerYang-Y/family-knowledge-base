@@ -25,7 +25,7 @@ interface ParsedQueuedProposal {
 }
 
 const PRE_CLASS =
-  'fkb-code-block mt-1.5 overflow-x-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-xs leading-relaxed fkb-scroll-thin';
+  'fkb-code-block mt-1.5 max-h-72 overflow-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-xs leading-relaxed fkb-scroll-thin';
 
 function renderJsonBlock(label: string, obj: unknown, accentCls = 'text-ink-secondary'): string {
   return `<div><div class="text-xs font-semibold ${accentCls}">${escapeHtml(label)}</div><pre class="${PRE_CLASS}">${escapeHtml(JSON.stringify(obj, null, 2))}</pre></div>`;
@@ -263,14 +263,14 @@ export async function renderProposalPreviewWithMeta(
 
     if (mergeSource && oldTarget) {
       sections.push(
-        `<div class="mt-2 grid gap-3 md:grid-cols-3">
+        `<div class="mt-2 grid gap-4 xl:grid-cols-3">
           <div><div class="text-xs font-semibold text-ink-secondary">目标当前正文 (v${oldTarget.version})</div><pre class="${PRE_CLASS}">${escapeHtml(oldTarget.body ?? '')}</pre></div>
           <div><div class="fkb-text-warn text-xs font-semibold">合并源正文 (${escapeHtml(mergeSource.id)} v${mergeSource.version})</div><pre class="${PRE_CLASS}">${escapeHtml(mergeSource.body ?? '')}</pre></div>
           <div><div class="fkb-text-ok text-xs font-semibold">合并后保留正文</div><pre class="${PRE_CLASS}">${escapeHtml(newBody)}</pre></div>
         </div>`,
       );
       sections.push(
-        `<div class="mt-2 grid gap-3 md:grid-cols-3">
+        `<div class="mt-3 grid gap-4 xl:grid-cols-3">
           ${renderJsonBlock('目标当前元数据', oldTarget.frontmatter)}
           ${renderJsonBlock('合并源元数据', mergeSource.frontmatter, 'fkb-text-warn')}
           ${renderJsonBlock('合并后保留元数据', fm ?? {}, 'fkb-text-ok')}
@@ -278,14 +278,14 @@ export async function renderProposalPreviewWithMeta(
       );
     } else if (oldTarget) {
       sections.push(
-        `<div class="mt-2 grid gap-3 md:grid-cols-2">
+        `<div class="mt-2 grid gap-4 lg:grid-cols-2">
           <div><div class="text-xs font-semibold text-ink-secondary">旧正文 (v${oldTarget.version})</div><pre class="${PRE_CLASS}">${escapeHtml(oldTarget.body ?? '')}</pre></div>
           <div><div class="fkb-text-ok text-xs font-semibold">新正文</div><pre class="${PRE_CLASS}">${escapeHtml(newBody)}</pre></div>
         </div>`,
       );
       if (fm) {
         sections.push(
-          `<div class="mt-2 grid gap-3 md:grid-cols-2">
+          `<div class="mt-3 grid gap-4 lg:grid-cols-2">
             ${renderJsonBlock('旧元数据 (完整)', oldTarget.frontmatter)}
             ${renderJsonBlock('新元数据 (完整)', fm, 'fkb-text-ok')}
           </div>`,

@@ -97,7 +97,7 @@ export function renderTodoCard(
   const checklistPct = checklist.total > 0 ? Math.round((checklist.done / checklist.total) * 100) : 0;
   const canDrag = card.stage === 'archived' && context !== 'history';
 
-  return `<article class="todo-card fkb-card fkb-card-hover group relative rounded-xl p-3.5 ${canDrag ? 'cursor-grab active:cursor-grabbing' : ''} ${priorityAccent} space-y-2.5" ${canDrag ? 'draggable="true" ' : ''}data-todo-id="${escapeHtml(card.id)}" data-base-version="${card.version}" data-status="${escapeHtml(card.status)}" data-quadrant="${escapeHtml(card.quadrant)}" data-stage="${escapeHtml(card.stage)}">
+  return `<article class="todo-card fkb-card fkb-card-hover group relative rounded-xl p-4 ${canDrag ? 'cursor-grab active:cursor-grabbing' : ''} ${priorityAccent} space-y-3" ${canDrag ? 'draggable="true" ' : ''}data-todo-id="${escapeHtml(card.id)}" data-base-version="${card.version}" data-status="${escapeHtml(card.status)}" data-quadrant="${escapeHtml(card.quadrant)}" data-stage="${escapeHtml(card.stage)}">
     <div class="flex items-center justify-between gap-2">
       <div class="flex min-w-0 flex-wrap items-center gap-1.5">
         ${canDrag ? `<span class="-ml-1 text-ink-muted opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" title="可拖拽至其他列或象限">${ICON.grip}</span>` : ''}
@@ -151,7 +151,7 @@ export function renderTodoCard(
         : ''
     }
 
-    <div class="flex items-center justify-between gap-2 border-t border-line-subtle pt-2.5">
+    <div class="flex items-center justify-between gap-2 border-t border-line-subtle pt-3">
       <div class="flex min-w-0 items-center gap-2">
         ${renderAssigneeChip(card)}
         <span class="hidden truncate text-[11px] text-ink-muted sm:inline">${escapeHtml(card.domain)}</span>

@@ -74,7 +74,7 @@ export function renderTodoBoardBodyHtml(board: TodoBoardState): string {
               <button type="button" onclick="openQuickTodoModal({ quadrant: '${cell.key}' })" aria-label="在 ${cell.code} 新建待办" title="在 ${cell.code} 新建待办" class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-ink-secondary transition-colors hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/25">${ICON.plus}</button>
             </div>
           </div>
-          <div class="grid flex-1 grid-cols-1 gap-3 p-3.5 xl:grid-cols-2 content-start">
+          <div class="grid flex-1 grid-cols-1 gap-3.5 p-4 2xl:grid-cols-2 content-start">
             ${
               items.length
                 ? items.map((c) => renderTodoCard(c, board, 'quadrant')).join('')
@@ -85,7 +85,7 @@ export function renderTodoBoardBodyHtml(board: TodoBoardState): string {
       }).join('')}
     </div>`;
   } else {
-    mainHtml = `<div class="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-4" data-todo-view="status">
+    mainHtml = `<div class="grid grid-cols-1 items-start gap-4 md:grid-cols-2 2xl:grid-cols-4" data-todo-view="status">
       ${STATUS_COLUMNS.map((col) => {
         const items = board.mainItems.filter((c) => c.status === col.key);
         return `<section class="flex flex-col overflow-hidden rounded-2xl border border-line bg-surface-subtle" data-status-col="${col.key}">
@@ -180,7 +180,20 @@ export function renderTodosTab(vm: AdminDashboardViewModel): string {
         : `<a href="/login" class="${BTN_DARK}">登录用户会话</a>`
     }`;
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'todos' ? '' : 'hidden'}" data-panel="todos">
+  const hasSecondaryFilters = Boolean(
+    f.domain ||
+      f.project ||
+      f.tag ||
+      (f.assignee && f.assignee !== '__me__') ||
+      f.statuses.length > 0 ||
+      f.includeOlderDone ||
+      f.includeDoneInQuadrant ||
+      f.showCanceled ||
+      f.showFrozen ||
+      f.size !== 20,
+  );
+
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'todos' ? '' : 'hidden'}" data-panel="todos">
     ${renderPageHeader({
       title: '待办看板',
       subtitle: '常规 L1 待办免审批直通，支持拖拽跨列/跨象限流转与抽屉内直接勾选步骤；L2 敏感内容自动密封隔离。',
@@ -189,7 +202,7 @@ export function renderTodosTab(vm: AdminDashboardViewModel): string {
 
     ${
       board.sessionBound
-        ? `<div class="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+        ? `<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             ${renderKpiCard({
               label: '进行中',
               value: s.doingCount,
@@ -228,9 +241,9 @@ export function renderTodosTab(vm: AdminDashboardViewModel): string {
         : ''
     }
 
-    <div class="${CARD} p-3.5 space-y-2.5">
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="relative min-w-[200px] flex-1">
+    <div class="${CARD} p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="relative min-w-[220px] flex-1">
           <span class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted">${ICON.search}</span>
           <input id="todo-kw-filter" value="${escapeHtml(f.q)}" placeholder="搜索待办标题、备注、阻塞原因或标签…" oninput="scheduleFilterTodos()" class="${INPUT_SM} w-full pl-8" />
         </div>
@@ -246,43 +259,6 @@ export function renderTodosTab(vm: AdminDashboardViewModel): string {
           <option value="family"${f.audience === 'family' ? ' selected' : ''}>家庭共享</option>
           <option value="workspace"${f.audience === 'workspace' ? ' selected' : ''}>工作区</option>
         </select>
-        <select id="todo-dom-filter" onchange="filterTodos()" aria-label="按领域筛选" class="${SELECT}">
-          <option value="">全部领域</option>
-          ${board.domains
-            .map(
-              (d) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="todo-proj-filter" onchange="filterTodos()" aria-label="按主项目筛选" class="${SELECT} max-w-[200px]">
-          <option value="">全部项目</option>
-          <option value="__none__"${f.project === '__none__' ? ' selected' : ''}>未归项目</option>
-          ${board.projects
-            .map(
-              (p) =>
-                `<option value="${escapeHtml(p.id)}"${f.project === p.id ? ' selected' : ''}>${escapeHtml(p.title)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="todo-tag-filter" onchange="filterTodos()" aria-label="按标签筛选" class="${SELECT}">
-          <option value="">全部标签</option>
-          ${board.tags
-            .map(
-              (t) => `<option value="${escapeHtml(t)}"${f.tag === t ? ' selected' : ''}>#${escapeHtml(t)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="todo-ass-filter" onchange="filterTodos()" aria-label="按负责人筛选" class="${SELECT}">
-          <option value="">全部负责人</option>
-          <option value="__me__"${f.assignee === '__me__' ? ' selected' : ''}>指派给我</option>
-          <option value="__unassigned__"${f.assignee === '__unassigned__' ? ' selected' : ''}>未指派</option>
-          ${board.assignees
-            .map(
-              (u) =>
-                `<option value="${escapeHtml(u.user_id)}"${f.assignee === u.user_id ? ' selected' : ''}>${escapeHtml(u.display_name)}</option>`,
-            )
-            .join('')}
-        </select>
         <select id="todo-quad-filter" onchange="filterTodos()" aria-label="按象限筛选" class="${SELECT}">
           <option value="">全部象限</option>
           ${(['q1', 'q2', 'q3', 'q4'] as const)
@@ -291,38 +267,80 @@ export function renderTodosTab(vm: AdminDashboardViewModel): string {
             )
             .join('')}
         </select>
-        <select id="todo-status-filter" onchange="filterTodos()" aria-label="按状态筛选" class="${SELECT}">
-          <option value="">全部状态</option>
-          ${(['backlog', 'todo', 'doing', 'done', 'canceled'] as const)
-            .map(
-              (s) =>
-                `<option value="${s}"${f.statuses.includes(s) ? ' selected' : ''}>${todoStatusLabel(s)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="todo-size-filter" onchange="filterTodos()" aria-label="每页显示条数" class="${SELECT}">
-          <option value="20"${f.size === 20 ? ' selected' : ''}>每页 20 条</option>
-          <option value="50"${f.size === 50 ? ' selected' : ''}>每页 50 条</option>
-          <option value="12"${f.size === 12 ? ' selected' : ''}>每页 12 条</option>
-        </select>
+        <button type="button" id="todo-mine-toggle-btn" onclick="toggleTodoMineFilter()" data-active="${f.assignee === '__me__'}" class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink data-[active=true]:border-brand data-[active=true]:bg-brand data-[active=true]:text-brand-fg">
+          <span class="h-1.5 w-1.5 rounded-full bg-current opacity-70"></span>
+          <span>只看我的</span>
+        </button>
+        <button type="button" onclick="resetTodoFilters()" class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/25">${ICON.rotateCcw}<span>重置</span></button>
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" id="todo-mine-toggle-btn" onclick="toggleTodoMineFilter()" data-active="${f.assignee === '__me__'}" class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink data-[active=true]:border-brand data-[active=true]:bg-brand data-[active=true]:text-brand-fg">
-            <span class="h-1.5 w-1.5 rounded-full bg-current opacity-70"></span>
-            <span>只看我的</span>
-          </button>
-          ${renderPillToggle('todo-older-done', '更早完成', f.includeOlderDone, 'todo-older-done-wrap', f.view === 'quadrant')}
-          ${renderPillToggle('todo-quad-done', '含已完成', f.includeDoneInQuadrant, 'todo-quad-done-wrap', f.view === 'status')}
-          ${renderPillToggle('todo-show-canceled', '已取消', f.showCanceled)}
-          ${renderPillToggle('todo-show-frozen', '已冷冻', f.showFrozen)}
+      <details class="group border-t border-line-subtle pt-2.5"${hasSecondaryFilters ? ' open' : ''}>
+        <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary transition-colors hover:text-ink">
+          <span class="inline-flex items-center gap-1.5 font-medium">${ICON.chevron}<span>更多筛选与显示项</span></span>
+          <span id="todo-matched-label" class="text-ink-muted tabular-nums">当前视图匹配 ${board.mainMeta.matchedCount} 条 · 活跃总计 ${board.activeTotalCount} 条</span>
+        </summary>
+        <div class="mt-3 space-y-3">
+          <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <select id="todo-dom-filter" onchange="filterTodos()" aria-label="按领域筛选" class="${SELECT} w-full">
+              <option value="">全部领域</option>
+              ${board.domains
+                .map(
+                  (d) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)}</option>`,
+                )
+                .join('')}
+            </select>
+            <select id="todo-proj-filter" onchange="filterTodos()" aria-label="按主项目筛选" class="${SELECT} w-full">
+              <option value="">全部项目</option>
+              <option value="__none__"${f.project === '__none__' ? ' selected' : ''}>未归项目</option>
+              ${board.projects
+                .map(
+                  (p) =>
+                    `<option value="${escapeHtml(p.id)}"${f.project === p.id ? ' selected' : ''}>${escapeHtml(p.title)}</option>`,
+                )
+                .join('')}
+            </select>
+            <select id="todo-tag-filter" onchange="filterTodos()" aria-label="按标签筛选" class="${SELECT} w-full">
+              <option value="">全部标签</option>
+              ${board.tags
+                .map(
+                  (t) => `<option value="${escapeHtml(t)}"${f.tag === t ? ' selected' : ''}>#${escapeHtml(t)}</option>`,
+                )
+                .join('')}
+            </select>
+            <select id="todo-ass-filter" onchange="filterTodos()" aria-label="按负责人筛选" class="${SELECT} w-full">
+              <option value="">全部负责人</option>
+              <option value="__me__"${f.assignee === '__me__' ? ' selected' : ''}>指派给我</option>
+              <option value="__unassigned__"${f.assignee === '__unassigned__' ? ' selected' : ''}>未指派</option>
+              ${board.assignees
+                .map(
+                  (u) =>
+                    `<option value="${escapeHtml(u.user_id)}"${f.assignee === u.user_id ? ' selected' : ''}>${escapeHtml(u.display_name)}</option>`,
+                )
+                .join('')}
+            </select>
+            <select id="todo-status-filter" onchange="filterTodos()" aria-label="按状态筛选" class="${SELECT} w-full">
+              <option value="">全部状态</option>
+              ${(['backlog', 'todo', 'doing', 'done', 'canceled'] as const)
+                .map(
+                  (s) =>
+                    `<option value="${s}"${f.statuses.includes(s) ? ' selected' : ''}>${todoStatusLabel(s)}</option>`,
+                )
+                .join('')}
+            </select>
+            <select id="todo-size-filter" onchange="filterTodos()" aria-label="每页显示条数" class="${SELECT} w-full">
+              <option value="20"${f.size === 20 ? ' selected' : ''}>每页 20 条</option>
+              <option value="50"${f.size === 50 ? ' selected' : ''}>每页 50 条</option>
+              <option value="12"${f.size === 12 ? ' selected' : ''}>每页 12 条</option>
+            </select>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            ${renderPillToggle('todo-older-done', '更早完成', f.includeOlderDone, 'todo-older-done-wrap', f.view === 'quadrant')}
+            ${renderPillToggle('todo-quad-done', '含已完成', f.includeDoneInQuadrant, 'todo-quad-done-wrap', f.view === 'status')}
+            ${renderPillToggle('todo-show-canceled', '已取消', f.showCanceled)}
+            ${renderPillToggle('todo-show-frozen', '已冷冻', f.showFrozen)}
+          </div>
         </div>
-        <div class="flex items-center gap-3 text-xs text-ink-muted tabular-nums">
-          <span id="todo-matched-label">当前视图匹配 ${board.mainMeta.matchedCount} 条 · 活跃总计 ${board.activeTotalCount} 条</span>
-          <button type="button" onclick="resetTodoFilters()" class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/25">${ICON.rotateCcw}<span>重置筛选</span></button>
-        </div>
-      </div>
+      </details>
     </div>
 
     <div id="todo-board-body">${renderTodoBoardBodyHtml(board)}</div>

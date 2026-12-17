@@ -32,7 +32,7 @@ export function renderCaptureItemsHtml(
       const scopedProjects = visibleProjects.filter(
         (p) => p.domain === cap.domain && p.audience === cap.audience,
       );
-      return `<div class="capture-item fkb-card fkb-card-hover group rounded-xl p-4 ${accentCls}" data-state="${cap.consolidated ? 'done' : 'pending'}" data-aud="${escapeHtml(cap.audience)}" data-dom="${escapeHtml(cap.domain)}" data-client="${escapeHtml(cap.client_id)}">
+      return `<div class="capture-item fkb-card fkb-card-hover group rounded-xl p-4 sm:p-5 ${accentCls}" data-state="${cap.consolidated ? 'done' : 'pending'}" data-aud="${escapeHtml(cap.audience)}" data-dom="${escapeHtml(cap.domain)}" data-client="${escapeHtml(cap.client_id)}">
         <div class="flex items-start justify-between gap-2.5">
           <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
             ${renderClientBadge(cap.client_id, clientLabels)}
@@ -146,45 +146,47 @@ export function renderCapturesTab(
     </div>
   </form>`;
 
-  return `<section class="panel fkb-panel-enter space-y-5 ${vm.activeTab === 'captures' ? '' : 'hidden'}" data-panel="captures">
+  return `<section class="panel fkb-panel-enter space-y-6 ${vm.activeTab === 'captures' ? '' : 'hidden'}" data-panel="captures">
     ${renderPageHeader({
       title: '日常流水',
       subtitle: '来自各 AI 客户端与手动记下的碎片事实，可随时整理为正式条目或待办卡片。',
       actionsHtml: `<button type="button" onclick="openPanel('quick-capture-box')" class="${BTN_DARK} py-2 text-xs sm:text-sm">${ICON.plus}<span>记录流水</span></button>`,
     })}
 
-    <div class="${CARD} p-3.5 space-y-2.5">
-      <div class="flex flex-wrap items-center gap-2">
+    <div class="${CARD} p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-2.5">
         <div class="relative min-w-[220px] flex-1">
           <span class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted">${ICON.search}</span>
           <input id="capture-kw-filter" value="${escapeHtml(f.q)}" placeholder="搜索流水正文、领域或来源…" oninput="scheduleFilterCaptures()" class="${INPUT_SM} w-full pl-8" />
         </div>
-        <select id="capture-client-filter" onchange="filterCaptures()" aria-label="按来源筛选" class="${SELECT}">
-          <option value="">全部来源</option>
-          ${captureClients
-            .map(
-              (cid) =>
-                `<option value="${escapeHtml(cid)}"${f.client === cid ? ' selected' : ''}>${escapeHtml(clientLabels.get(cid) ?? cid)}</option>`,
-            )
-            .join('')}
-        </select>
-        <select id="capture-dom-filter" onchange="filterCaptures()" aria-label="按领域筛选" class="${SELECT}">
-          <option value="">全部领域</option>
-          ${captureDomains.map((d) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)}</option>`).join('')}
-        </select>
-        <select id="capture-aud-filter" onchange="filterCaptures()" aria-label="按空间筛选" class="${SELECT}">
-          <option value="">全部空间</option>
-          <option value="family"${f.audience === 'family' ? ' selected' : ''}>家庭共享</option>
-          <option value="private"${f.audience === 'private' ? ' selected' : ''}>个人私有</option>
-          <option value="workspace"${f.audience === 'workspace' ? ' selected' : ''}>工作区</option>
-        </select>
-        <select id="capture-state-filter" onchange="filterCaptures()" aria-label="按整理状态筛选" class="${SELECT}">
-          <option value="">全部状态</option>
-          <option value="pending"${f.state === 'pending' ? ' selected' : ''}>待整理 (${vm.stats.unconsolidatedCaptures})</option>
-          <option value="done"${f.state === 'done' ? ' selected' : ''}>已整理 (${vm.stats.consolidatedCaptures})</option>
-        </select>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="capture-client-filter" onchange="filterCaptures()" aria-label="按来源筛选" class="${SELECT}">
+            <option value="">全部来源</option>
+            ${captureClients
+              .map(
+                (cid) =>
+                  `<option value="${escapeHtml(cid)}"${f.client === cid ? ' selected' : ''}>${escapeHtml(clientLabels.get(cid) ?? cid)}</option>`,
+              )
+              .join('')}
+          </select>
+          <select id="capture-dom-filter" onchange="filterCaptures()" aria-label="按领域筛选" class="${SELECT}">
+            <option value="">全部领域</option>
+            ${captureDomains.map((d) => `<option value="${escapeHtml(d)}"${f.domain === d ? ' selected' : ''}>${escapeHtml(d)}</option>`).join('')}
+          </select>
+          <select id="capture-aud-filter" onchange="filterCaptures()" aria-label="按空间筛选" class="${SELECT}">
+            <option value="">全部空间</option>
+            <option value="family"${f.audience === 'family' ? ' selected' : ''}>家庭共享</option>
+            <option value="private"${f.audience === 'private' ? ' selected' : ''}>个人私有</option>
+            <option value="workspace"${f.audience === 'workspace' ? ' selected' : ''}>工作区</option>
+          </select>
+          <select id="capture-state-filter" onchange="filterCaptures()" aria-label="按整理状态筛选" class="${SELECT}">
+            <option value="">全部状态</option>
+            <option value="pending"${f.state === 'pending' ? ' selected' : ''}>待整理 (${vm.stats.unconsolidatedCaptures})</option>
+            <option value="done"${f.state === 'done' ? ' selected' : ''}>已整理 (${vm.stats.consolidatedCaptures})</option>
+          </select>
+        </div>
       </div>
-      <div class="flex items-center justify-between border-t border-line-subtle pt-2 text-xs text-ink-muted tabular-nums">
+      <div class="flex items-center justify-between border-t border-line-subtle pt-2.5 text-xs text-ink-muted tabular-nums">
         <span id="capture-count-label">${escapeHtml(initialCountLabel)}</span>
         <button type="button" id="capture-reset-btn" onclick="resetCaptureFilters()" class="${filterDirty ? '' : 'hidden '}h-7 cursor-pointer rounded-lg px-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"><span class="inline-flex items-center gap-1">${ICON.rotateCcw}<span>重置筛选</span></span></button>
       </div>
@@ -193,7 +195,7 @@ export function renderCapturesTab(
     ${
       vm.stats.totalCaptures === 0
         ? renderEmptyState('还没有任何日常流水记录', '点击右上角「记录流水」或通过 AI 客户端快速记下碎片事实。', ICON.stream)
-        : `<div id="captures-list" class="grid grid-cols-1 items-start gap-3 xl:grid-cols-2">
+        : `<div id="captures-list" class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
             ${renderCaptureItemsHtml(vm.captures, clientLabels, vm.todoBoard.projects)}
           </div>
           <div id="captures-empty-filter" class="${vm.captures.length === 0 ? '' : 'hidden '}${CARD} py-12 text-center text-xs text-ink-muted">没有符合筛选条件的日常流水。</div>
