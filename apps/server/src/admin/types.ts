@@ -1,6 +1,7 @@
 import type {
   AccessTicketRow,
   AuditLogRecord,
+  BrokenArbiterBindingSummary,
   CaptureRecentRow,
   ClientCredentialRow,
   EntryMetaRow,
@@ -108,10 +109,15 @@ export interface AdminDashboardViewModel {
   currentUserRole?: 'admin' | 'member';
   accountSecurity?: AccountSecurityViewModel;
   stats: AdminDashboardStats;
-  proposals: Array<{ row: ProposalQueueRow; previewHtml: string }>;
+  proposals: Array<{ row: ProposalQueueRow; previewHtml: string; requiresTotp?: boolean }>;
   resolvedProposals: ProposalQueueRow[];
   pendingTickets: AccessTicketRow[];
   recentTickets: AccessTicketRow[];
+  ticketTargetSummaries?: Record<
+    string,
+    { stub_title: string; private_masked?: boolean; deleted?: boolean }
+  >;
+  brokenArbiterBindings?: BrokenArbiterBindingSummary;
   captures: CaptureRecentRow[];
   capturesPageMeta: ServerPageMeta;
   captureFilters: CaptureFilterQuery;

@@ -1,8 +1,8 @@
 import {
   buildAdminUserAuthContext,
   canAccessSpace,
+  canReadProposalContent,
   evaluateObservationAtRead,
-  getCachedEntryMeta,
   parseJsonStringArray,
   rowToFrontmatterFromIndex,
   type AuthContext,
@@ -10,7 +10,6 @@ import {
   type TimelineCache,
 } from '@fkb/core';
 import {
-  EntryFrontmatterSchema,
   FkbError,
   type Audience,
   type EntryFrontmatter,
@@ -211,28 +210,20 @@ export function canReadAdminEntry(
   ).blocked;
 }
 
-/** 同时检查提案新观察与 Diff 的旧目标，隐藏正文时也隐藏整条摘要和计数。 */
+/** 同时检查提案空间、新观察与 Diff 的旧目标，直接复用 @fkb/core 共享谓词。 */
 export function canReadAdminProposalContent(
   engine: FkbCoreEngine,
   ctx: AuthContext,
   proposal: ProposalQueueRow,
   timelineCache?: TimelineCache,
 ): boolean {
-  const target = proposal.target_entry_id
-    ? getCachedEntryMeta(engine.indexDb, proposal.target_entry_id, timelineCache)
-    : null;
-  if (target && !canReadAdminEntry(engine, ctx, target, timelineCache)) return false;
-  if (proposal.payload_ref.endsWith('.sealed')) return true;
-  try {
-    const payload = JSON.parse(proposal.payload_ref) as { frontmatter?: { knowledge_kind?: string } };
-    if (payload.frontmatter?.knowledge_kind !== 'observation') return true;
-    const parsed = EntryFrontmatterSchema.safeParse(payload.frontmatter);
-    return parsed.success && !evaluateObservationAtRead(
-      engine.indexDb, ctx, parsed.data, engine.currentTime().getTime(), timelineCache,
-    ).blocked;
-  } catch {
-    return false;
-  }
+  return canReadProposalContent(
+    engine.indexDb,
+    ctx,
+    proposal,
+    engine.currentTime().getTime(),
+    timelineCache,
+  );
 }
 
 /** 兼容读取 JSON 或表单请求载荷 */
@@ -247,12 +238,14 @@ export async function readJsonOrFormBody(c: Context): Promise<Record<string, unk
 }
 
 /** 统一将内核 FkbError 映射为管理面 HTTP 状态码 */
-export function mapFkbErrorStatus(err: FkbError): 400 | 401 | 403 | 404 | 409 | 423 | 429 {
+export function mapFkbErrorStatus(err: FkbError): 400 | 401 | 403 | 404 | 409 | 423 | 429 | 500 {
   switch (err.code) {
     case 'ERR_UNAUTHORIZED':
       return 401;
     case 'ERR_SPACE_FORBIDDEN':
     case 'ERR_L3_RAW_FORBIDDEN':
+    case 'ERR_MFA_REQUIRED':
+    case 'ERR_MFA_INVALID':
       return 403;
     case 'ERR_NOT_FOUND':
       return 404;
@@ -262,7 +255,10 @@ export function mapFkbErrorStatus(err: FkbError): 400 | 401 | 403 | 404 | 409 | 
     case 'ERR_VAULT_LOCKED':
       return 423;
     case 'ERR_QUOTA_EXCEEDED':
+    case 'ERR_MFA_RATE_LIMITED':
       return 429;
+    case 'ERR_STORAGE_FAILURE':
+      return 500;
     default:
       return 400;
   }
@@ -357,7 +353,7 @@ export function respondError(
   c: Context,
   payload: Record<string, unknown>,
   message: string,
-  status: 400 | 401 | 403 | 404 | 409 | 423 | 429,
+  status: 400 | 401 | 403 | 404 | 409 | 423 | 429 | 500,
 ) {
   if (prefersHtml(c)) {
     const params = new URLSearchParams();

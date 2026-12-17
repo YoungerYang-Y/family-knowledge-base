@@ -203,7 +203,9 @@ export function registerTodoRoutes(
       const msg =
         res.status === 'COMMITTED'
           ? `待办「${stubTitle}」已创建（ID: ${res.entry_id}）`
-          : `待办已按隐私保护策略进入审批队列（提案 ${res.proposal_id}）`;
+          : res.status === 'QUEUED'
+            ? `待办已按隐私保护策略进入审批队列（提案 ${res.proposal_id}）`
+            : `待办「${stubTitle}」已处理`;
       return respondOrRedirect(c, { ...res }, msg, 201);
     } catch (err) {
       if (err instanceof FkbError) return respondFkbError(c, err);
@@ -384,7 +386,9 @@ export function registerTodoRoutes(
       const msg =
         res.status === 'COMMITTED'
           ? `待办已更新至 v${res.version}`
-          : `待办变更已按隐私保护策略进入审批队列（提案 ${res.proposal_id}）`;
+          : res.status === 'QUEUED'
+            ? `待办变更已按隐私保护策略进入审批队列（提案 ${res.proposal_id}）`
+            : '待办已处理';
       return respondOrRedirect(c, { ...res }, msg);
     } catch (err) {
       if (err instanceof FkbError) {

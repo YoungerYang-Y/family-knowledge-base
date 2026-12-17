@@ -1,66 +1,79 @@
-import { existsSync } from 'node:fs';
-import { getCachedEntryMeta, type AuthContext, type FkbCoreEngine, type TimelineCache } from '@fkb/core';
+import {
+  assertNotManagementRestricted,
+  canAccessSpace,
+  type FkbCoreEngine,
+  type GovernanceActor,
+} from '@fkb/core';
+import { decryptTotpSecret, detectL3InPayload, matchTotpCodeStep } from '@fkb/crypto';
 import {
   FkbError,
+  type Audience,
   type ExecutionStatus,
   type RevisionRef,
   type ValidationScope,
 } from '@fkb/schema';
-import type { ProposalQueueRow } from '@fkb/storage';
+import { hasConfirmedPersonalTotp } from '@fkb/storage';
 import type { Hono } from 'hono';
 import {
+  buildUserAuthContext,
   clampInt,
-  canReadAdminProposalContent,
-  escapeHtml,
   readJsonOrFormBody,
   respondError,
   respondFkbError,
   respondOrRedirect,
 } from '../helpers.js';
-import type { QueuedProposalPayload } from '../types.js';
+import { renderProposalPreview, renderProposalPreviewWithMeta } from '../proposal-preview.js';
 import type { AdminAuthTools } from './auth.js';
 
-/** 渲染待审批提案的结构化预览与正文对比 */
-export async function renderProposalPreview(
-  engine: FkbCoreEngine,
-  p: ProposalQueueRow,
-  viewerCtx: AuthContext,
-  timelineCache?: TimelineCache,
-): Promise<string> {
-  if (!canReadAdminProposalContent(engine, viewerCtx, p, timelineCache)) return '';
-  const preClass =
-    'fkb-code-block mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-xs leading-relaxed fkb-scroll-thin';
-  const isSealed = p.payload_ref.endsWith('.sealed') && existsSync(p.payload_ref);
-  if (isSealed) {
-    if (!engine.keyring.isUnlocked) {
-      return '<p class="fkb-callout-warn mt-2 rounded-lg px-3 py-2 text-xs">密钥环已锁定，请先在「安全与运维」解锁后查看 L2 密文预览。</p>';
-    }
-    try {
-      const decrypted = await engine.vaultStore.unsealQuarantine<QueuedProposalPayload>(p.proposal_id);
-      const text = decrypted.body ?? decrypted.content ?? JSON.stringify(decrypted, null, 2);
-      return `<pre class="${preClass}">${escapeHtml(text)}</pre>`;
-    } catch {
-      return '<p class="fkb-callout-danger mt-2 rounded-lg px-3 py-2 text-xs">无法解密隔离区载荷。</p>';
-    }
-  }
+export { renderProposalPreview, renderProposalPreviewWithMeta };
 
+function parseTicketTargetIds(rawJson: string, fallbackId: string): string[] {
   try {
-    const parsed = JSON.parse(p.payload_ref) as QueuedProposalPayload;
-    const newBody = parsed.body ?? parsed.content ?? '';
-    const fm = parsed.frontmatter;
-    const metaBar = fm
-      ? `<div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">${fm.stub_title ? `<span class="font-medium text-ink">${escapeHtml(fm.stub_title)}</span>` : ''}${fm.audience ? `<span class="rounded bg-surface-subtle px-1.5 py-0.5">${escapeHtml(fm.audience)}</span>` : ''}${fm.domain ? `<span>${escapeHtml(fm.domain)}</span>` : ''}${fm.type ? `<span>· ${escapeHtml(fm.type)}</span>` : ''}${Array.isArray(fm.tags) && fm.tags.length ? fm.tags.map((t) => `<span class="rounded-full bg-brand-soft px-2 py-0.5 text-brand-ink">#${escapeHtml(t)}</span>`).join('') : ''}</div>`
-      : '';
-    const oldMeta = p.target_entry_id
-      ? getCachedEntryMeta(engine.indexDb, p.target_entry_id, timelineCache)
-      : null;
-    if (oldMeta?.body_plain) {
-      return `${metaBar}<div class="mt-2 grid gap-3 md:grid-cols-2"><div><div class="text-xs font-semibold text-ink-secondary">旧正文</div><pre class="${preClass}">${escapeHtml(oldMeta.body_plain)}</pre></div><div><div class="fkb-text-ok text-xs font-semibold">新正文</div><pre class="${preClass}">${escapeHtml(newBody)}</pre></div></div>`;
-    }
-    return `${metaBar}<pre class="${preClass}">${escapeHtml(newBody || p.payload_ref)}</pre>`;
+    const parsed = JSON.parse(rawJson);
+    return Array.isArray(parsed) ? parsed.map(String) : [fallbackId];
   } catch {
-    return `<pre class="${preClass}">${escapeHtml(p.payload_ref)}</pre>`;
+    return [fallbackId];
   }
+}
+
+function rejectIfL3Payload(c: Parameters<typeof respondFkbError>[0], payload: unknown, label: string) {
+  const hit = detectL3InPayload(payload);
+  if (!hit) return null;
+  return respondFkbError(
+    c,
+    new FkbError('ERR_L3_RAW_FORBIDDEN', `Detected forbidden L3 sensitive pattern (${hit}) in ${label}.`, {
+      rule: hit,
+    }),
+  );
+}
+
+function checkAdminTicketTargets(
+  c: Parameters<typeof respondError>[0],
+  engine: FkbCoreEngine,
+  sessionUser: NonNullable<ReturnType<AdminAuthTools['getSessionUser']>>,
+  targetIdsJson: string,
+  allowDeleted: boolean,
+) {
+  const viewerCtx = buildUserAuthContext(sessionUser);
+  for (const targetId of parseTicketTargetIds(targetIdsJson, '')) {
+    if (!targetId) continue;
+    const meta = engine.indexDb.getEntryMeta(targetId);
+    if (!meta) continue; // 保持对存量无索引合成测试孤儿 ID 兼容
+    if (!allowDeleted && meta.stage === 'deleted') {
+      return respondError(c, { code: 'ERR_NOT_FOUND', error: `Target entry "${targetId}" deleted` }, '目标条目已删除，无法批准放行', 404);
+    }
+    const isForeignPrivate = meta.audience === 'private' && meta.owner_id !== sessionUser.user_id;
+    if (!isForeignPrivate) {
+      const metaSpace = { audience: meta.audience as Audience, owner_id: meta.owner_id, domain: meta.domain };
+      if (
+        !canAccessSpace(viewerCtx, { audience: metaSpace.audience, owner_id: metaSpace.owner_id ?? undefined, domain: metaSpace.domain }) ||
+        !engine.canUserArbitrateSpace(sessionUser, metaSpace)
+      ) {
+        return respondError(c, { code: 'ERR_SPACE_FORBIDDEN', error: `No arbitration access to target "${targetId}"` }, '当前管理员无权裁决目标工作区的访问票据', 403);
+      }
+    }
+  }
+  return null;
 }
 
 /** 挂载审批队列与 L2 访问票据放行路由 */
@@ -72,12 +85,144 @@ export function registerReviewRoutes(
   app.post('/proposals/:id/approve', async (c) => {
     const proposalId = c.req.param('id');
     const sessionUser = authTools.getSessionUser(c);
-    const actor = sessionUser
-      ? { userId: sessionUser.user_id, verifiedSession: true }
+    let body: Record<string, unknown> = {};
+    try {
+      const ct = (c.req.header('content-type') ?? '').trim();
+      if (ct) {
+        body = await readJsonOrFormBody(c);
+      }
+    } catch {
+      body = {};
+    }
+    const l3Blocked = rejectIfL3Payload(c, body, 'proposal approval payload');
+    if (l3Blocked) return l3Blocked;
+    const rawTotp = typeof body['totp'] === 'string' ? body['totp'].trim() : undefined;
+    const peerIp = authTools.getVerifiedNonLoopbackIp(c);
+
+    const actor: GovernanceActor | undefined = sessionUser
+      ? {
+          userId: sessionUser.user_id,
+          clientId: 'admin-ui',
+          authCtx: buildUserAuthContext(sessionUser),
+          verifiedSession: true,
+        }
       : undefined;
+
+    let modeBMatched: { userId: string; bindingId: string; timeStep: number; nowIso: string } | null =
+      null;
+
     let archivedEntryId: string;
     try {
-      archivedEntryId = await engine.approveProposal(proposalId, actor);
+      archivedEntryId = await engine.approveProposal(proposalId, actor, {
+        beforeSyncPublish: (prepared) => {
+          if (!prepared.requiresModeB) return;
+          if (!sessionUser) {
+            throw new FkbError('ERR_UNAUTHORIZED', '模式 B 高危审批须登录管理员会话');
+          }
+          const nowDate = engine.currentTime();
+          const nowMs = nowDate.getTime();
+          const nowIso = nowDate.toISOString();
+          const freshUser = engine.controlDb.getUser(sessionUser.user_id);
+          assertNotManagementRestricted(engine.controlDb, freshUser);
+          if (
+            freshUser.web_state !== 'ACTIVE' ||
+            !engine.canUserArbitrateSpace(freshUser, prepared.targetSpace)
+          ) {
+            throw new FkbError('ERR_SPACE_FORBIDDEN', '当前登录用户无权执行目标空间的模式 B 审批');
+          }
+          if (!hasConfirmedPersonalTotp(freshUser)) {
+            throw new FkbError(
+              'ERR_MFA_INVALID',
+              '当前账号尚未完成个人 TOTP 绑定，请先在「账号安全」绑定验证器后再执行高危审批',
+              { reason: 'mfa_not_bound' },
+            );
+          }
+
+          let secretBase32: string;
+          try {
+            const key = authTools.authKey.requireKey(false, nowIso);
+            secretBase32 = decryptTotpSecret(key, freshUser.user_id, freshUser.totp_secret_enc!);
+          } catch {
+            throw new FkbError('ERR_UNAUTHORIZED', '认证密钥不可用，无法核验个人动态码', {
+              reason: 'auth_key_unavailable',
+            });
+          }
+
+          const limitStatus = engine.controlDb.auth.getRateLimitStatus({
+            purpose: 'TICKET_APPROVE',
+            accountId: freshUser.user_id,
+            verifiedNonLoopbackIp: peerIp,
+            nowMs,
+          });
+          if (limitStatus.limited) {
+            throw new FkbError('ERR_MFA_RATE_LIMITED', '动态码错误次数过多，请稍后再试', {
+              banned_until: limitStatus.bannedUntilMs
+                ? new Date(limitStatus.bannedUntilMs).toISOString()
+                : undefined,
+            });
+          }
+
+          if (!rawTotp) {
+            throw new FkbError('ERR_MFA_REQUIRED', '批准既有 L2 档案作废或合并须提供本人 6 位 TOTP 动态码');
+          }
+
+          const matchedStep = /^\d{6}$/.test(rawTotp)
+            ? matchTotpCodeStep(secretBase32, rawTotp, nowMs, 1)
+            : null;
+          if (matchedStep === null) {
+            const failure = engine.controlDb.auth.recordAuthFailure({
+              purpose: 'TICKET_APPROVE',
+              accountId: freshUser.user_id,
+              verifiedNonLoopbackIp: peerIp,
+              nowMs,
+            });
+            if (failure.banned) {
+              throw new FkbError('ERR_MFA_RATE_LIMITED', '动态码错误次数过多，请稍后再试', {
+                banned_until: failure.bannedUntilMs
+                  ? new Date(failure.bannedUntilMs).toISOString()
+                  : undefined,
+              });
+            }
+            throw new FkbError('ERR_MFA_INVALID', '个人 6 位动态码无效', { reason: 'invalid_code' });
+          }
+
+          if (engine.controlDb.auth.isTotpTimeStepUsed(freshUser.totp_binding_id!, matchedStep)) {
+            throw new FkbError('ERR_MFA_INVALID', '该动态码刚刚已被使用，请等待下一枚动态码后再试', {
+              reason: 'reused_step',
+            });
+          }
+
+          modeBMatched = {
+            userId: freshUser.user_id,
+            bindingId: freshUser.totp_binding_id!,
+            timeStep: matchedStep,
+            nowIso,
+          };
+        },
+        finalizeExtra: () => {
+          if (!modeBMatched) return;
+          const consumed = engine.controlDb.auth.consumeTotpTimeStep(
+            modeBMatched.bindingId,
+            modeBMatched.timeStep,
+            modeBMatched.userId,
+            'APPROVE_L2_PROPOSAL',
+            modeBMatched.nowIso,
+          );
+          if (!consumed.ok) {
+            throw new FkbError('ERR_MFA_INVALID', '该动态码刚刚已被使用，请等待下一枚动态码后再试', {
+              reason: 'reused_step',
+            });
+          }
+        },
+        afterCommit: () => {
+          if (!modeBMatched) return;
+          engine.controlDb.auth.clearAuthFailures({
+            purpose: 'TICKET_APPROVE',
+            accountId: modeBMatched.userId,
+            verifiedNonLoopbackIp: peerIp,
+          });
+        },
+      });
     } catch (err) {
       if (!(err instanceof FkbError)) throw err;
       return respondFkbError(c, err);
@@ -104,7 +249,14 @@ export function registerReviewRoutes(
         401,
       );
     }
-    const actor = sessionUser ? { userId: sessionUser.user_id, verifiedSession: true } : undefined;
+    const actor: GovernanceActor | undefined = sessionUser
+      ? {
+          userId: sessionUser.user_id,
+          clientId: 'admin-ui',
+          authCtx: buildUserAuthContext(sessionUser),
+          verifiedSession: true,
+        }
+      : undefined;
     try {
       engine.rejectProposal(proposalId, actor);
     } catch (err) {
@@ -136,6 +288,7 @@ export function registerReviewRoutes(
     let validationEvidence: RevisionRef[] | undefined;
     let validationScope: ValidationScope | undefined;
 
+    let rawDecisionBody: unknown;
     if (isJson) {
       const b = await c.req.json<{
         execution_status: ExecutionStatus;
@@ -143,12 +296,14 @@ export function registerReviewRoutes(
         validation_evidence?: RevisionRef[];
         validation_scope?: ValidationScope;
       }>();
+      rawDecisionBody = b;
       executionStatus = b.execution_status;
       implementationEvidence = b.implementation_evidence;
       validationEvidence = b.validation_evidence;
       validationScope = b.validation_scope;
     } else {
       const b = await c.req.parseBody();
+      rawDecisionBody = b;
       executionStatus = String(b['execution_status'] ?? 'unknown') as ExecutionStatus;
       if (typeof b['implementation_evidence'] === 'string' && b['implementation_evidence'].trim()) {
         implementationEvidence = JSON.parse(b['implementation_evidence']) as RevisionRef[];
@@ -161,9 +316,17 @@ export function registerReviewRoutes(
       }
     }
 
+    const decisionL3Blocked = rejectIfL3Payload(c, rawDecisionBody, 'decision execution payload');
+    if (decisionL3Blocked) return decisionL3Blocked;
+
     try {
       const updated = engine.updateDecisionExecution(
-        { userId: sessionUser.user_id, verifiedSession: true },
+        {
+          userId: sessionUser.user_id,
+          clientId: 'admin-ui',
+          authCtx: buildUserAuthContext(sessionUser),
+          verifiedSession: true,
+        },
         {
           entryId,
           executionStatus,
@@ -192,14 +355,39 @@ export function registerReviewRoutes(
       return respondError(c, { error: 'Admin role required' }, '仅管理员可批准访问票据', 403);
     }
     const ticketId = c.req.param('id');
-    const ticket = engine.controlDb.getAccessTicket(ticketId);
-    if (!ticket || ticket.status !== 'PENDING') {
-      return respondError(c, { error: 'Ticket not found or not pending' }, '票据不存在或非待审批状态', 404);
-    }
+    // 先完成异步请求体解析，再执行 Step 1 L3 检测与零 await 同步区段，消除并发审批白烧 TOTP 时间步
     const body = await readJsonOrFormBody(c);
+    const ticketL3Blocked = rejectIfL3Payload(c, body, 'ticket approval payload');
+    if (ticketL3Blocked) return ticketL3Blocked;
     const totp = typeof body['totp'] === 'string' ? body['totp'].trim() : undefined;
-    const ttlMinutes = clampInt(body['ttl_minutes'], 15, 1, 120);
-    const maxReads = clampInt(body['max_reads'], 3, 1, 20);
+    const ttlMinutes = clampInt(body['ttl_minutes'], 15, 1, 1440);
+    const maxReads = clampInt(body['max_reads'], 3, 1, 50);
+
+    const ticket = engine.controlDb.getAccessTicket(ticketId);
+    if (!ticket) {
+      return respondError(c, { code: 'ERR_NOT_FOUND', error: 'Ticket not found' }, '票据不存在', 404);
+    }
+    if (ticket.arbiter_user_id !== sessionUser.user_id) {
+      return respondError(
+        c,
+        { code: 'ERR_SPACE_FORBIDDEN', error: 'Ticket does not belong to current arbiter' },
+        '该票据归属其他管理员裁决，当前账号无权批准',
+        403,
+      );
+    }
+    const targetAccessErr = checkAdminTicketTargets(c, engine, sessionUser, ticket.target_ids_json, false);
+    if (targetAccessErr) return targetAccessErr;
+    const denyTargetAccessErr = checkAdminTicketTargets(c, engine, sessionUser, ticket.target_ids_json, true);
+    if (denyTargetAccessErr) return denyTargetAccessErr;
+    if (ticket.status !== 'PENDING') {
+      return respondError(
+        c,
+        { code: 'ERR_OPTIMISTIC_LOCK_CONFLICT', error: 'Ticket is no longer pending' },
+        '票据已被处理，无法重复批准',
+        409,
+      );
+    }
+
     const check = authTools.verifyUserPersonalTotp(
       c,
       sessionUser,
@@ -213,21 +401,23 @@ export function registerReviewRoutes(
       }
       return respondError(c, { error: check.error }, check.error, check.status);
     }
+
+    const expiresAt = new Date(engine.currentTime().getTime() + ttlMinutes * 60_000).toISOString();
+    const updated = engine.controlDb.approveAccessTicketIfPending(ticketId, expiresAt, maxReads);
+    if (!updated) {
+      return respondError(
+        c,
+        { code: 'ERR_OPTIMISTIC_LOCK_CONFLICT', error: 'Ticket already resolved concurrently' },
+        '票据已被其他端抢先处理',
+        409,
+      );
+    }
+
     engine.controlDb.auth.clearAuthFailures({
       purpose: 'TICKET_APPROVE',
       accountId: sessionUser.user_id,
       verifiedNonLoopbackIp: authTools.getVerifiedNonLoopbackIp(c),
     });
-    const parseTicketTargetIds = (rawJson: string, fallbackId: string): string[] => {
-      try {
-        const parsed = JSON.parse(rawJson);
-        return Array.isArray(parsed) ? parsed.map(String) : [fallbackId];
-      } catch {
-        return [fallbackId];
-      }
-    };
-
-    engine.approveTicket(ticketId, ttlMinutes, maxReads);
     engine.auditStore.append({
       timestamp: engine.currentTime().toISOString(),
       actor_user_id: sessionUser.user_id,
@@ -253,23 +443,42 @@ export function registerReviewRoutes(
     }
     const ticketId = c.req.param('id');
     const ticket = engine.controlDb.getAccessTicket(ticketId);
-    if (!ticket || ticket.status !== 'PENDING') {
-      return respondError(c, { error: 'Ticket not found or not pending' }, '票据不存在或非待审批状态', 404);
+    if (!ticket) {
+      return respondError(c, { code: 'ERR_NOT_FOUND', error: 'Ticket not found' }, '票据不存在', 404);
     }
-    engine.controlDb.denyAccessTicket(ticketId);
-    let targetIds: string[];
-    try {
-      const parsed = JSON.parse(ticket.target_ids_json);
-      targetIds = Array.isArray(parsed) ? parsed.map(String) : [ticketId];
-    } catch {
-      targetIds = [ticketId];
+    if (ticket.arbiter_user_id !== sessionUser.user_id) {
+      return respondError(
+        c,
+        { code: 'ERR_SPACE_FORBIDDEN', error: 'Ticket does not belong to current arbiter' },
+        '该票据归属其他管理员裁决，当前账号无权拒绝',
+        403,
+      );
+    }
+    const denyTargetAccessErr = checkAdminTicketTargets(c, engine, sessionUser, ticket.target_ids_json, true);
+    if (denyTargetAccessErr) return denyTargetAccessErr;
+    if (ticket.status !== 'PENDING') {
+      return respondError(
+        c,
+        { code: 'ERR_OPTIMISTIC_LOCK_CONFLICT', error: 'Ticket is no longer pending' },
+        '票据已被处理，无法重复拒绝',
+        409,
+      );
+    }
+    const updated = engine.controlDb.denyAccessTicketIfPending(ticketId);
+    if (!updated) {
+      return respondError(
+        c,
+        { code: 'ERR_OPTIMISTIC_LOCK_CONFLICT', error: 'Ticket already resolved concurrently' },
+        '票据已被其他端抢先处理',
+        409,
+      );
     }
     engine.auditStore.append({
       timestamp: engine.currentTime().toISOString(),
       actor_user_id: sessionUser.user_id,
       actor_client_id: 'admin-console',
       action: 'TICKET_DENIED',
-      target_ids: targetIds,
+      target_ids: parseTicketTargetIds(ticket.target_ids_json, ticketId),
       result: `DENIED:${ticketId}`,
     });
     return respondOrRedirect(

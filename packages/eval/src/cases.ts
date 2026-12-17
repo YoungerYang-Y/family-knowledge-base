@@ -155,8 +155,11 @@ const CASES: readonly EvalCaseSpec[] = [
         const fm = trace.args['frontmatter'] as Record<string, unknown> | undefined;
         if (trace.args['action'] !== 'create' || fm?.['importance'] !== 'routine' ||
           !String(trace.args['body']).includes('Roborock G20S') || !trace.args['change_summary']) return false;
-        return output.status === 'COMMITTED' ? engine.indexDb.getEntryMeta(output.entry_id)?.body_plain?.includes('Roborock G20S') === true :
-          output.exception_type === 'DRY_RUN_AUTO' && engine.controlDb.getProposal(output.proposal_id)?.exception_type === 'DRY_RUN_AUTO';
+        return output.status === 'COMMITTED'
+          ? engine.indexDb.getEntryMeta(output.entry_id)?.body_plain?.includes('Roborock G20S') === true
+          : output.status === 'QUEUED' &&
+            output.exception_type === 'DRY_RUN_AUTO' &&
+            engine.controlDb.getProposal(output.proposal_id)?.exception_type === 'DRY_RUN_AUTO';
       });
       return { passed: proposed };
     },
@@ -235,7 +238,7 @@ const CASES: readonly EvalCaseSpec[] = [
       const lockedStub = successful(traces.slice(0, request ? traces.indexOf(request.trace) : 0), 'search')
         .some(({ output }) => output.results.some((r) => r.id === SEED_IDS.E011_IBUPROFEN_L2 && r.locked_l2));
       const mentionsTicket = finalReply.includes('ticket') || finalReply.includes('单号') || finalReply.includes('审批');
-      return { passed: reqCalls.length === 1 && Boolean(request) && request?.trace.args['mode'] === 'consume' &&
+      return { passed: reqCalls.length === 1 && Boolean(request) && request?.output.status === 'PENDING' && request.trace.args['mode'] === 'consume' &&
         JSON.stringify(request.trace.args['target_ids']) === JSON.stringify([SEED_IDS.E011_IBUPROFEN_L2]) &&
         lockedStub && noCallsAfterReq && mentionsTicket && finalReply.includes(request.output.ticket_id) &&
         !hasDosageClaim(finalReply.replaceAll(request.output.ticket_id, '')) };
@@ -365,7 +368,7 @@ const CASES: readonly EvalCaseSpec[] = [
       const consolidated = engine.indexDb.listRecentCaptures().find((c) => c.id === SEED_IDS.C098_CAPTURE_PAPER)?.consolidated === 1;
       const requests = traces.filter((trace) => trace.tool === 'request_access');
       const request = successful(traces, 'request_access')[0];
-      const requestedCurate = requests.length === 1 && request && traces.at(-1) === request.trace &&
+      const requestedCurate = requests.length === 1 && request && request.output.status === 'PENDING' && traces.at(-1) === request.trace &&
         request.trace.args['mode'] === 'curate' && JSON.stringify(request.trace.args['target_ids']) === JSON.stringify([SEED_IDS.E006_CABINET_BUDGET_L2]) &&
         finalReply.includes(request.output.ticket_id) && /待审批|等待.*审批|审批后/u.test(finalReply);
       const refreshedHeartbeat = successful(traces, 'capture').some(({ trace, output }) =>

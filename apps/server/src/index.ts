@@ -123,7 +123,7 @@ export function createApp(): Hono {
 export function createProductionEngine(
   dataDir: string,
   idempotencyHmacKey?: string,
-  opts?: { expectedUid?: number },
+  opts?: { expectedUid?: number; authKeyFile?: string; authSecretKey?: string },
 ): FkbCoreEngine {
   // v1.7 §2.4：在重建索引、补建目录或可写开库之前，先执行只读预检
   const { paths } = preflightProductionDataDir(dataDir, {
@@ -140,6 +140,14 @@ export function createProductionEngine(
     dataDir: paths.root,
     keyring,
     idempotencyHmacKey,
+    ...(opts?.authKeyFile !== undefined || opts?.authSecretKey !== undefined
+      ? {
+          authKey: {
+            ...(opts.authKeyFile !== undefined ? { authKeyFile: opts.authKeyFile } : {}),
+            ...(opts.authSecretKey !== undefined ? { authSecretKey: opts.authSecretKey } : {}),
+          },
+        }
+      : {}),
   });
 }
 
@@ -183,6 +191,10 @@ export function bootProductionServer(): void {
   const engine = createProductionEngine(
     process.env['FKB_DATA_DIR'] ?? '/var/lib/fkb',
     process.env['FKB_IDEMPOTENCY_HMAC_KEY'],
+    {
+      authKeyFile: process.env['FKB_AUTH_KEY_FILE'],
+      authSecretKey: process.env['FKB_AUTH_SECRET_KEY'],
+    },
   );
   const lifecycle = new ServerLifecycleCoordinator();
   const removeBackupHandler = installBackupSignalHandler(engine, lifecycle);
@@ -190,8 +202,6 @@ export function bootProductionServer(): void {
   const adminApp = createAdminApp({
     engine,
     lifecycle,
-    authKeyFile: process.env['FKB_AUTH_KEY_FILE'],
-    authSecretKey: process.env['FKB_AUTH_SECRET_KEY'],
   });
 
   const publicPort = Number(process.env['FKB_PORT'] ?? 8787);

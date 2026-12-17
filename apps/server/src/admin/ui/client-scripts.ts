@@ -128,6 +128,10 @@ function getActiveTabName() {
   return activeBtn?.dataset.tab || 'overview';
 }
 function switchTab(name) {
+  if (name === 'proposals' && document.querySelector('.fkb-l2-deferred-preview')) {
+    window.location.assign('/?tab=proposals');
+    return;
+  }
   dismissBanner('flash-banner');
   document.querySelectorAll('#sidebar-nav button').forEach(b => {
     b.dataset.active = String(b.dataset.tab === name);
@@ -387,16 +391,22 @@ function applyCredPreset(preset) {
   const form = document.getElementById('new-cred-form');
   if (!form) return;
   const presets = {
-    daily: { client_id: 'c_admin_daily_new', label: 'Antigravity 日常', audiences: ['private', 'family', 'workspace'], ws: '', curate: 'false', rpm: 60, quota: 300 },
-    coding: { client_id: 'c_admin_coding', label: 'Codex 编码收窄', audiences: ['workspace'], ws: 'coding', curate: 'false', rpm: 60, quota: 300 },
-    member: { client_id: 'c_member_wb', label: '家庭成员 WorkBuddy', audiences: ['private', 'family'], ws: '', curate: 'false', rpm: 30, quota: 150 },
-    steward: { client_id: 'c_admin_steward', label: '云端管家 Muse', audiences: ['family', 'workspace'], ws: '', curate: 'true', rpm: 30, quota: 100 },
+    daily: { client_id: 'c_admin_daily_new', label: 'Antigravity 日常', audiences: ['private', 'family', 'workspace'], ws: '', curate: false, arbitrate: false, readL2: false, rpm: 60, quota: 300 },
+    coding: { client_id: 'c_admin_coding', label: 'Codex 编码收窄', audiences: ['workspace'], ws: 'coding', curate: false, arbitrate: false, readL2: false, rpm: 60, quota: 300 },
+    member: { client_id: 'c_member_wb', label: '家庭成员 WorkBuddy', audiences: ['private', 'family'], ws: '', curate: false, arbitrate: false, readL2: false, rpm: 30, quota: 150 },
+    steward: { client_id: 'c_admin_steward', label: '云端管家 Muse', audiences: ['family', 'workspace'], ws: '', curate: true, arbitrate: false, readL2: false, rpm: 30, quota: 100 },
+    arbiter: { client_id: 'c_admin_workbench', label: '主力大管家 Antigravity', audiences: ['private', 'family', 'workspace'], ws: '', curate: true, arbitrate: true, readL2: true, rpm: 60, quota: 300 },
   };
   const cfg = presets[preset];
   if (!cfg) return;
   form.querySelector('input[name="client_id"]').value = cfg.client_id;
   form.querySelector('input[name="label"]').value = cfg.label;
-  form.querySelector('select[name="can_curate"]').value = cfg.curate;
+  const curateCb = form.querySelector('input[type="checkbox"][name="can_curate"]');
+  if (curateCb) curateCb.checked = cfg.curate;
+  const arbCb = form.querySelector('input[type="checkbox"][name="can_arbitrate"]');
+  if (arbCb) arbCb.checked = cfg.arbitrate;
+  const l2Cb = form.querySelector('input[type="checkbox"][name="can_read_l2"]');
+  if (l2Cb) l2Cb.checked = cfg.readL2;
   form.querySelector('select[name="workspace_whitelist"]').value = cfg.ws;
   form.querySelector('input[name="rate_limit_rpm"]').value = String(cfg.rpm);
   form.querySelector('input[name="daily_write_quota"]').value = String(cfg.quota);

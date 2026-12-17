@@ -347,6 +347,21 @@ export async function seedSandboxFixture(
     now: opts?.now ?? (() => new Date('2026-12-14T10:00:00+08:00')),
   });
   engine.setDryRun(opts?.dryRun ?? false);
+  engine.controlDb.upsertUser({
+    user_id: 'u_admin',
+    display_name: 'Evan',
+    role: 'admin',
+    allowed_workspaces_json: JSON.stringify(['coding']),
+    l2_arbiter_user_id: 'u_admin',
+    status: 'ACTIVE',
+    created_at: '2026-01-01T00:00:00+08:00',
+    web_state: 'ACTIVE',
+    admin_password_hash: 'scrypt:seed',
+    totp_secret_enc: 'v16-totp:seed-cipher',
+    totp_binding_id: 'bind_u_admin_seed',
+    totp_confirmed_at: '2026-01-01T00:00:00+08:00',
+    mfa_ever_bound: 1,
+  });
 
   for (const item of SEED_ENTRIES) {
     if (item.frontmatter.sensitivity === 'L2') {

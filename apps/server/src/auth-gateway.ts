@@ -80,6 +80,8 @@ export function authenticateBearer(
         ? (JSON.parse(matchedCred.workspace_whitelist_json) as string[])
         : null,
       can_curate: matchedCred.can_curate === 1,
+      can_arbitrate: matchedCred.can_arbitrate === 1,
+      can_read_l2: matchedCred.can_read_l2 === 1,
     },
   };
 

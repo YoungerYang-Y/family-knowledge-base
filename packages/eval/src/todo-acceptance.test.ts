@@ -201,6 +201,12 @@ describe('FKB v1.5 Todo Management Acceptance Suite (AC1–AC8, AC11–AC13 Core
       l2_arbiter_user_id: 'u_admin',
       status: 'ACTIVE',
       created_at: '2026-01-01T00:00:00+08:00',
+      web_state: 'ACTIVE',
+      admin_password_hash: 'scrypt:seed',
+      totp_secret_enc: 'v16-totp:seed-cipher',
+      totp_binding_id: 'bind_u_admin_seed',
+      totp_confirmed_at: '2026-01-01T00:00:00+08:00',
+      mfa_ever_bound: 1,
     });
     engine.controlDb.upsertUser({
       user_id: 'u_member_01',

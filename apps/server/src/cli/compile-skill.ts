@@ -1,47 +1,90 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  compileCanonicalSkill,
+  parseSkillCapabilitiesBits,
+  resolveSkillVariantForClient,
+  type SkillCapabilities,
+  type SkillVariant,
+} from '@fkb/core';
 
-export type SkillVariant = 'daily' | 'steward';
+export {
+  compileCanonicalSkill,
+  parseSkillCapabilitiesBits,
+  resolveSkillVariantForClient,
+  type SkillCapabilities,
+  type SkillVariant,
+};
 
-const STEWARD_BLOCK_REGEX =
-  /\n*<!--\s*\[STEWARD_EXTENSION_BEGIN\][\s\S]*?<!--\s*\[STEWARD_EXTENSION_END\]\s*-->\n*/g;
-const STEWARD_MARKERS_REGEX =
-  /<!--\s*\[STEWARD_EXTENSION_(?:BEGIN|END)\][^>]*-->\n?/g;
+export function runCompileSkillCli(
+  argv: string[],
+  io: { stdout?: (s: string) => void } = {},
+): { variant: SkillVariant; capabilities?: SkillCapabilities; compiled: string; outputPath?: string } {
+  let variantRaw: string | undefined;
+  let capabilitiesBits: string | undefined;
+  let inputPath = resolve('ops/skill/SKILL.canonical.md');
+  let outputPath = '';
 
-/**
- * Compiles ops/skill/SKILL.canonical.md into either:
- * - `daily`: strips Steward Section 6 for regular/coding/member credentials
- * - `steward`: keeps Section 6 and strips HTML comment markers
- */
-export function compileCanonicalSkill(canonicalMarkdown: string, variant: SkillVariant): string {
-  if (variant === 'daily') {
-    return `${canonicalMarkdown.replace(STEWARD_BLOCK_REGEX, '\n').trim()}\n`;
+  const takeValue = (flag: string, idx: number): string => {
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`ERR_INVALID_ARGUMENT: missing value for ${flag}`);
+    }
+    return next;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--variant') {
+      variantRaw = takeValue(arg, i++);
+    } else if (arg === '--capabilities') {
+      capabilitiesBits = takeValue(arg, i++);
+    } else if (arg === '--in') {
+      inputPath = resolve(takeValue(arg, i++));
+    } else if (arg === '--out') {
+      outputPath = resolve(takeValue(arg, i++));
+    } else {
+      throw new Error(`ERR_INVALID_ARGUMENT: unknown argument "${arg}"`);
+    }
   }
-  return `${canonicalMarkdown.replace(STEWARD_MARKERS_REGEX, '').trim()}\n`;
+
+  let capabilities: SkillCapabilities | undefined;
+  if (capabilitiesBits !== undefined) {
+    capabilities = parseSkillCapabilitiesBits(capabilitiesBits);
+  }
+
+  let variant: SkillVariant;
+  if (variantRaw !== undefined) {
+    if (variantRaw !== 'daily' && variantRaw !== 'steward' && variantRaw !== 'arbiter') {
+      throw new Error(
+        `ERR_INVALID_ARGUMENT: unknown --variant "${variantRaw}" (expected daily | steward | arbiter)`,
+      );
+    }
+    variant = variantRaw;
+  } else if (capabilities) {
+    variant = resolveSkillVariantForClient(capabilities);
+  } else {
+    variant = 'daily';
+  }
+
+  const compiled = compileCanonicalSkill(readFileSync(inputPath, 'utf8'), variant, capabilities);
+  if (outputPath) {
+    writeFileSync(outputPath, compiled, 'utf8');
+  } else {
+    (io.stdout ?? ((s: string) => process.stdout.write(s)))(compiled);
+  }
+  return { variant, capabilities, compiled, ...(outputPath ? { outputPath } : {}) };
 }
 
 const isMainModule =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1]!)).href;
 
 if (isMainModule) {
-  const args = process.argv.slice(2);
-  let variant: SkillVariant = 'daily';
-  let inputPath = resolve('ops/skill/SKILL.canonical.md');
-  let outputPath = '';
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--variant' && (args[i + 1] === 'daily' || args[i + 1] === 'steward')) {
-      variant = args[++i] as SkillVariant;
-    } else if (args[i] === '--in' && args[i + 1]) {
-      inputPath = resolve(args[++i]!);
-    } else if (args[i] === '--out' && args[i + 1]) {
-      outputPath = resolve(args[++i]!);
-    }
-  }
-  const compiled = compileCanonicalSkill(readFileSync(inputPath, 'utf8'), variant);
-  if (outputPath) {
-    writeFileSync(outputPath, compiled, 'utf8');
-  } else {
-    process.stdout.write(compiled);
+  try {
+    runCompileSkillCli(process.argv.slice(2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
   }
 }

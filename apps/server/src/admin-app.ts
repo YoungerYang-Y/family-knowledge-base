@@ -23,7 +23,7 @@ import {
 } from './admin/pagination.js';
 import { registerAdminAuth, setNoStoreHeaders } from './admin/routes/auth.js';
 import { registerKnowledgeRoutes } from './admin/routes/knowledge.js';
-import { registerReviewRoutes, renderProposalPreview } from './admin/routes/review.js';
+import { registerReviewRoutes, renderProposalPreviewWithMeta } from './admin/routes/review.js';
 import { registerSystemRoutes } from './admin/routes/system.js';
 import { registerTodoRoutes } from './admin/routes/todos.js';
 import { collectDashboardStats, DashboardStatsCache, loadRecentAudits } from './admin/stats.js';
@@ -122,12 +122,23 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
       return false;
     };
 
+    const requestedTab = c.req.query('tab');
+    const activeTab = requestedTab && VALID_TABS.has(requestedTab) ? requestedTab : 'overview';
+
     const proposalsRaw = engine.controlDb.listPendingProposals().filter(canSeeProposal);
     const proposalPreviews = await Promise.all(
-      proposalsRaw.map((p) => renderProposalPreview(engine, p, viewerCtx, timelineCache)),
+      proposalsRaw.map((p) =>
+        renderProposalPreviewWithMeta(engine, p, viewerCtx, timelineCache, {
+          allowL2Decrypt: activeTab === 'proposals',
+        }),
+      ),
     );
     const proposals = proposalsRaw
-      .map((row, idx) => ({ row, previewHtml: proposalPreviews[idx] ?? '' }))
+      .map((row, idx) => ({
+        row,
+        previewHtml: proposalPreviews[idx]?.previewHtml ?? '',
+        requiresTotp: proposalPreviews[idx]?.requiresTotp ?? false,
+      }))
       .filter(({ row }) => canSeeProposal(row));
 
     const resolvedProposals = engine.controlDb
@@ -137,10 +148,65 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
 
     const pendingTickets = isMemberSession
       ? []
-      : engine.controlDb.listAccessTickets({ pending: true });
+      : engine.controlDb.listAccessTickets({ pending: true, arbiterUserId: sessionUser.user_id });
     const recentTickets = isMemberSession
       ? []
-      : engine.controlDb.listAccessTickets({ pending: false, limit: 200 });
+      : engine.controlDb.listAccessTickets({
+          pending: false,
+          limit: 200,
+          arbiterUserId: sessionUser.user_id,
+        });
+
+    const ticketTargetSummaries: Record<
+      string,
+      { stub_title: string; private_masked?: boolean; deleted?: boolean }
+    > = {};
+    if (!isMemberSession) {
+      const targetIdSet = new Set<string>();
+      for (const t of [...pendingTickets, ...recentTickets]) {
+        try {
+          const ids = JSON.parse(t.target_ids_json);
+          if (Array.isArray(ids)) {
+            for (const id of ids) targetIdSet.add(String(id));
+          }
+        } catch {
+          // ignore malformed target_ids_json
+        }
+      }
+      for (const id of targetIdSet) {
+        const meta = engine.indexDb.getEntryMeta(id);
+        if (!meta) continue;
+        if (meta.stage === 'deleted') {
+          ticketTargetSummaries[id] = { stub_title: '[已删除条目]', deleted: true };
+          continue;
+        }
+        if (meta.audience === 'private' && meta.owner_id !== sessionUser.user_id) {
+          ticketTargetSummaries[id] = { stub_title: '[成员私有 L2 条目]', private_masked: true };
+          continue;
+        }
+        const metaSpace = {
+          audience: meta.audience as 'private' | 'family' | 'workspace',
+          owner_id: meta.owner_id,
+          domain: meta.domain,
+        };
+        if (
+          !canAccessSpace(viewerCtx, {
+            audience: metaSpace.audience,
+            owner_id: metaSpace.owner_id ?? undefined,
+            domain: metaSpace.domain,
+          }) ||
+          !engine.canUserArbitrateSpace(sessionUser, metaSpace)
+        ) {
+          ticketTargetSummaries[id] = { stub_title: '[无权访问工作区条目]', private_masked: true };
+          continue;
+        }
+        ticketTargetSummaries[id] = { stub_title: meta.stub_title };
+      }
+    }
+
+    const brokenArbiterBindings = isMemberSession
+      ? undefined
+      : engine.controlDb.auth.listBrokenArbiterBindings();
 
     const rawQuery = c.req.query();
     const entryFilters = parseEntryFilterQuery(rawQuery);
@@ -167,9 +233,6 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
     const users = isMemberSession ? [] : engine.controlDb.listUsers();
     const credentials = isMemberSession ? [] : engine.controlDb.listClientCredentials();
     const recentBatches = isMemberSession ? [] : engine.controlDb.listActiveBatchSummaries(200);
-
-    const requestedTab = c.req.query('tab');
-    const activeTab = requestedTab && VALID_TABS.has(requestedTab) ? requestedTab : 'overview';
 
     const ym = engine.currentTime().toISOString().slice(0, 7);
     const stats = collectDashboardStats(engine, visibleEntries, visibleCaptures, ym, {
@@ -227,6 +290,8 @@ export function createAdminApp(opts: AdminAppOptions): Hono {
         resolvedProposals,
         pendingTickets,
         recentTickets,
+        ticketTargetSummaries,
+        brokenArbiterBindings,
         captures: capturesPage.items,
         capturesPageMeta: capturesPage.meta,
         captureFilters,

@@ -72,19 +72,46 @@ export function runAdminAuthCli(
   let authSecretKey: string | undefined;
   let ttlHours: number | undefined;
   let ttlMinutes: number | undefined;
+  let canCurateRaw: string | undefined;
+  let canArbitrateRaw: string | undefined;
+  let canReadL2Raw: string | undefined;
+
+  const takeFlagValue = (flag: string, idx: number): string => {
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`ERR_INVALID_ARGUMENT: missing value for ${flag}`);
+    }
+    return next;
+  };
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--data-dir' && argv[i + 1]) dataDir = argv[++i]!;
-    else if (arg === '--user-id' && argv[i + 1]) userId = argv[++i]!;
-    else if (arg === '--display-name' && argv[i + 1]) displayName = argv[++i]!;
-    else if (arg === '--client-id' && argv[i + 1]) clientId = argv[++i]!;
-    else if ((arg === '--out' || arg === '--out-file' || arg === '--delivery-file') && argv[i + 1]) {
-      outFile = argv[++i]!;
-    } else if (arg === '--auth-key-file' && argv[i + 1]) authKeyFile = argv[++i]!;
-    else if (arg === '--auth-secret-key' && argv[i + 1]) authSecretKey = argv[++i]!;
-    else if (arg === '--ttl-hours' && argv[i + 1]) ttlHours = Number(argv[++i]!);
-    else if (arg === '--ttl-minutes' && argv[i + 1]) ttlMinutes = Number(argv[++i]!);
+    if (arg === '--data-dir') dataDir = takeFlagValue(arg, i++);
+    else if (arg === '--user-id') userId = takeFlagValue(arg, i++);
+    else if (arg === '--display-name') displayName = takeFlagValue(arg, i++);
+    else if (arg === '--client-id') clientId = takeFlagValue(arg, i++);
+    else if (arg === '--out' || arg === '--out-file' || arg === '--delivery-file') {
+      outFile = takeFlagValue(arg, i++);
+    } else if (arg === '--auth-key-file') authKeyFile = takeFlagValue(arg, i++);
+    else if (arg === '--auth-secret-key') authSecretKey = takeFlagValue(arg, i++);
+    else if (arg === '--ttl-hours') {
+      const val = Number(takeFlagValue(arg, i++));
+      if (!Number.isFinite(val) || val <= 0) {
+        throw new Error('ERR_INVALID_ARGUMENT: --ttl-hours must be a positive number');
+      }
+      ttlHours = val;
+    } else if (arg === '--ttl-minutes') {
+      const val = Number(takeFlagValue(arg, i++));
+      if (!Number.isFinite(val) || val <= 0) {
+        throw new Error('ERR_INVALID_ARGUMENT: --ttl-minutes must be a positive number');
+      }
+      ttlMinutes = val;
+    } else if (arg === '--can-curate') canCurateRaw = takeFlagValue(arg, i++);
+    else if (arg === '--can-arbitrate') canArbitrateRaw = takeFlagValue(arg, i++);
+    else if (arg === '--can-read-l2') canReadL2Raw = takeFlagValue(arg, i++);
+    else {
+      throw new Error(`ERR_INVALID_ARGUMENT: unexpected argument "${String(arg)}"`);
+    }
   }
 
   if (subcommand === 'generate-auth-key') {
@@ -314,9 +341,83 @@ export function runAdminAuthCli(
         return full;
       }
 
+      case 'list-credentials': {
+        const usersById = new Map(controlDb.listUsers().map((u) => [u.user_id, u]));
+        const allCreds = controlDb.listClientCredentials();
+        const filtered = userId ? allCreds.filter((c) => c.user_id === userId) : allCreds;
+        const credentials = filtered.map((c) => {
+          const owner = usersById.get(c.user_id);
+          return {
+            client_id: c.client_id,
+            user_id: c.user_id,
+            user_role: owner?.role ?? null,
+            label: c.label,
+            allowed_audiences: JSON.parse(c.allowed_audiences_json) as string[],
+            workspace_whitelist: c.workspace_whitelist_json
+              ? (JSON.parse(c.workspace_whitelist_json) as string[])
+              : null,
+            can_curate: c.can_curate === 1,
+            can_arbitrate: c.can_arbitrate === 1,
+            can_read_l2: c.can_read_l2 === 1,
+            rate_limit_rpm: c.rate_limit_rpm,
+            daily_write_quota: c.daily_write_quota,
+            status: c.revoked_at ? 'REVOKED' : 'ACTIVE',
+            revoked_at: c.revoked_at,
+            created_at: c.created_at,
+          };
+        });
+        const summary = { credentials };
+        stdout(JSON.stringify(summary));
+        return summary;
+      }
+
+      case 'set-credential-perms': {
+        if (!clientId) {
+          throw new Error(
+            'Usage: fkb-admin-auth set-credential-perms --client-id <id> [--can-curate 0|1] [--can-arbitrate 0|1] [--can-read-l2 0|1]',
+          );
+        }
+        const parseBit = (flag: string, raw: string | undefined): boolean | undefined => {
+          if (raw === undefined) return undefined;
+          if (raw === '1') return true;
+          if (raw === '0') return false;
+          throw new Error(`ERR_INVALID_ARGUMENT: ${flag} must be 0 or 1, got "${raw}"`);
+        };
+        const canCurate = parseBit('--can-curate', canCurateRaw);
+        const canArbitrate = parseBit('--can-arbitrate', canArbitrateRaw);
+        const canReadL2 = parseBit('--can-read-l2', canReadL2Raw);
+        if (canCurate === undefined && canArbitrate === undefined && canReadL2 === undefined) {
+          throw new Error(
+            'ERR_INVALID_ARGUMENT: specify at least one of --can-curate, --can-arbitrate, --can-read-l2',
+          );
+        }
+        const updated = controlDb.updateClientCredentialPermissions(clientId, {
+          ...(canCurate !== undefined ? { can_curate: canCurate } : {}),
+          ...(canArbitrate !== undefined ? { can_arbitrate: canArbitrate } : {}),
+          ...(canReadL2 !== undefined ? { can_read_l2: canReadL2 } : {}),
+        });
+        auditStore.append({
+          timestamp: nowIso,
+          actor_user_id: 'cli',
+          actor_client_id: 'cli:admin-auth',
+          action: 'CREDENTIAL_PERMISSIONS_UPDATED',
+          target_ids: [clientId],
+          result: `OK:curate=${updated.can_curate}:arbitrate=${updated.can_arbitrate}:read_l2=${updated.can_read_l2}`,
+        });
+        const summary = {
+          status: 'UPDATED',
+          client_id: updated.client_id,
+          can_curate: updated.can_curate === 1,
+          can_arbitrate: updated.can_arbitrate === 1,
+          can_read_l2: updated.can_read_l2 === 1,
+        };
+        stdout(JSON.stringify(summary));
+        return summary;
+      }
+
       default:
         throw new Error(
-          'Usage: fkb-admin-auth <generate-auth-key|issue-activation|issue-reset|issue-emergency-code|bootstrap-admin|migrate|dr-prepare|dr-allow-reconfirm|revoke-credential|rotate-credential> [options]',
+          'Usage: fkb-admin-auth <generate-auth-key|issue-activation|issue-reset|issue-emergency-code|bootstrap-admin|migrate|dr-prepare|dr-allow-reconfirm|revoke-credential|rotate-credential|list-credentials|set-credential-perms> [options]',
         );
     }
   } finally {

@@ -130,7 +130,7 @@ export function renderGovernanceTab(
                           <td class="px-4 py-3 text-ink tabular-nums">${b.cnt}</td>
                           <td class="px-4 py-3 font-mono text-ink-muted whitespace-nowrap tabular-nums">${escapeHtml(formatShortTime(b.last_at))}</td>
                           <td class="px-5 py-3 text-right">
-                            <form method="post" action="/batches/${encodeURIComponent(b.batch_id)}/rollback?tab=governance" onsubmit="return confirm('确认逆序回滚批次 ${escapeHtml(b.batch_id)}？')">
+                            <form method="post" action="/batches/${encodeURIComponent(b.batch_id)}/rollback?tab=governance" data-confirm="确认逆序回滚批次 ${escapeHtml(b.batch_id)}？" onsubmit="return confirm(this.dataset.confirm)">
                               <button type="submit" class="${BTN_SOFT_DANGER} h-7 px-2.5 py-0 text-xs">整批回滚</button>
                             </form>
                           </td>

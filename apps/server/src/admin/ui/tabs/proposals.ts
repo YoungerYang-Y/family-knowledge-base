@@ -6,6 +6,7 @@ import {
   CARD,
   exceptionLabel,
   ICON,
+  INPUT_SM,
   PILL,
   renderClientBadge,
   renderEmptyState,
@@ -79,7 +80,7 @@ export function renderProposalsTab(
         ? renderEmptyState('当前没有待裁决提案', '所有入库队列已清空。', ICON.inbox)
         : `<div id="proposals-list" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
             ${vm.proposals
-              .map(({ row: p, previewHtml }) => {
+              .map(({ row: p, previewHtml, requiresTotp }) => {
                 const badge = exceptionLabel(p.exception_type);
                 return `<article class="proposal-card ${CARD} fkb-card-hover ${exceptionAccentCls(p.exception_type)} p-5" data-ex="${escapeHtml(p.exception_type)}">
                   <div class="flex flex-wrap items-center justify-between gap-2">
@@ -110,11 +111,16 @@ export function renderProposalsTab(
                     <div class="mt-2">${previewHtml}</div>
                   </details>
                   <div class="mt-4 flex items-center justify-end gap-2 border-t border-line-subtle pt-3.5">
-                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/reject?tab=proposals" onsubmit="return confirm('确认拒绝并清理该提案？')">
+                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/reject?tab=proposals" data-confirm="确认拒绝并清理该提案？" onsubmit="return confirm(this.dataset.confirm)">
                       <button type="submit" class="${BTN_SOFT_DANGER} h-8 px-3 py-0 text-xs">拒绝</button>
                     </form>
-                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/approve?tab=proposals">
-                      <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-3.5 py-0 text-xs">同意入库</button>
+                    <form method="post" action="/proposals/${encodeURIComponent(p.proposal_id)}/approve?tab=proposals" class="inline-flex flex-wrap items-center gap-2">
+                      ${
+                        requiresTotp
+                          ? `<input name="totp" placeholder="个人 6 位动态码" inputmode="numeric" maxlength="6" required title="模式 B：批准既有 L2 档案作废或合并须提交本人 6 位个人 TOTP 动态码" class="${INPUT_SM} w-32 font-mono" />`
+                          : ''
+                      }
+                      <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-3.5 py-0 text-xs">${requiresTotp ? '验码同意入库' : '同意入库'}</button>
                     </form>
                   </div>
                 </article>`;

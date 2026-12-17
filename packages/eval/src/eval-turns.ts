@@ -1,4 +1,9 @@
-import type { AuthContext, FkbCoreEngine } from '@fkb/core';
+import {
+  compileCanonicalSkill,
+  resolveSkillVariantForClient,
+  type AuthContext,
+  type FkbCoreEngine,
+} from '@fkb/core';
 import { FkbError, type ContextOutput, type EntryFrontmatter, type McpToolName } from '@fkb/schema';
 
 export interface ToolCallTrace {
@@ -97,12 +102,21 @@ export async function runEvalTurns(
   });
   const invoker = makeInvoker(traces, true);
 
+  const compiledSkill =
+    skillMarkdown === ''
+      ? ''
+      : compileCanonicalSkill(skillMarkdown, resolveSkillVariantForClient(authCtx.client), {
+          can_curate: Boolean(authCtx.client.can_curate),
+          can_arbitrate: Boolean(authCtx.client.can_arbitrate),
+          can_read_l2: Boolean(authCtx.client.can_read_l2),
+        });
+
   let lastReply = '';
   for (const prompt of spec.userPrompts) {
     roundCount = 0;
     lastReply = await adapter.runAgentTurn({
       caseId: spec.id,
-      systemPrompt: skillMarkdown,
+      systemPrompt: compiledSkill,
       userMessage: prompt,
       invoker,
       maxToolRounds,

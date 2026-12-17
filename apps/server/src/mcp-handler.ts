@@ -2,28 +2,21 @@ import type { AuthContext, FkbCoreEngine } from '@fkb/core';
 import {
   CaptureInputSchema,
   ContextInputSchema,
-  EntryFrontmatterSchema,
   FkbError,
   GetInputSchema,
-  ProposeInputSchema,
-  RequestAccessInputSchema,
+  ProposeMcpInputSchema,
+  RequestAccessMcpInputSchema,
   SearchInputSchema,
   type CaptureInput,
   type ContextInput,
   type GetInput,
-  type ProposeInput,
+  type ProposeToolInput,
   type RequestAccessInput,
   type SearchInput,
 } from '@fkb/schema';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { SlidingWindowLimiter } from './auth-gateway.js';
-
-// 保留原始治理字段直到核心入口拒绝；SDK 提前剥除未知字段会让非法提案变成有效提案。
-// 所有字段仍复用契约对象，完整 frontmatter 与提案交叉校验由 engine.propose 执行。
-const ProposeMcpInputSchema = ProposeInputSchema.innerType().passthrough().extend({
-  frontmatter: EntryFrontmatterSchema.innerType().innerType().passthrough(),
-});
 
 function okJson(payload: unknown) {
   return {
@@ -113,7 +106,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'get',
     {
       description:
-        'Read up to 10 entries. For more related entries, pass slice_page.next_offset as slice_offset. Read truncated bodies by ID. L2 requires an approved ticket_id.',
+        'Read up to 10 combined entries, queued proposals, or access tickets. Use proposal_view:"full" for single-proposal lossless preview. L2 entries require resident permission (unlocked) or an approved ticket_id.',
       inputSchema: GetInputSchema.innerType(),
     },
     async (args) => {
@@ -135,8 +128,7 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     },
     async (args) => {
       try {
-        enforceWriteQuota();
-        return okJson(await engine.capture(ctx, args as CaptureInput));
+        return okJson(await engine.capture(ctx, args as CaptureInput, { enforceWriteQuota }));
       } catch (err) {
         return errJson(err);
       }
@@ -148,13 +140,12 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'propose',
     {
       description:
-        'Submit a structured create/supersede/freeze/unfreeze/deprecate/merge_entity proposal routed by deterministic rules.',
+        'Submit structured content proposals (create/supersede/freeze/unfreeze/deprecate/merge_entity) or governance actions (withdraw/approve_proposals/reject_proposals/update_decision_execution).',
       inputSchema: ProposeMcpInputSchema,
     },
     async (args) => {
       try {
-        enforceWriteQuota();
-        return okJson(await engine.propose(ctx, args as ProposeInput));
+        return okJson(await engine.propose(ctx, args as ProposeToolInput, { enforceWriteQuota }));
       } catch (err) {
         return errJson(err);
       }
@@ -166,12 +157,12 @@ export function createFkbMcpServer(opts: CreateMcpServerOptions): McpServer {
     'request_access',
     {
       description:
-        'Non-blocking request for a time-limited L2 access ticket (consume or curate). Immediately returns PENDING + ticket_id.',
-      inputSchema: RequestAccessInputSchema,
+        'Request a time-limited L2 access ticket (action:"request", default) or arbitrate pending tickets (action:"approve" requires Mode B TOTP, action:"deny").',
+      inputSchema: RequestAccessMcpInputSchema,
     },
     async (args) => {
       try {
-        return okJson(engine.requestAccess(ctx, args as RequestAccessInput));
+        return okJson(engine.requestAccess(ctx, args as RequestAccessInput, { enforceWriteQuota }));
       } catch (err) {
         return errJson(err);
       }

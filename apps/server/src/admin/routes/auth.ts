@@ -30,7 +30,10 @@ export function registerAdminAuth(
     resolveVerifiedClientIp?: (c: Context) => string | null | undefined;
   } = {},
 ): AdminAuthTools {
-  const authKey = createAuthKeyResolver(engine.controlDb, opts);
+  const authKey =
+    opts.authSecretKey !== undefined || opts.authKeyFile !== undefined
+      ? createAuthKeyResolver(engine.controlDb, opts)
+      : engine.authKeyResolver;
   const flashStore = new OneTimeSecretFlashStore();
   const getVerifiedNonLoopbackIp = (c: Context): string | null =>
     extractVerifiedNonLoopbackIp(c, opts.resolveVerifiedClientIp);

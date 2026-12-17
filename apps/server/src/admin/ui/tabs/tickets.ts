@@ -65,6 +65,13 @@ export function renderTicketsTab(
                 const targetIds = parseJsonArray(t.target_ids_json);
                 const targetChips = targetIds
                   .map((id) => {
+                    const summary = vm.ticketTargetSummaries?.[id];
+                    if (summary) {
+                      const cls = summary.private_masked
+                        ? 'inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-xs font-medium text-ink-secondary'
+                        : 'inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-xs font-medium text-ink';
+                      return `<span class="${cls}">${escapeHtml(summary.stub_title)} <span class="font-mono text-[11px] text-ink-muted">${escapeHtml(shortId(id))}</span></span>`;
+                    }
                     const title = entryTitleById.get(id);
                     return title
                       ? `<span class="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-xs font-medium text-ink">${escapeHtml(title)} <span class="font-mono text-[11px] text-ink-muted">${escapeHtml(shortId(id))}</span></span>`
@@ -88,11 +95,11 @@ export function renderTicketsTab(
                     <form method="post" action="/tickets/${encodeURIComponent(t.ticket_id)}/approve?tab=tickets" class="flex flex-wrap items-center gap-2">
                       <input name="totp" placeholder="新个人 6 位动态码" inputmode="numeric" maxlength="6" required title="须提交新的个人 TOTP 动态码，刚登录用过的动态码请等待下一枚" class="${INPUT_SM} w-36 font-mono" />
                       <label class="inline-flex items-center gap-1 text-xs text-ink-secondary">
-                        <input name="ttl_minutes" type="number" min="1" max="120" value="15" class="${INPUT_SM} w-16 text-center tabular-nums" />
+                        <input name="ttl_minutes" type="number" min="1" max="1440" value="15" class="${INPUT_SM} w-16 text-center tabular-nums" />
                         <span>分钟</span>
                       </label>
                       <label class="inline-flex items-center gap-1 text-xs text-ink-secondary">
-                        <input name="max_reads" type="number" min="1" max="20" value="3" class="${INPUT_SM} w-14 text-center tabular-nums" />
+                        <input name="max_reads" type="number" min="1" max="50" value="3" class="${INPUT_SM} w-14 text-center tabular-nums" />
                         <span>次</span>
                       </label>
                       <button type="submit" class="${BTN_SOFT_SUCCESS} h-8 px-3 py-0 text-xs">批准放行</button>

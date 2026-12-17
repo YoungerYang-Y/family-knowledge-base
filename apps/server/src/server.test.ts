@@ -125,8 +125,11 @@ describe('@fkb/server Step 3 integration', () => {
     expect(listJson.result.tools.map((t) => t.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
     const schemas = Object.fromEntries(listJson.result.tools.map((tool) => [tool.name, tool.inputSchema]));
     expect(schemas.context?.properties).toHaveProperty('domain');
+    expect(schemas.context?.properties).toHaveProperty('include_approval_queue');
     expect(schemas.capture?.required).toEqual(expect.arrayContaining(['content', 'domain', 'idempotency_key']));
-    expect(schemas.request_access?.required).toEqual(expect.arrayContaining(['mode', 'target_ids', 'intent', 'idempotency_key']));
+    expect(schemas.request_access?.required).toEqual(['idempotency_key']);
+    expect(schemas.request_access?.properties).toHaveProperty('action');
+    expect(schemas.request_access?.properties).toHaveProperty('ticket_ids');
     expect(schemas.search?.required).toContain('query');
     expect(schemas.search?.properties.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 20, default: 10 });
     expect(schemas.search?.properties).toMatchObject({
@@ -139,13 +142,16 @@ describe('@fkb/server Step 3 integration', () => {
       due_after: { type: 'string' },
       due_before: { type: 'string' },
     });
-    expect(schemas.get?.required).toContain('ids');
+    expect(schemas.get?.required ?? []).toEqual([]);
     expect(schemas.get?.properties.ids).toMatchObject({ type: 'array', minItems: 1, maxItems: 10 });
+    expect(schemas.get?.properties.proposal_ids).toMatchObject({ type: 'array', minItems: 1, maxItems: 10 });
+    expect(schemas.get?.properties.ticket_ids).toMatchObject({ type: 'array', minItems: 1, maxItems: 10 });
     expect(schemas.get?.properties.revisions).toMatchObject({
       type: 'array',
       items: { type: 'object', required: ['entry_id', 'version', 'content_hash'] },
     });
-    expect(schemas.propose?.required).toEqual(expect.arrayContaining(['action', 'frontmatter', 'body', 'change_summary', 'idempotency_key']));
+    expect(schemas.propose?.required).toEqual(expect.arrayContaining(['action', 'idempotency_key']));
+    expect(schemas.propose?.required).toHaveLength(2);
     expect(schemas.propose?.properties.frontmatter).toMatchObject({
       type: 'object',
       properties: { id: { type: 'string' }, source: { type: 'object' }, tags: { type: 'array' } },
@@ -559,7 +565,10 @@ describe('@fkb/server Step 3 integration', () => {
     });
     const authedDash = await adminApp.request('/', { headers: { Cookie: adminCookie } });
     expect(authedDash.status).toBe(200);
-    expect(await authedDash.text()).toContain('装修三期预算 32000 元预览测试');
+    expect(await authedDash.text()).not.toContain('装修三期预算 32000 元预览测试');
+    const proposalsDash = await adminApp.request('/?tab=proposals', { headers: { Cookie: adminCookie } });
+    expect(proposalsDash.status).toBe(200);
+    expect(await proposalsDash.text()).toContain('装修三期预算 32000 元预览测试');
   });
 
   it('runPatrolOnce triggers steward-offline, queue-backlog, and L3-pointer-expiring alerts', async () => {

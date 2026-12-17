@@ -43,6 +43,21 @@ beforeEach(async () => {
   engine = new FkbCoreEngine({ dataDir: dir, keyring, now: () => new Date(now) });
   engine.setDryRun(false);
   adminAuth = await createAuthenticatedTestAdmin(engine);
+  engine.controlDb.upsertUser({
+    user_id: 'ops',
+    display_name: 'Ops Admin',
+    role: 'admin',
+    allowed_workspaces_json: JSON.stringify(['home', 'work']),
+    l2_arbiter_user_id: 'ops',
+    status: 'ACTIVE',
+    created_at: now,
+    web_state: 'ACTIVE',
+    admin_password_hash: 'scrypt:seed',
+    totp_secret_enc: 'v16-totp:seed-cipher',
+    totp_binding_id: 'bind_ops_seed',
+    totp_confirmed_at: now,
+    mfa_ever_bound: 1,
+  });
 });
 afterEach(() => {
   engine.close();
@@ -171,7 +186,7 @@ it('解密失败仍扣一次，重复使用被拒绝', async () => {
   });
   engine.approveTicket(ticket_id, 15, 1);
   const read = () => engine.get(ctx, { ids: [target.id], ticket_id });
-  await expect(read()).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(read()).rejects.toMatchObject({ code: 'ERR_STORAGE_FAILURE' });
   await expect(read()).rejects.toMatchObject({ code: 'ERR_TICKET_SCOPE_VIOLATION' });
   expect(engine.controlDb.getAccessTicket(ticket_id)?.used_reads).toBe(1);
   expect(engine.auditStore.verifyMonthChain('2026-12')).toMatchObject({ valid: true, count: 4 });
