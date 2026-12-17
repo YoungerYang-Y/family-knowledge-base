@@ -13,7 +13,7 @@ import {
   type EntryMetaRow,
   type IndexDatabase,
 } from '@fkb/storage';
-import { rowToFrontmatterFromIndex } from './archive.js';
+import { rowToFrontmatterFromIndex } from './frontmatter-mapper.js';
 import { canAccessSpace, type AuthContext } from './authz.js';
 
 export interface CrossIdCutInfo {

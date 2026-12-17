@@ -11,6 +11,7 @@ import {
 import type { ControlDatabase, EntryMetaRow, IndexDatabase, UserRow } from '@fkb/storage';
 import { canAccessSpace, parseJsonStringArray, type AuthContext } from './authz.js';
 import { getCachedEntryMeta, getEffectiveVersionAt, type TimelineCache } from './temporal.js';
+import { wrapAuthoredData } from './untrusted.js';
 
 export const TODO_FREEZE_MIN_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 export const TODO_DUE_SOON_WINDOW_MS = 72 * 60 * 60 * 1000;
@@ -469,4 +470,33 @@ export function validateAndNormalizeTodoSnapshot(opts: {
   };
 
   return { normalizedExt, normalizedFrontmatter };
+}
+
+/** 读路径待办 frontmatter 投影：过滤不可见主项目并包裹跨成员 blocked_reason。 */
+export function projectTodoFrontmatterForRead(
+  indexDb: IndexDatabase,
+  fm: EntryFrontmatter,
+  ctx: AuthContext,
+  asOfMs: number,
+  timelineCache: TimelineCache,
+): EntryFrontmatter {
+  if (fm.type !== 'todo' || !fm.ext) return fm;
+  const ext: Record<string, unknown> = { ...fm.ext };
+  if (fm.sensitivity === 'L1' && typeof ext['project_id'] === 'string') {
+    const visibleProj = resolveVisibleActiveTodoProject(
+      indexDb,
+      ctx,
+      ext['project_id'],
+      { audience: fm.audience, owner_id: fm.owner_id ?? null, domain: fm.domain },
+      asOfMs,
+      timelineCache,
+    );
+    if (!visibleProj) {
+      delete ext['project_id'];
+    }
+  }
+  if (typeof ext['blocked_reason'] === 'string' && ext['blocked_reason'].length > 0) {
+    ext['blocked_reason'] = wrapAuthoredData(ctx.user.user_id, fm, ext['blocked_reason'], 160);
+  }
+  return { ...fm, ext };
 }

@@ -1,4 +1,3 @@
-import type { VaultKeyring } from '@fkb/crypto';
 import {
   FkbError,
   GetInputSchema,
@@ -9,15 +8,25 @@ import {
 } from '@fkb/schema';
 import {
   computeEntryContentHash,
-  type AuditStreamStore,
-  type ControlDatabase,
   type EntryMetaRow,
-  type IndexDatabase,
   type SealedArchivedL2Payload,
-  type VaultL2Store,
 } from '@fkb/storage';
-import { rowToFrontmatterFromIndex } from './archive.js';
-import { canAccessSpace, type AuthContext } from './authz.js';
+import {
+  assertNotManagementRestricted,
+  canAccessRowSpace,
+  canAccessSpace,
+  canResidentReadL2Space,
+  type AuthContext,
+} from './authz.js';
+import { buildCanonicalEntityAliasMap } from './entity-merge.js';
+import { rowToFrontmatterFromIndex } from './frontmatter-mapper.js';
+import {
+  executeHistoricalRevisionsGet,
+  validateTicketForTargets,
+  type GetReaderStores,
+} from './get-history-and-tickets.js';
+import { readProposalsForGet } from './governance-proposal-preview.js';
+import { readTicketsForGet } from './governance-queue-reader.js';
 import { evaluateObservationAtRead } from './observations.js';
 import { completeEntitySlice, describeSlicePage, planEntitySlice } from './slice.js';
 import {
@@ -27,105 +36,14 @@ import {
   getEffectiveVersionAt,
   preloadTimelineForRows,
   resolveEntryTimeline,
-  type TimelineCache,
 } from './temporal.js';
-import { resolveVisibleActiveTodoProject } from './todo-governance.js';
+import { projectTodoFrontmatterForRead } from './todo-governance.js';
 import { wrapAuthoredData } from './untrusted.js';
 import { parseSchemaOrThrow } from './validation.js';
 
-export interface GetReaderStores {
-  controlDb: ControlDatabase;
-  indexDb: IndexDatabase;
-  vaultStore: VaultL2Store;
-  auditStore: AuditStreamStore;
-  keyring: VaultKeyring;
-}
+export { projectTodoFrontmatterForRead, validateTicketForTargets, type GetReaderStores };
 
-/** 校验 L2 票据的状态、归属、模式、有效期、目标白名单及剩余读取次数，越权时整单拒绝并记审计（INV-06）。 */
-export function validateTicketForTargets(
-  stores: Pick<GetReaderStores, 'controlDb' | 'auditStore' | 'keyring'>,
-  ctx: AuthContext,
-  ticketId: string,
-  requiredL2Ids: string[],
-  nowIso: string,
-  requiredMode?: 'curate' | 'consume',
-  reserveRead = false,
-): void {
-  const ticket = stores.controlDb.getAccessTicket(ticketId);
-
-  const rejectAndAudit = (reason: string): never => {
-    stores.auditStore.append({
-      timestamp: nowIso,
-      actor_user_id: ctx.user.user_id,
-      actor_client_id: ctx.client.client_id,
-      action: 'TICKET_SCOPE_VIOLATION',
-      target_ids: requiredL2Ids,
-      result: `DENIED:${reason}`,
-    });
-    throw new FkbError('ERR_TICKET_SCOPE_VIOLATION', reason);
-  };
-
-  if (!ticket) return rejectAndAudit('ticket_not_found');
-  if (ticket.client_id !== ctx.client.client_id || ticket.user_id !== ctx.user.user_id) {
-    rejectAndAudit('ticket_client_mismatch');
-  }
-  if (requiredMode && ticket.mode !== requiredMode) {
-    rejectAndAudit('ticket_mode_mismatch');
-  }
-  if (ticket.status !== 'APPROVED') {
-    rejectAndAudit(`ticket_status_${ticket.status}`);
-  }
-  if (!ticket.expires_at || !(Date.parse(ticket.expires_at) > Date.parse(nowIso))) {
-    stores.controlDb.markAccessTicketExpired(ticketId);
-    rejectAndAudit('ticket_expired');
-  }
-  if (ticket.used_reads >= ticket.max_reads) {
-    rejectAndAudit('ticket_reads_exhausted');
-  }
-
-  const allowedIds = new Set(JSON.parse(ticket.target_ids_json) as string[]);
-  for (const id of requiredL2Ids) {
-    if (!allowedIds.has(id)) {
-      rejectAndAudit(`unauthorized_target_id:${id}`);
-    }
-  }
-  if (reserveRead) {
-    if (!stores.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
-    if (!stores.controlDb.consumeAccessTicketRead(ticketId, nowIso)) {
-      rejectAndAudit('ticket_reads_exhausted');
-    }
-  }
-}
-
-function projectTodoFrontmatterForRead(
-  indexDb: IndexDatabase,
-  fm: EntryFrontmatter,
-  ctx: AuthContext,
-  asOfMs: number,
-  timelineCache: TimelineCache,
-): EntryFrontmatter {
-  if (fm.type !== 'todo' || !fm.ext) return fm;
-  const ext: Record<string, unknown> = { ...fm.ext };
-  if (fm.sensitivity === 'L1' && typeof ext['project_id'] === 'string') {
-    const visibleProj = resolveVisibleActiveTodoProject(
-      indexDb,
-      ctx,
-      ext['project_id'],
-      { audience: fm.audience, owner_id: fm.owner_id ?? null, domain: fm.domain },
-      asOfMs,
-      timelineCache,
-    );
-    if (!visibleProj) {
-      delete ext['project_id'];
-    }
-  }
-  if (typeof ext['blocked_reason'] === 'string' && ext['blocked_reason'].length > 0) {
-    ext['blocked_reason'] = wrapAuthoredData(ctx.user.user_id, fm, ext['blocked_reason'], 160);
-  }
-  return { ...fm, ext };
-}
-
-/** 执行 `get` 工具读取（支持 L1 精确历史修订校验、L2 票据整单解密与实体切片分页投影）。 */
+/** 执行 `get` 工具读取（支持 L1 精确历史修订、常驻/票据 L2 解密、实体合并切片、提案 Diff 与票据详情）。 */
 export async function executeGetEntries(
   stores: GetReaderStores,
   ctx: AuthContext,
@@ -136,114 +54,30 @@ export async function executeGetEntries(
   const nowIso = nowDate.toISOString();
   const asOfMs = nowDate.getTime();
   const timelineCache = createTimelineCache(stores.indexDb, false);
+  const userRow = stores.controlDb.getUser(ctx.user.user_id);
 
   // Exact Historical L1 Read branch (`revisions` provided — M06)
   if (input.revisions !== undefined) {
-    const items: GetOutput['items'] = [];
-    const missingIds: string[] = [];
-
-    for (const rev of input.revisions) {
-      const current = stores.indexDb.getEntryMeta(rev.entry_id);
-      if (
-        !current ||
-        current.stage === 'deleted' ||
-        current.sensitivity !== 'L1' ||
-        !canAccessSpace(ctx, {
-          audience: current.audience as Audience,
-          owner_id: current.owner_id ?? undefined,
-          domain: current.domain,
-        })
-      ) {
-        missingIds.push(rev.entry_id);
-        continue;
-      }
-
-      const hist = stores.indexDb.getHistoryRevision(rev.entry_id, rev.version);
-      if (!hist || hist.content_hash !== rev.content_hash) {
-        missingIds.push(rev.entry_id);
-        continue;
-      }
-
-      const histFm = JSON.parse(hist.frontmatter_json) as EntryFrontmatter;
-      if (
-        histFm.sensitivity !== 'L1' ||
-        histFm.stage === 'deleted' ||
-        !canAccessSpace(ctx, {
-          audience: histFm.audience,
-          owner_id: histFm.owner_id,
-          domain: histFm.domain,
-        })
-      ) {
-        missingIds.push(rev.entry_id);
-        continue;
-      }
-
-      // Recompute canonical SHA-256 to reject any tampering or mismatch
-      const recomputedHash = computeEntryContentHash(histFm, hist.body_plain);
-      if (recomputedHash !== rev.content_hash) {
-        missingIds.push(rev.entry_id);
-        continue;
-      }
-
-      let obsStatus: GetOutput['items'][number]['observation_status'];
-      if (histFm.knowledge_kind === 'observation') {
-        const obsEval = evaluateObservationAtRead(stores.indexDb, ctx, histFm, asOfMs, timelineCache);
-        if (obsEval.blocked) {
-          missingIds.push(rev.entry_id);
-          continue;
-        }
-        obsStatus = obsEval.status;
-      }
-
-      const timeline = resolveEntryTimeline(stores.indexDb, current, asOfMs, timelineCache);
-      const matchedRev = timeline.find(
-        (r) => r.version === rev.version && r.contentHash === rev.content_hash,
-      );
-      const safeSupersededBy =
-        matchedRev?.supersededById &&
-        (() => {
-          const s = stores.indexDb.getEntryMeta(matchedRev.supersededById!);
-          return s &&
-            s.stage !== 'deleted' &&
-            canAccessSpace(ctx, {
-              audience: s.audience as Audience,
-              owner_id: s.owner_id ?? undefined,
-              domain: s.domain,
-            })
-            ? matchedRev.supersededById
-            : undefined;
-        })();
-      const decisionState = evaluateDecisionState(
-        stores.indexDb,
-        ctx,
-        histFm,
-        rev.content_hash,
-        asOfMs,
-        timelineCache,
-      );
-
-      items.push({
-        id: rev.entry_id,
-        revision: rev,
-        ...(matchedRev ? { validity: matchedRev.validity } : {}),
-        ...(safeSupersededBy ? { superseded_by_id: safeSupersededBy } : {}),
-        frontmatter: projectTodoFrontmatterForRead(stores.indexDb, histFm, ctx, asOfMs, timelineCache),
-        body: wrapAuthoredData(ctx.user.user_id, histFm, hist.body_plain),
-        locked_l2: false,
-        ...(decisionState ? { decision_state: decisionState } : {}),
-        ...(obsStatus ? { observation_status: obsStatus } : {}),
-      });
-    }
-
-    return { items, missing_ids: missingIds };
+    return executeHistoricalRevisionsGet(stores, ctx, input.revisions, asOfMs, timelineCache);
   }
 
-  // Current Snapshot Read branch
+  // 按序去重三类 ID（v1.8 §3.2）
+  const uniqueIds = input.ids ? Array.from(new Set(input.ids)) : [];
+  const uniqueProposalIds = input.proposal_ids ? Array.from(new Set(input.proposal_ids)) : [];
+  const uniqueTicketIds = input.ticket_ids ? Array.from(new Set(input.ticket_ids)) : [];
+
+  const isRestricted =
+    !userRow ||
+    userRow.status !== 'ACTIVE' ||
+    userRow.web_state === 'DR_UNVERIFIED' ||
+    stores.controlDb.auth.isManagementRestricted();
+
+  // Current Snapshot Read branch (`ids`)
   const visibleRows: EntryMetaRow[] = [];
   const missingIds: string[] = [];
   const obsStatusById = new Map<string, NonNullable<GetOutput['items'][number]['observation_status']>>();
 
-  for (const id of input.ids) {
+  for (const id of uniqueIds) {
     const row = getCachedEntryMeta(stores.indexDb, id, timelineCache);
     if (
       !row ||
@@ -276,6 +110,30 @@ export async function executeGetEntries(
 
   preloadTimelineForRows(stores.indexDb, timelineCache, visibleRows);
 
+  // 常驻 L2 读前置门禁（v1.8 §3.2）：仅当未传 ticket_id、凭证开 can_read_l2 且直读批次含 L2 条目时触发
+  const directL2Rows = visibleRows.filter((r) => r.sensitivity === 'L2');
+  const usingResidentL2 = !input.ticket_id && ctx.client.can_read_l2 === true;
+  if (usingResidentL2 && directL2Rows.length > 0) {
+    assertNotManagementRestricted(stores.controlDb, userRow);
+    const forbiddenL2Ids = directL2Rows
+      .filter(
+        (r) =>
+          !canResidentReadL2Space(ctx, userRow, {
+            audience: r.audience as Audience,
+            owner_id: r.owner_id,
+            domain: r.domain,
+          }),
+      )
+      .map((r) => r.id);
+    if (forbiddenL2Ids.length > 0) {
+      throw new FkbError(
+        'ERR_L2_TICKET_REQUIRED',
+        'Accessing L2 entries outside resident read scope requires an approved access ticket',
+        { target_ids: forbiddenL2Ids },
+      );
+    }
+  }
+
   const entityIds = visibleRows
     .filter(
       (r) =>
@@ -284,13 +142,26 @@ export async function executeGetEntries(
         getEffectiveVersionAt(stores.indexDb, r, asOfMs, timelineCache) !== null,
     )
     .map((r) => r.id);
+  const canonicalEntityMap = buildCanonicalEntityAliasMap(
+    stores.indexDb,
+    ctx,
+    entityIds,
+    timelineCache,
+  );
+  const queryEntityTargetIds = [...canonicalEntityMap.keys()];
   const related = new Map(entityIds.map((id) => [id, [] as EntryMetaRow[]]));
+  const relatedSeenPerEntity = new Map(entityIds.map((id) => [id, new Set<string>()]));
   const ticket = input.ticket_id ? stores.controlDb.getAccessTicket(input.ticket_id) : null;
   const allowed = new Set<string>(ticket ? JSON.parse(ticket.target_ids_json) : []);
-  const targets = new Set(visibleRows.filter((r) => r.sensitivity === 'L2').map((r) => r.id));
+  const targets = new Set<string>();
+  if (!usingResidentL2 || stores.keyring.isUnlocked) {
+    for (const r of directL2Rows) targets.add(r.id);
+  }
   const relatedL2Targets = new Set<string>();
 
-  const relatedRows = stores.indexDb.listRelatedEntries(entityIds, { edgeOrigin: 'relation' });
+  const relatedRows = stores.indexDb.listRelatedEntries(queryEntityTargetIds, {
+    edgeOrigin: 'relation',
+  });
   preloadTimelineForRows(stores.indexDb, timelineCache, relatedRows);
 
   for (const row of relatedRows) {
@@ -303,7 +174,6 @@ export async function executeGetEntries(
     ) {
       continue;
     }
-    // Both ends of entity slice edge must pass temporal effectiveness at now (v1.2 & v1.4)
     if (!getEffectiveVersionAt(stores.indexDb, row, asOfMs, timelineCache)) continue;
     if (row.knowledge_kind === 'observation') {
       const obsEval = evaluateObservationAtRead(
@@ -315,11 +185,31 @@ export async function executeGetEntries(
       );
       if (obsEval.blocked || obsEval.exitsDefaultAnswer) continue;
     }
-    if (row.sensitivity === 'L2' && (!stores.keyring.isUnlocked || !allowed.has(row.id))) continue;
+    if (row.sensitivity === 'L2') {
+      if (!stores.keyring.isUnlocked) continue;
+      if (input.ticket_id) {
+        if (!allowed.has(row.id)) continue;
+      } else {
+        const residentAllowed =
+          !isRestricted &&
+          canResidentReadL2Space(ctx, userRow, {
+            audience: row.audience as Audience,
+            owner_id: row.owner_id,
+            domain: row.domain,
+          });
+        if (!residentAllowed) continue;
+      }
+    }
     const relations = JSON.parse(row.relations_json) as EntryFrontmatter['relations'];
-    for (const id of new Set(relations.filter((r) => r.rel !== 'contradicts').map((r) => r.target_id))) {
-      if (id === row.id || !related.has(id)) continue;
-      related.get(id)!.push(row);
+    for (const rawTargetId of new Set(
+      relations.filter((r) => r.rel !== 'contradicts').map((r) => r.target_id),
+    )) {
+      const retainedId = canonicalEntityMap.get(rawTargetId);
+      if (!retainedId || retainedId === row.id || !related.has(retainedId)) continue;
+      const bucketSeen = relatedSeenPerEntity.get(retainedId)!;
+      if (bucketSeen.has(row.id)) continue;
+      bucketSeen.add(row.id);
+      related.get(retainedId)!.push(row);
       if (row.sensitivity === 'L2') relatedL2Targets.add(row.id);
     }
   }
@@ -336,42 +226,71 @@ export async function executeGetEntries(
   const decrypted = new Map<string, SealedArchivedL2Payload>();
   if (targets.size) {
     const ids = [...targets];
-    if (!input.ticket_id) {
+    if (input.ticket_id) {
+      validateTicketForTargets(stores, ctx, input.ticket_id, ids, nowIso, undefined, true);
+      const readIndex = stores.indexDb;
+      let result = 'DECRYPT_FAILED';
+      try {
+        for (const id of ids) {
+          decrypted.set(id, await stores.vaultStore.unsealArchived(id));
+          if (!readIndex.db.open) {
+            result = 'INDEX_INVALIDATED';
+            throw new FkbError(
+              'ERR_OPTIMISTIC_LOCK_CONFLICT',
+              stores.indexDb.db.open ? '读取期间索引已重建，请重新读取' : '读取期间索引已停用，请等待管理员重建',
+            );
+          }
+        }
+        if (!stores.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+        result = 'OK';
+      } finally {
+        stores.auditStore.append({
+          timestamp: nowIso,
+          actor_user_id: ctx.user.user_id,
+          actor_client_id: ctx.client.client_id,
+          action: 'TICKET_CONSUME',
+          target_ids: ids,
+          result: `${result}:${input.ticket_id}`,
+        });
+      }
+    } else if (usingResidentL2 && stores.keyring.isUnlocked) {
+      assertNotManagementRestricted(stores.controlDb, userRow);
+      const readIndex = stores.indexDb;
+      let result = 'DECRYPT_FAILED';
+      try {
+        for (const id of ids) {
+          decrypted.set(id, await stores.vaultStore.unsealArchived(id));
+          if (!readIndex.db.open) {
+            result = 'INDEX_INVALIDATED';
+            throw new FkbError(
+              'ERR_OPTIMISTIC_LOCK_CONFLICT',
+              stores.indexDb.db.open ? '读取期间索引已重建，请重新读取' : '读取期间索引已停用，请等待管理员重建',
+            );
+          }
+        }
+        if (!stores.keyring.isUnlocked) {
+          result = 'VAULT_LOCKED';
+          throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+        }
+        result = 'OK';
+      } finally {
+        stores.auditStore.append({
+          timestamp: nowIso,
+          actor_user_id: ctx.user.user_id,
+          actor_client_id: ctx.client.client_id,
+          action: 'STEWARD_L2_READ',
+          target_ids: ids,
+          result,
+        });
+      }
+    } else {
       throw new FkbError(
         'ERR_L2_TICKET_REQUIRED',
         'Accessing L2 entries requires an approved access ticket',
         { target_ids: ids },
       );
     }
-    validateTicketForTargets(stores, ctx, input.ticket_id, ids, nowIso, undefined, true);
-    const readIndex = stores.indexDb;
-    let result = 'DECRYPT_FAILED';
-    try {
-      for (const id of ids) {
-        decrypted.set(id, await stores.vaultStore.unsealArchived(id));
-        // 解密让出执行权期间可能发生回滚，旧索引的预载行和时间轴不能跨重建返回。
-        if (!readIndex.db.open) {
-          result = 'INDEX_INVALIDATED';
-          throw new FkbError(
-            'ERR_OPTIMISTIC_LOCK_CONFLICT',
-            stores.indexDb.db.open ? '读取期间索引已重建，请重新读取' : '读取期间索引已停用，请等待管理员重建',
-          );
-        }
-      }
-      if (!stores.keyring.isUnlocked) throw new FkbError('ERR_VAULT_LOCKED', 'Vault keyring is locked');
-      result = 'OK';
-    } finally {
-      stores.auditStore.append({
-        timestamp: nowIso,
-        actor_user_id: ctx.user.user_id,
-        actor_client_id: ctx.client.client_id,
-        action: 'TICKET_CONSUME',
-        target_ids: ids,
-        result: `${result}:${input.ticket_id}`,
-      });
-    }
   } else if (input.ticket_id && relatedL2Targets.size) {
-    // 页外 L2 也影响可见计数；先验票而不解密、不扣次，防止失效票据泄露计数。
     validateTicketForTargets(stores, ctx, input.ticket_id, [...relatedL2Targets], nowIso);
   }
 
@@ -379,7 +298,18 @@ export async function executeGetEntries(
     wrapAuthoredData(ctx.user.user_id, row, decrypted.get(row.id)?.body ?? row.body_plain ?? '');
 
   const items = visibleRows.map((row): GetOutput['items'][number] => {
-    const fm = rowToFrontmatterFromIndex(row);
+    const rawFm = rowToFrontmatterFromIndex(row);
+    // 合并指针脱敏：仅当保留目标存在、非 deleted 且对调用方空间可见时暴露 merged_into_id
+    let fm = rawFm;
+    if (rawFm.merged_into_id) {
+      const mergedTarget = getCachedEntryMeta(stores.indexDb, rawFm.merged_into_id, timelineCache);
+      if (!mergedTarget || mergedTarget.stage === 'deleted' || !canAccessRowSpace(ctx, mergedTarget)) {
+        const { merged_into_id: _omitted, ...stripped } = rawFm;
+        fm = stripped;
+      }
+    }
+
+    const isLockedDirectL2 = row.sensitivity === 'L2' && !decrypted.has(row.id);
     const dec = decrypted.get(row.id);
     const restoredFm: EntryFrontmatter = dec
       ? {
@@ -432,8 +362,8 @@ export async function executeGetEntries(
       ...(currentRev ? { validity: currentRev.validity } : {}),
       ...(safeSupersededBy ? { superseded_by_id: safeSupersededBy } : {}),
       frontmatter: projectTodoFrontmatterForRead(stores.indexDb, restoredFm, ctx, asOfMs, timelineCache),
-      body: bodyFor(row),
-      locked_l2: false,
+      body: isLockedDirectL2 ? null : bodyFor(row),
+      locked_l2: isLockedDirectL2,
       ...(decisionState ? { decision_state: decisionState } : {}),
       ...(obsStatus ? { observation_status: obsStatus } : {}),
       ...(slice
@@ -444,5 +374,38 @@ export async function executeGetEntries(
         : {}),
     };
   });
-  return { items, missing_ids: missingIds };
+
+  let proposalsResult: { proposals: NonNullable<GetOutput['proposals']>; missingProposalIds: string[] } | undefined;
+  if (uniqueProposalIds.length > 0) {
+    proposalsResult = await readProposalsForGet({
+      stores,
+      ctx,
+      userRow,
+      proposalIds: uniqueProposalIds,
+      proposalView: input.proposal_view ?? 'summary',
+      nowDate,
+      timelineCache,
+    });
+  }
+
+  let ticketsResult: { tickets: NonNullable<GetOutput['tickets']>; missingTicketIds: string[] } | undefined;
+  if (uniqueTicketIds.length > 0) {
+    ticketsResult = readTicketsForGet({
+      indexDb: stores.indexDb,
+      controlDb: stores.controlDb,
+      ctx,
+      userRow,
+      ticketIds: uniqueTicketIds,
+      timelineCache,
+    });
+  }
+
+  return {
+    items,
+    missing_ids: missingIds,
+    ...(proposalsResult !== undefined ? { proposals: proposalsResult.proposals } : {}),
+    missing_proposal_ids: proposalsResult?.missingProposalIds ?? [],
+    ...(ticketsResult !== undefined ? { tickets: ticketsResult.tickets } : {}),
+    missing_ticket_ids: ticketsResult?.missingTicketIds ?? [],
+  };
 }

@@ -17,6 +17,7 @@ import {
   computeEntryContentHash,
   publishArchive,
   type AuditStreamStore,
+  type AuthKeyResolver,
   type CaptureStreamStore,
   type ControlDatabase,
   type FkbDataPaths,
@@ -27,7 +28,12 @@ import {
   type VaultL2Store,
 } from '@fkb/storage';
 import { rowToFrontmatter } from './archive.js';
-import { buildAdminUserAuthContext, canUserArbitrateSpace } from './authz.js';
+import {
+  buildAdminUserAuthContext,
+  canAccessSpace,
+  canUserArbitrateSpace,
+  type AuthContext,
+} from './authz.js';
 import type { SessionEchoCache } from './session-echo.js';
 import { isEvidenceRefVerifiableForCaller } from './temporal.js';
 import { parseSchemaOrThrow } from './validation.js';
@@ -35,6 +41,8 @@ import { parseSchemaOrThrow } from './validation.js';
 export interface GovernanceActor {
   userId: string;
   verifiedSession: boolean;
+  clientId?: string;
+  authCtx?: AuthContext;
 }
 
 export interface UpdateDecisionExecutionInput {
@@ -43,6 +51,7 @@ export interface UpdateDecisionExecutionInput {
   implementationEvidence?: RevisionRef[];
   validationEvidence?: RevisionRef[];
   validationScope?: ValidationScope;
+  finalize?: (sha: string) => void;
 }
 
 export interface GovernanceHost {
@@ -55,6 +64,7 @@ export interface GovernanceHost {
   readonly auditStore: AuditStreamStore;
   readonly keyring: VaultKeyring;
   readonly sessionEcho: SessionEchoCache;
+  readonly authKeyResolver: AuthKeyResolver;
   currentTime(): Date;
   reconcileIndex(): RebuildIndexResult;
 }
@@ -101,17 +111,26 @@ export function updateAdoptedDecisionExecution(
   if (!entryRow || entryRow.stage === 'deleted') {
     throw new FkbError('ERR_NOT_FOUND', `决定条目 ${opts.entryId} 不存在`);
   }
+  const actorAuthCtx = actor.authCtx ?? buildAdminUserAuthContext(actorUser);
+  const actorClientId = actor.clientId ?? 'admin-ui';
+  const entrySpace = {
+    audience: entryRow.audience as Audience,
+    owner_id: entryRow.owner_id,
+    domain: entryRow.domain,
+  };
+  // 空间裁决权前置到 entryRow.type !== 'decision' 之前，防收窄凭证探测跨空间条目类型（v1.8 §1.2.4）
+  if (
+    !canAccessSpace(actorAuthCtx, {
+      audience: entrySpace.audience,
+      owner_id: entrySpace.owner_id ?? undefined,
+      domain: entrySpace.domain,
+    }) ||
+    !canUserArbitrateSpace(actorUser, entrySpace)
+  ) {
+    throw new FkbError('ERR_SPACE_FORBIDDEN', '当前登录用户或凭证无权更新该空间决定的执行进度');
+  }
   if (entryRow.type !== 'decision') {
     throw new FkbError('ERR_INVALID_ARGUMENT', '仅 decision 类型条目支持更新执行状态');
-  }
-  if (
-    !canUserArbitrateSpace(actorUser, {
-      audience: entryRow.audience as Audience,
-      owner_id: entryRow.owner_id,
-      domain: entryRow.domain,
-    })
-  ) {
-    throw new FkbError('ERR_SPACE_FORBIDDEN', '当前登录用户无权更新该空间决定的执行进度');
   }
 
   const nowDate = host.currentTime();
@@ -127,8 +146,6 @@ export function updateAdoptedDecisionExecution(
   ) {
     throw new FkbError('ERR_OPTIMISTIC_LOCK_CONFLICT', '该版本决定尚未经人工确认采纳，无法登记执行进度');
   }
-
-  const actorAuthCtx = buildAdminUserAuthContext(actorUser);
 
   const verifyRefs = (refs: RevisionRef[], label: string): void => {
     for (const ref of refs) {
@@ -189,9 +206,11 @@ export function updateAdoptedDecisionExecution(
     {
       message: `governance(decision): update ${entryRow.id} status=${status}`,
       actorUserId: actorUser.user_id,
-      actorClientId: 'admin-ui',
+      actorClientId,
     },
-    () => {},
+    (sha) => {
+      opts.finalize?.(sha);
+    },
     undefined,
     [
       {
@@ -207,7 +226,7 @@ export function updateAdoptedDecisionExecution(
   host.auditStore.append({
     timestamp: nowIso,
     actor_user_id: actorUser.user_id,
-    actor_client_id: 'admin-ui',
+    actor_client_id: actorClientId,
     action: 'DECISION_EXECUTION_UPDATED',
     target_ids: [entryRow.id],
     result: `OK:${status}`,

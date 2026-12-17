@@ -10,6 +10,7 @@ import {
   type EntryMetaRow,
 } from '@fkb/storage';
 import { canAccessRowSpace, type AuthContext } from './authz.js';
+import { resolveVisibleMergedEntityTarget } from './entity-merge.js';
 import { evaluateObservationAtRead } from './observations.js';
 import {
   collectEphemeralSearchCandidates,
@@ -223,13 +224,29 @@ export function searchEntries(
 
       const safeSupersededBy = visibleSupersededById(rev.supersededById);
       const decisionState = evaluateDecisionState(indexDb, ctx, fm, rev.contentHash, asOfMs, timelineCache);
-      const relatedEntityIds = fm.relations
-        .filter((rel) => rel.rel !== 'contradicts')
-        .map((rel) => rel.target_id)
-        .filter((tid) => {
-          const t = getCachedEntryMeta(indexDb, tid, timelineCache);
-          return !t || (t.stage !== 'deleted' && canAccessRowSpace(ctx, t));
-        });
+      const isCurrentSearch = !input.include_history && input.as_of === undefined;
+      const relatedEntitySet = new Set<string>();
+      for (const rel of fm.relations) {
+        if (rel.rel === 'contradicts') continue;
+        const rawTarget = getCachedEntryMeta(indexDb, rel.target_id, timelineCache);
+        if (!rawTarget) {
+          relatedEntitySet.add(rel.target_id);
+          continue;
+        }
+        if (rawTarget.stage === 'deleted' || !canAccessRowSpace(ctx, rawTarget)) continue;
+        if (isCurrentSearch && rawTarget.merged_into_id) {
+          const retained = resolveVisibleMergedEntityTarget(indexDb, ctx, rawTarget.id, {
+            requireEffectiveAtMs: asOfMs,
+            timelineCache,
+          });
+          if (retained && retained.id !== fm.id) {
+            relatedEntitySet.add(retained.id);
+          }
+          continue;
+        }
+        relatedEntitySet.add(rel.target_id);
+      }
+      const relatedEntityIds = [...relatedEntitySet];
 
       const todoMeta = buildTodoMetaView(row, fm);
 
@@ -407,8 +424,31 @@ export function searchEntries(
           continue;
         }
 
-        // Cross-ID old-term guidance (M07): entry itself is superseded at asOfMs; if query matched it, guide to effective visible successor
+        // Cross-ID old-term guidance (M07) & merged source entity guidance (v1.8 §3.3.1)
         if (queryLower.length > 0 && row.sensitivity !== 'L2') {
+          if (input.as_of === undefined && row.merged_into_id) {
+            const matchedMerged = timeline.some((rev) => {
+              const hRank = histRankByKey.get(`${row.id}:${rev.version}`) ?? ftsRankById.get(row.id);
+              const hAlias = rev.frontmatter.aliases.some(matchesAlias);
+              return hRank !== undefined || hAlias;
+            });
+            if (matchedMerged) {
+              const retained = resolveVisibleMergedEntityTarget(indexDb, ctx, row.id, {
+                requireEffectiveAtMs: asOfMs,
+                timelineCache,
+              });
+              const retainedEff = retained
+                ? getEffectiveVersionAt(indexDb, retained, asOfMs, timelineCache)
+                : null;
+              if (retained && retainedEff && !guidedTargets.has(retained.id)) {
+                guidedTargets.set(retained.id, {
+                  meta: retained,
+                  rev: retainedEff,
+                  channel: 'predecessor_guidance',
+                });
+              }
+            }
+          }
           const matchedSuperseded = timeline.some((rev) => {
             if (rev.validity !== 'superseded') return false;
             const hRank = histRankByKey.get(`${row.id}:${rev.version}`) ?? ftsRankById.get(row.id);
@@ -443,14 +483,28 @@ export function searchEntries(
         addArchivedCandidate(meta, rev, obsStatus, { channel, baseScore: 0.65 });
       }
 
-      // 复用已核权的有效修订。当前关系表既会漏掉旧边，也可能把未来关系带入过去。
+      // 复用已核权的有效修订。当前关系表既会漏掉旧边，也可能把未来关系带入过去；当前检索按 merged_into_id 归并。
       if (matchedEntityIds.size > 0) {
+        const isCurrentSearch = input.as_of === undefined;
         const neighbors = new Set<string>();
         for (const [source, revision] of effectiveEntries) {
           for (const { target_id, rel } of revision.frontmatter.relations) {
-            if (rel === 'contradicts' || source === target_id) continue;
-            if (matchedEntityIds.has(source)) neighbors.add(target_id);
-            if (matchedEntityIds.has(target_id)) neighbors.add(source);
+            if (rel === 'contradicts') continue;
+            let canonicalTarget = target_id;
+            if (isCurrentSearch) {
+              const targetMeta = getCachedEntryMeta(indexDb, target_id, timelineCache);
+              if (targetMeta?.merged_into_id) {
+                const retained = resolveVisibleMergedEntityTarget(indexDb, ctx, targetMeta.id, {
+                  requireEffectiveAtMs: asOfMs,
+                  timelineCache,
+                });
+                if (!retained) continue;
+                canonicalTarget = retained.id;
+              }
+            }
+            if (source === canonicalTarget) continue;
+            if (matchedEntityIds.has(source)) neighbors.add(canonicalTarget);
+            if (matchedEntityIds.has(canonicalTarget)) neighbors.add(source);
           }
         }
         let hopCount = 0;

@@ -1,5 +1,5 @@
-import type { Audience } from '@fkb/schema';
-import type { UserRow } from '@fkb/storage';
+import { FkbError, type Audience } from '@fkb/schema';
+import { isEffectiveAdminRow, type ControlDatabase, type UserRow } from '@fkb/storage';
 
 export interface AuthUser {
   user_id: string;
@@ -16,6 +16,8 @@ export interface AuthClient {
   allowed_audiences: Audience[];
   workspace_whitelist: string[] | null;
   can_curate: boolean;
+  can_arbitrate?: boolean;
+  can_read_l2?: boolean;
 }
 
 export interface AuthContext {
@@ -63,6 +65,8 @@ export function buildAdminUserAuthContext(
       allowed_audiences: ['private', 'family', 'workspace'],
       workspace_whitelist: null,
       can_curate: false,
+      can_arbitrate: false,
+      can_read_l2: false,
     },
   };
 }
@@ -119,4 +123,60 @@ export function canAccessRowSpace(
     owner_id: row.owner_id ?? undefined,
     domain: row.domain,
   });
+}
+
+/**
+ * 灾备受限态前置门禁（v1.8 §1.2）：
+ * 处于灾备待恢复、零有效管理员受限期、账号非 ACTIVE 或 DR_UNVERIFIED 时直接抛 ERR_UNAUTHORIZED。
+ */
+export function assertNotManagementRestricted(
+  controlDb: ControlDatabase,
+  userRow: UserRow | null | undefined,
+): asserts userRow is UserRow {
+  if (
+    !userRow ||
+    userRow.status !== 'ACTIVE' ||
+    userRow.web_state === 'DR_UNVERIFIED' ||
+    controlDb.auth.isManagementRestricted()
+  ) {
+    throw new FkbError(
+      'ERR_UNAUTHORIZED',
+      'Management operations are temporarily restricted until recovery is completed',
+      { reason: 'management_restricted' },
+    );
+  }
+}
+
+/** 非模式 B 治理空间裁决谓词：有效管理员 ∧ can_arbitrate ∧ 双重空间交集。 */
+export function canArbitrateProposalSpace(
+  ctx: AuthContext,
+  userRow: UserRow | null | undefined,
+  target: { audience: Audience; owner_id?: string | null; domain: string },
+): boolean {
+  if (!userRow || !isEffectiveAdminRow(userRow)) return false;
+  if (ctx.client.can_arbitrate !== true) return false;
+  return (
+    canAccessSpace(ctx, {
+      audience: target.audience,
+      owner_id: target.owner_id ?? undefined,
+      domain: target.domain,
+    }) && canUserArbitrateSpace(userRow, target)
+  );
+}
+
+/** 解锁态常驻 L2 读谓词：有效管理员 ∧ can_read_l2 ∧ 双重空间交集（严禁跨读他人 private）。 */
+export function canResidentReadL2Space(
+  ctx: AuthContext,
+  userRow: UserRow | null | undefined,
+  target: { audience: Audience; owner_id?: string | null; domain: string },
+): boolean {
+  if (!userRow || !isEffectiveAdminRow(userRow)) return false;
+  if (ctx.client.can_read_l2 !== true) return false;
+  return (
+    canAccessSpace(ctx, {
+      audience: target.audience,
+      owner_id: target.owner_id ?? undefined,
+      domain: target.domain,
+    }) && canUserArbitrateSpace(userRow, target)
+  );
 }

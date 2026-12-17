@@ -36,6 +36,21 @@ beforeAll(async () => { vaultConfig = await VaultKeyring.initialize(PASSPHRASE);
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'fkb-slice-'));
   engine = new FkbCoreEngine({ dataDir, keyring: new VaultKeyring(vaultConfig), now: () => NOW });
+  engine.controlDb.upsertUser({
+    user_id: 'reader',
+    display_name: '测试用户',
+    role: 'admin',
+    allowed_workspaces_json: '["coding"]',
+    l2_arbiter_user_id: 'reader',
+    status: 'ACTIVE',
+    created_at: NOW.toISOString(),
+    admin_password_hash: 'scrypt:seed',
+    web_state: 'ACTIVE',
+    totp_secret_enc: 'v16-totp:seed-cipher',
+    totp_binding_id: 'bind_reader',
+    totp_confirmed_at: NOW.toISOString(),
+    mfa_ever_bound: 1,
+  });
   serial = 0;
 });
 afterEach(() => { engine.close(); engine.keyring.lock(); rmSync(dataDir, { recursive: true, force: true }); });

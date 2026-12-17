@@ -32,6 +32,8 @@ export interface ProposalRoutingInput {
   steward24hCount: number;
   /** True when an observation proposal includes counter-evidence or conflicts with a confirmed record. */
   hasObservationConflict?: boolean;
+  /** True when replacing a `.sealed` L2 proposal with a non-L2 proposal (v1.8 §3.3). */
+  forceSensitivityFuse?: boolean;
 }
 
 export type ProposalRouteDecision =
@@ -80,6 +82,7 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
     stewardBatchCount,
     steward24hCount,
     hasObservationConflict,
+    forceSensitivityFuse,
   } = input;
 
   // P4: Redline entries can never be frozen
@@ -108,8 +111,8 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
       throw new FkbError('ERR_INVALID_ARGUMENT', '待办仅接受直接陈述或未标注性质');
     }
 
-    // 1. L2 involved -> SENSITIVITY_FUSE
-    if (frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {
+    // 1. L2 involved or forced sensitivity fuse -> SENSITIVITY_FUSE
+    if (forceSensitivityFuse || frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {
       return {
         kind: 'QUEUE',
         exceptionType: 'SENSITIVITY_FUSE',
@@ -167,8 +170,8 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
     throw new FkbError('ERR_INVALID_ARGUMENT', '非法待办流转请求');
   }
 
-  // 1. L2 involved -> SENSITIVITY_FUSE
-  if (frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {
+  // 1. L2 involved or forced sensitivity fuse -> SENSITIVITY_FUSE
+  if (forceSensitivityFuse || frontmatter.sensitivity === 'L2' || existing?.sensitivity === 'L2') {
     return {
       kind: 'QUEUE',
       exceptionType: 'SENSITIVITY_FUSE',
@@ -212,17 +215,20 @@ export function evaluateProposalRoute(input: ProposalRoutingInput): ProposalRout
     }
   }
 
-  // 4. High/critical importance or calibration -> HIGH_IMPORTANCE
+  // 4. High/critical importance, redline (new/existing), or calibration (new/existing) -> HIGH_IMPORTANCE
   if (
     frontmatter.importance !== 'routine' ||
+    frontmatter.is_redline ||
+    existing?.is_redline ||
     frontmatter.is_calibration ||
+    existing?.is_calibration ||
     existing?.importance === 'high' ||
     existing?.importance === 'critical'
   ) {
     return {
       kind: 'QUEUE',
       exceptionType: 'HIGH_IMPORTANCE',
-      reason: 'High/critical importance or calibration entry requires confirmation',
+      reason: 'High/critical importance, redline, or calibration entry requires confirmation',
     };
   }
 

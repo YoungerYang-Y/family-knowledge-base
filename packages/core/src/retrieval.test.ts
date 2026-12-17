@@ -331,7 +331,7 @@ describe('热地图预算', () => {
     expect(JSON.stringify(withPack).length).toBeGreaterThan(1500);
     expect(withPack.domain_pack).toHaveLength(11);
     expect(ContextOutputSchema.safeParse(withPack).success).toBe(true);
-    expect((withPack.steward_summary?.pending_l2_stub_ids.length ?? 0) + (withPack.truncation?.pending_l2_stub_ids ?? 0)).toBe(60);
+    expect((withPack.steward_summary?.pending_l2_stub_ids?.length ?? 0) + (withPack.truncation?.pending_l2_stub_ids ?? 0)).toBe(60);
     const { domain_pack: _pack, ...heatMap } = withPack;
     expect(heatMap).toEqual(buildContext(db, curator, { include_domain_pack: false }, NOW));
   });
