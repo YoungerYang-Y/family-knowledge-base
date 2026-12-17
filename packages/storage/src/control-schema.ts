@@ -94,6 +94,30 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id, revoke
 CREATE INDEX IF NOT EXISTS idx_trusted_devices_user ON trusted_devices(user_id, revoked_at);
 `;
 
+/** v1.8 批量审批提交后收尾任务表的唯一 DDL 定义（建库与旧库升级共享）。 */
+export const V18_GOVERNANCE_TABLES_DDL = `
+CREATE TABLE IF NOT EXISTS approval_cleanup (
+  event_id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL,
+  proposal_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  target_ids_json TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  actor_client_id TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  event_ym TEXT NOT NULL,
+  has_sealed_quarantine INTEGER NOT NULL DEFAULT 0 CHECK (has_sealed_quarantine IN (0, 1)),
+  needs_scrub INTEGER NOT NULL DEFAULT 0 CHECK (needs_scrub IN (0, 1)),
+  created_at TEXT NOT NULL,
+  completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_cleanup_pending ON approval_cleanup(completed_at);
+CREATE INDEX IF NOT EXISTS idx_approval_cleanup_idem ON approval_cleanup(idem_key, client_id);
+`;
+
 export const CONTROL_DDL = `
 CREATE TABLE IF NOT EXISTS users (
   user_id TEXT PRIMARY KEY,
@@ -128,7 +152,9 @@ CREATE TABLE IF NOT EXISTS client_credentials (
   rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
   daily_write_quota INTEGER NOT NULL DEFAULT 300,
   revoked_at TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  can_arbitrate INTEGER NOT NULL DEFAULT 0 CHECK (can_arbitrate IN (0, 1)),
+  can_read_l2 INTEGER NOT NULL DEFAULT 0 CHECK (can_read_l2 IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS proposals_queue (
@@ -158,7 +184,18 @@ CREATE TABLE IF NOT EXISTS proposals_queue (
   arbiter_user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
   created_at TEXT NOT NULL,
-  resolved_at TEXT
+  resolved_at TEXT,
+  proposed_action TEXT CHECK (
+    proposed_action IS NULL OR proposed_action IN (
+      'create',
+      'supersede',
+      'freeze',
+      'unfreeze',
+      'deprecate',
+      'merge_entity',
+      'capture_fuse'
+    )
+  )
 );
 
 CREATE TABLE IF NOT EXISTS access_tickets (
@@ -201,7 +238,8 @@ CREATE TABLE IF NOT EXISTS auto_commit_batches (
   previous_entry_id TEXT,
   client_id TEXT NOT NULL,
   committed_at TEXT NOT NULL,
-  reverted_at TEXT
+  reverted_at TEXT,
+  commit_source TEXT NOT NULL DEFAULT 'auto' CHECK (commit_source IN ('auto', 'approve'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_batches_lookup ON auto_commit_batches(batch_id, committed_at);
@@ -210,6 +248,7 @@ CREATE INDEX IF NOT EXISTS idx_proposals_pending ON proposals_queue(status, crea
 CREATE INDEX IF NOT EXISTS idx_tickets_lookup ON access_tickets(client_id, status);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_store(created_at);
 ${V16_AUTH_TABLES_DDL}
+${V18_GOVERNANCE_TABLES_DDL}
 `;
 
 export function runControlMigrations(db: Database.Database): void {
@@ -307,5 +346,80 @@ export function runControlMigrations(db: Database.Database): void {
   if (!pqCols.has('target_domain')) {
     db.exec('ALTER TABLE proposals_queue ADD COLUMN target_domain TEXT');
   }
+  if (!pqCols.has('proposed_action')) {
+    const validActions = new Set([
+      'create',
+      'supersede',
+      'freeze',
+      'unfreeze',
+      'deprecate',
+      'merge_entity',
+    ]);
+    const migrateProposedAction = db.transaction(() => {
+      db.exec(
+        `ALTER TABLE proposals_queue ADD COLUMN proposed_action TEXT CHECK (
+          proposed_action IS NULL OR proposed_action IN (
+            'create',
+            'supersede',
+            'freeze',
+            'unfreeze',
+            'deprecate',
+            'merge_entity',
+            'capture_fuse'
+          )
+        )`,
+      );
+      const rows = db
+        .prepare('SELECT proposal_id, payload_ref, new_summary_line FROM proposals_queue')
+        .all() as Array<{ proposal_id: string; payload_ref: string; new_summary_line: string }>;
+      const upd = db.prepare('UPDATE proposals_queue SET proposed_action = ? WHERE proposal_id = ?');
+      for (const row of rows) {
+        if (row.payload_ref.endsWith('.sealed')) {
+          if (row.new_summary_line.startsWith('[L2 熔断捕获]')) {
+            upd.run('capture_fuse', row.proposal_id);
+          }
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(row.payload_ref) as { action?: unknown } | null;
+          if (parsed && typeof parsed.action === 'string' && validActions.has(parsed.action)) {
+            upd.run(parsed.action, row.proposal_id);
+          }
+        } catch {
+          // 脏 JSON 或未知动作保持 NULL，防止触发 CHECK 约束
+        }
+      }
+    });
+    migrateProposedAction();
+  }
+
+  const credCols = new Set(
+    (db.prepare('PRAGMA table_info(client_credentials)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  );
+  if (!credCols.has('can_arbitrate')) {
+    db.exec(
+      'ALTER TABLE client_credentials ADD COLUMN can_arbitrate INTEGER NOT NULL DEFAULT 0 CHECK (can_arbitrate IN (0, 1))',
+    );
+  }
+  if (!credCols.has('can_read_l2')) {
+    db.exec(
+      'ALTER TABLE client_credentials ADD COLUMN can_read_l2 INTEGER NOT NULL DEFAULT 0 CHECK (can_read_l2 IN (0, 1))',
+    );
+  }
+
+  const batchCols = new Set(
+    (db.prepare('PRAGMA table_info(auto_commit_batches)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  );
+  if (!batchCols.has('commit_source')) {
+    db.exec(
+      "ALTER TABLE auto_commit_batches ADD COLUMN commit_source TEXT NOT NULL DEFAULT 'auto' CHECK (commit_source IN ('auto', 'approve'))",
+    );
+  }
+
+  db.exec(V18_GOVERNANCE_TABLES_DDL);
   db.exec('CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_store(created_at)');
 }

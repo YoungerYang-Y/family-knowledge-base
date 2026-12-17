@@ -10,26 +10,26 @@ function bucketKey(scope: 'account' | 'ip', target: string, purpose: AuthRateLim
   return `${purpose}:${scope}:${target.trim().slice(0, 128) || '__empty__'}`;
 }
 
-function isBucketBanned(host: ControlAuthHost, key: string, nowMs: number): boolean {
+function getBucketBanUntilMs(host: ControlAuthHost, key: string, nowMs: number): number {
   const row = host
     .stmt('SELECT * FROM auth_rate_limits WHERE bucket_key = ?')
     .get(key) as AuthRateLimitRow | undefined;
-  if (!row) return false;
-  if (row.banned_until_ms > nowMs) return true;
+  if (!row) return 0;
+  if (row.banned_until_ms > nowMs) return row.banned_until_ms;
   if (
     (row.banned_until_ms > 0 && row.banned_until_ms <= nowMs) ||
     (row.banned_until_ms === 0 && nowMs - row.last_failed_at_ms >= RATE_LIMIT_BAN_MS)
   ) {
     host.stmt('DELETE FROM auth_rate_limits WHERE bucket_key = ?').run(key);
   }
-  return false;
+  return 0;
 }
 
 function recordBucketFailure(
   host: ControlAuthHost,
   key: string,
   nowMs: number,
-): { banned: boolean; count: number } {
+): { banned: boolean; count: number; bannedUntilMs: number } {
   const row = host
     .stmt('SELECT * FROM auth_rate_limits WHERE bucket_key = ?')
     .get(key) as AuthRateLimitRow | undefined;
@@ -50,7 +50,29 @@ function recordBucketFailure(
          last_failed_at_ms = excluded.last_failed_at_ms`,
     )
     .run(key, nextCount, bannedUntil, nowMs);
-  return { banned, count: nextCount };
+  return { banned, count: nextCount, bannedUntilMs: bannedUntil };
+}
+
+/** 返回指定账号及可信非回环 IP 在当前用途下的封禁状态与最晚解封时间戳（毫秒）。 */
+export function getRateLimitStatus(
+  host: ControlAuthHost,
+  opts: {
+    purpose: AuthRateLimitPurpose;
+    accountId: string;
+    verifiedNonLoopbackIp?: string | null;
+    nowMs: number;
+  },
+): { limited: boolean; bannedUntilMs: number } {
+  const accUntil = getBucketBanUntilMs(
+    host,
+    bucketKey('account', opts.accountId, opts.purpose),
+    opts.nowMs,
+  );
+  const ipUntil = opts.verifiedNonLoopbackIp
+    ? getBucketBanUntilMs(host, bucketKey('ip', opts.verifiedNonLoopbackIp, opts.purpose), opts.nowMs)
+    : 0;
+  const bannedUntilMs = Math.max(accUntil, ipUntil);
+  return { limited: bannedUntilMs > opts.nowMs, bannedUntilMs };
 }
 
 /** 判断指定账号或可信非回环来源 IP 在当前用途下是否处于限流封禁期。 */
@@ -63,16 +85,7 @@ export function isRateLimited(
     nowMs: number;
   },
 ): boolean {
-  if (isBucketBanned(host, bucketKey('account', opts.accountId, opts.purpose), opts.nowMs)) {
-    return true;
-  }
-  if (
-    opts.verifiedNonLoopbackIp &&
-    isBucketBanned(host, bucketKey('ip', opts.verifiedNonLoopbackIp, opts.purpose), opts.nowMs)
-  ) {
-    return true;
-  }
-  return false;
+  return getRateLimitStatus(host, opts).limited;
 }
 
 /** 累加账号及可信非回环 IP 的验证失败次数，达到阈值后触发 15 分钟封禁。 */
@@ -84,13 +97,14 @@ export function recordAuthFailure(
     verifiedNonLoopbackIp?: string | null;
     nowMs: number;
   },
-): { banned: boolean; accountCount: number } {
+): { banned: boolean; accountCount: number; bannedUntilMs: number } {
   const acc = recordBucketFailure(
     host,
     bucketKey('account', opts.accountId, opts.purpose),
     opts.nowMs,
   );
   let ipBanned = false;
+  let ipBannedUntilMs = 0;
   if (opts.verifiedNonLoopbackIp) {
     const ip = recordBucketFailure(
       host,
@@ -98,8 +112,13 @@ export function recordAuthFailure(
       opts.nowMs,
     );
     ipBanned = ip.banned;
+    ipBannedUntilMs = ip.bannedUntilMs;
   }
-  return { banned: acc.banned || ipBanned, accountCount: acc.count };
+  return {
+    banned: acc.banned || ipBanned,
+    accountCount: acc.count,
+    bannedUntilMs: Math.max(acc.bannedUntilMs, ipBannedUntilMs),
+  };
 }
 
 /** 在完整认证成功后清空对应账号与可信非回环 IP 的失败计数。 */

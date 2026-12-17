@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { VaultKeyring } from '@fkb/crypto';
+import { FkbError } from '@fkb/schema';
 
 export interface SealedArchivedL2Payload {
   id: string;
@@ -57,10 +58,25 @@ export class VaultL2Store {
 
   async unsealArchived(id: string): Promise<SealedArchivedL2Payload> {
     assertSafeId(id);
+    if (!this.keyring.isUnlocked) {
+      throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+    }
     const targetPath = join(this.archivedDir, `${id}.sealed`);
-    const armored = readFileSync(targetPath, 'utf8');
-    const plain = await this.keyring.unsealArmored(armored);
-    return JSON.parse(plain) as SealedArchivedL2Payload;
+    try {
+      const armored = readFileSync(targetPath, 'utf8');
+      const plain = await this.keyring.unsealArmored(armored);
+      return JSON.parse(plain) as SealedArchivedL2Payload;
+    } catch (err) {
+      if (err instanceof FkbError) throw err;
+      if (err instanceof Error && err.message.includes('ERR_VAULT_LOCKED')) {
+        throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+      }
+      throw new FkbError(
+        'ERR_STORAGE_FAILURE',
+        `Archived L2 ciphertext missing or corrupted for "${id}"`,
+        { entry_id: id },
+      );
+    }
   }
 
   hasArchived(id: string): boolean {
@@ -77,12 +93,40 @@ export class VaultL2Store {
     return targetPath;
   }
 
-  async unsealQuarantine<T = Record<string, unknown>>(id: string): Promise<T> {
+  /** 返回隔离区密文解密后的原始 UTF-8 字符串，供 review_digest 精确计算 payloadSha256。 */
+  async unsealQuarantineRaw(id: string): Promise<string> {
     assertSafeId(id);
+    if (!this.keyring.isUnlocked) {
+      throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+    }
     const targetPath = join(this.quarantineDir, `${id}.sealed`);
-    const armored = readFileSync(targetPath, 'utf8');
-    const plain = await this.keyring.unsealArmored(armored);
-    return JSON.parse(plain) as T;
+    try {
+      const armored = readFileSync(targetPath, 'utf8');
+      return await this.keyring.unsealArmored(armored);
+    } catch (err) {
+      if (err instanceof FkbError) throw err;
+      if (err instanceof Error && err.message.includes('ERR_VAULT_LOCKED')) {
+        throw new FkbError('ERR_VAULT_LOCKED', 'ERR_VAULT_LOCKED: Vault keyring is locked');
+      }
+      throw new FkbError(
+        'ERR_STORAGE_FAILURE',
+        `Quarantine L2 ciphertext missing or corrupted for "${id}"`,
+        { proposal_id: id },
+      );
+    }
+  }
+
+  async unsealQuarantine<T = Record<string, unknown>>(id: string): Promise<T> {
+    const plain = await this.unsealQuarantineRaw(id);
+    try {
+      return JSON.parse(plain) as T;
+    } catch {
+      throw new FkbError(
+        'ERR_STORAGE_FAILURE',
+        `Quarantine L2 plaintext JSON corrupted for "${id}"`,
+        { proposal_id: id },
+      );
+    }
   }
 
   deleteQuarantine(id: string): void {

@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS entries_meta (
   ext_json TEXT,
   body_plain TEXT,
   content_hash TEXT NOT NULL DEFAULT '',
-  git_commit_sha TEXT NOT NULL
+  git_commit_sha TEXT NOT NULL,
+  merged_into_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS entry_relations (
@@ -142,6 +143,7 @@ CREATE TABLE IF NOT EXISTS captures_recent (
 
 CREATE INDEX IF NOT EXISTS idx_entries_lookup ON entries_meta(audience, domain, stage, type);
 CREATE INDEX IF NOT EXISTS idx_entries_supersedes ON entries_meta(supersedes_id);
+-- idx_entries_merged_into is created in runIndexMigrations after legacy merged_into_id column migration
 CREATE INDEX IF NOT EXISTS idx_captures_recent_lookup ON captures_recent(audience, domain, consolidated, recorded_at);
 `;
 
@@ -167,6 +169,8 @@ export function runIndexMigrations(db: Database.Database): void {
   addMetaCol('derived_at', 'derived_at TEXT');
   addMetaCol('origin_verified', 'origin_verified INTEGER NOT NULL DEFAULT 0');
   addMetaCol('content_hash', `content_hash TEXT NOT NULL DEFAULT ''`);
+  addMetaCol('merged_into_id', 'merged_into_id TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_entries_merged_into ON entries_meta(merged_into_id)');
 
   const capCols = new Set(
     (db.prepare('PRAGMA table_info(captures_recent)').all() as Array<{ name: string }>).map(

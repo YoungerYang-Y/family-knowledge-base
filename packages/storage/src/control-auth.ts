@@ -1,5 +1,6 @@
 import type { UserRow } from './control-db.js';
 import * as accountsAndCodes from './control-auth/accounts-and-codes.js';
+import * as arbiterHandover from './control-auth/arbiter-handover.js';
 import * as hostOps from './control-auth/host-ops.js';
 import * as mfaAndRecovery from './control-auth/mfa-and-recovery.js';
 import * as migrationAndDr from './control-auth/migration-and-dr.js';
@@ -7,11 +8,13 @@ import * as rateLimits from './control-auth/rate-limits.js';
 import * as sessionsAndFlows from './control-auth/sessions-and-flows.js';
 import type {
   AuthRateLimitPurpose,
+  BrokenArbiterBindingSummary,
   ControlAuthHost,
   DisasterRecoveryCleanupResult,
   LegacyMigrationResult,
   MfaEnrollmentMode,
   MfaPendingEnrollmentRow,
+  TicketReassignmentRecord,
   TrustedDeviceRow,
   WebAuthCodePurpose,
   WebAuthCodeRow,
@@ -64,9 +67,15 @@ export class ControlAuthStore {
     role: 'admin' | 'member';
     allowedWorkspaces: string[];
     l2ArbiterUserId: string;
+    replacementArbiterUserId?: string;
     openWebForNewMember?: boolean;
     nowIso: string;
-  }): { user: UserRow; created: boolean; roleChanged: boolean } {
+  }): {
+    user: UserRow;
+    created: boolean;
+    roleChanged: boolean;
+    reassignedTickets: TicketReassignmentRecord[];
+  } {
     return accountsAndCodes.saveUserAccountByAdmin(this.host, input);
   }
 
@@ -74,8 +83,35 @@ export class ControlAuthStore {
     userId: string,
     nextStatus: 'ACTIVE' | 'DISABLED',
     nowIso: string,
+    opts?: { replacementArbiterUserId?: string },
   ): UserRow | null {
-    return accountsAndCodes.changeUserStatusByAdmin(this.host, userId, nextStatus, nowIso);
+    return accountsAndCodes.changeUserStatusByAdmin(this.host, userId, nextStatus, nowIso, opts);
+  }
+
+  changeUserStatusWithHandoverByAdmin(
+    userId: string,
+    nextStatus: 'ACTIVE' | 'DISABLED',
+    nowIso: string,
+    opts?: { replacementArbiterUserId?: string },
+  ): { user: UserRow; reassignedTickets: TicketReassignmentRecord[] } | null {
+    return accountsAndCodes.changeUserStatusWithHandoverByAdmin(
+      this.host,
+      userId,
+      nextStatus,
+      nowIso,
+      opts,
+    );
+  }
+
+  repairMemberArbiterBinding(
+    applicantUserId: string,
+    newArbiterUserId: string,
+  ): { user: UserRow; reassignedTickets: TicketReassignmentRecord[] } {
+    return arbiterHandover.repairMemberArbiterBinding(this.host, applicantUserId, newArbiterUserId);
+  }
+
+  listBrokenArbiterBindings(): BrokenArbiterBindingSummary {
+    return arbiterHandover.listBrokenArbiterBindings(this.host);
   }
 
   bootstrapNewPendingAdminOffline(opts: {
@@ -160,6 +196,10 @@ export class ControlAuthStore {
 
   consumeRecoveryCode(userId: string, rawCode: string, nowIso: string): boolean {
     return mfaAndRecovery.consumeRecoveryCode(this.host, userId, rawCode, nowIso);
+  }
+
+  isTotpTimeStepUsed(bindingId: string, timeStep: number): boolean {
+    return mfaAndRecovery.isTotpTimeStepUsed(this.host, bindingId, timeStep);
   }
 
   consumeTotpTimeStep(
@@ -256,6 +296,15 @@ export class ControlAuthStore {
     return sessionsAndFlows.revokeTrustedDeviceByToken(this.host, userId, rawToken, nowIso);
   }
 
+  getRateLimitStatus(opts: {
+    purpose: AuthRateLimitPurpose;
+    accountId: string;
+    verifiedNonLoopbackIp?: string | null;
+    nowMs: number;
+  }): { limited: boolean; bannedUntilMs: number } {
+    return rateLimits.getRateLimitStatus(this.host, opts);
+  }
+
   isRateLimited(opts: {
     purpose: AuthRateLimitPurpose;
     accountId: string;
@@ -270,7 +319,7 @@ export class ControlAuthStore {
     accountId: string;
     verifiedNonLoopbackIp?: string | null;
     nowMs: number;
-  }): { banned: boolean; accountCount: number } {
+  }): { banned: boolean; accountCount: number; bannedUntilMs: number } {
     return rateLimits.recordAuthFailure(this.host, opts);
   }
 

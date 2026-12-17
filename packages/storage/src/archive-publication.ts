@@ -12,6 +12,22 @@ import {
 import type { IndexDatabase } from './index-db.js';
 import type { FkbDataPaths } from './paths.js';
 
+export class ArchivePostCommitError extends Error {
+  public readonly committed = true;
+  public readonly committedSha: string;
+  public readonly stage: 'journal_remove' | 'index_scrub';
+  public override readonly cause: unknown;
+
+  constructor(committedSha: string, stage: 'journal_remove' | 'index_scrub', cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Archive committed (${committedSha}) but post-commit ${stage} failed: ${detail}`);
+    this.name = 'ArchivePostCommitError';
+    this.committedSha = committedSha;
+    this.stage = stage;
+    this.cause = cause;
+  }
+}
+
 export interface ArchiveStores {
   paths: FkbDataPaths;
   gitRepo: GitArchiveRepo;
@@ -47,10 +63,22 @@ function restore(paths: FkbDataPaths, repo: GitArchiveRepo, pending: PendingPubl
 const RECOVERABLE_FILE_REGEX =
   /^(?:entries\/(family|(?:private|workspace)\/[a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9]{26}\.md|governance\/decisions\/[a-zA-Z0-9]{26}\.json|governance\/domain-packs\/[a-z0-9-]{1,64}\.json)$/;
 
-/** 进程中断后，依据与审批/幂等同一控制库事务的完成标记决定保留或撤销。 */
-export function recoverPublication(paths: FkbDataPaths): void {
+/** 若发布日志对应事务已写入控制库检查点，安全删除残留发布日志（供收尾重试调用）。 */
+export function clearCommittedArchiveJournal(paths: FkbDataPaths, controlDb: ControlDatabase): boolean {
   const journal = journalPath(paths);
-  if (!existsSync(journal)) return;
+  if (!existsSync(journal)) return false;
+  const pending = JSON.parse(readFileSync(journal, 'utf8')) as Partial<PendingPublication>;
+  if (typeof pending.id === 'string' && controlDb.getState(CHECKPOINT) === pending.id) {
+    rmSync(journal, { force: true });
+    return true;
+  }
+  return false;
+}
+
+/** 进程中断后，依据与审批/幂等同一控制库事务的完成标记决定保留或撤销。 */
+export function recoverPublication(paths: FkbDataPaths): { recovered: boolean; rolledBack: boolean } {
+  const journal = journalPath(paths);
+  if (!existsSync(journal)) return { recovered: false, rolledBack: false };
   const pending = JSON.parse(readFileSync(journal, 'utf8')) as PendingPublication;
   if (
     !existsSync(paths.controlDbFile) ||
@@ -68,14 +96,17 @@ export function recoverPublication(paths: FkbDataPaths): void {
     throw new Error('ERR_ARCHIVE_RECOVERY_INVALID');
   }
   const control = new ControlDatabase(paths.controlDbFile);
+  let rolledBack = false;
   try {
     if (control.getState(CHECKPOINT) !== pending.id) {
       restore(paths, new GitArchiveRepo(paths.repoDir), pending);
+      rolledBack = true;
     }
     rmSync(journal);
   } finally {
     control.close();
   }
+  return { recovered: true, rolledBack };
 }
 
 /** 单写进程内同步发布。持久化回滚记录中只有路径、提交标识和旧密文。 */
@@ -140,9 +171,17 @@ export function publishArchive(
     }
     throw err;
   }
-  rmSync(journal);
+  try {
+    rmSync(journal);
+  } catch (postErr) {
+    throw new ArchivePostCommitError(sha, 'journal_remove', postErr);
+  }
   if (entries.some((e) => e.frontmatter.sensitivity === 'L2' || e.frontmatter.stage === 'deleted')) {
-    indexDb.scrubDeletedPlaintext();
+    try {
+      indexDb.scrubDeletedPlaintext();
+    } catch (postErr) {
+      throw new ArchivePostCommitError(sha, 'index_scrub', postErr);
+    }
   }
   return sha;
 }

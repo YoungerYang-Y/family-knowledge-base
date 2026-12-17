@@ -4,6 +4,17 @@ import { dirname, join } from 'node:path';
 import type { Audience } from '@fkb/schema';
 import Database from 'better-sqlite3';
 import { ControlAuthStore, type WebState } from './control-auth.js';
+import {
+  approveAccessTicketIfPendingCas,
+  denyAccessTicketIfPendingCas,
+  insertApprovalCleanupRow,
+  listAccessTicketsFiltered,
+  listPendingApprovalCleanupRows,
+  markApprovalCleanupCompletedRow,
+  updateClientCredentialPermissionsChecked,
+  updateIdempotencyProgressCas,
+  upsertClientCredentialChecked,
+} from './control-governance.js';
 import { CONTROL_DDL, runControlMigrations } from './control-schema.js';
 
 export interface UserRow {
@@ -38,7 +49,26 @@ export interface ClientCredentialRow {
   daily_write_quota: number;
   revoked_at: string | null;
   created_at: string;
+  can_arbitrate: number;
+  can_read_l2: number;
 }
+
+export type ClientCredentialUpsertInput = Omit<
+  ClientCredentialRow,
+  'can_arbitrate' | 'can_read_l2'
+> & {
+  can_arbitrate?: number;
+  can_read_l2?: number;
+};
+
+export type ProposalProposedAction =
+  | 'create'
+  | 'supersede'
+  | 'freeze'
+  | 'unfreeze'
+  | 'deprecate'
+  | 'merge_entity'
+  | 'capture_fuse';
 
 export interface ProposalQueueRow {
   proposal_id: string;
@@ -65,6 +95,7 @@ export interface ProposalQueueRow {
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   created_at: string;
   resolved_at: string | null;
+  proposed_action: ProposalProposedAction | null;
 }
 
 export interface AccessTicketRow {
@@ -90,6 +121,25 @@ export interface AutoCommitBatchRow {
   client_id: string;
   committed_at: string;
   reverted_at: string | null;
+  commit_source: 'auto' | 'approve';
+}
+
+export interface ApprovalCleanupRow {
+  event_id: string;
+  batch_id: string;
+  proposal_id: string;
+  entry_id: string;
+  target_ids_json: string;
+  actor_user_id: string;
+  actor_client_id: string;
+  commit_sha: string;
+  idem_key: string;
+  client_id: string;
+  event_ym: string;
+  has_sealed_quarantine: number;
+  needs_scrub: number;
+  created_at: string;
+  completed_at: string | null;
 }
 
 export interface IdempotencyRecord {
@@ -216,22 +266,58 @@ export class ControlDatabase {
     ).run(record);
   }
 
-  /** 清理早于阈值的历史幂等响应记录，防止 control.sqlite 与在线备份快照无限膨胀。 */
+  /** 清理早于阈值的历史幂等响应记录（保留仍有关联未完成收尾任务的回执），防止 control.sqlite 无限膨胀。 */
   pruneExpiredIdempotency(olderThanIso: string): number {
-    const info = this.stmt('DELETE FROM idempotency_store WHERE created_at < ?').run(olderThanIso);
+    const info = this.stmt(
+      `DELETE FROM idempotency_store
+       WHERE created_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM approval_cleanup c
+           WHERE c.idem_key = idempotency_store.idem_key
+             AND c.client_id = idempotency_store.client_id
+             AND c.completed_at IS NULL
+         )`,
+    ).run(olderThanIso);
     return info.changes;
   }
 
-  recordBatchCommit(row: Omit<AutoCommitBatchRow, 'reverted_at'>): void {
+  updateIdempotencyIfMatch(opts: {
+    idemKey: string;
+    clientId: string;
+    reqHash: string;
+    expectedPrevResponseJson: string;
+    nextResponseJson: string;
+    createdAt: string;
+  }): boolean {
+    return updateIdempotencyProgressCas(this, opts);
+  }
+
+  insertApprovalCleanup(row: Omit<ApprovalCleanupRow, 'completed_at'>): void {
+    insertApprovalCleanupRow(this, row);
+  }
+
+  listPendingApprovalCleanups(): ApprovalCleanupRow[] {
+    return listPendingApprovalCleanupRows(this);
+  }
+
+  markApprovalCleanupCompleted(eventId: string, completedAt = new Date().toISOString()): boolean {
+    return markApprovalCleanupCompletedRow(this, eventId, completedAt);
+  }
+
+  recordBatchCommit(
+    row: Omit<AutoCommitBatchRow, 'reverted_at' | 'commit_source'> & {
+      commit_source?: 'auto' | 'approve';
+    },
+  ): void {
     this.stmt(
-      `INSERT INTO auto_commit_batches (commit_sha, batch_id, entry_id, previous_entry_id, client_id, committed_at)
-       VALUES (@commit_sha, @batch_id, @entry_id, @previous_entry_id, @client_id, @committed_at)`,
-    ).run(row);
+      `INSERT INTO auto_commit_batches (commit_sha, batch_id, entry_id, previous_entry_id, client_id, committed_at, commit_source)
+       VALUES (@commit_sha, @batch_id, @entry_id, @previous_entry_id, @client_id, @committed_at, @commit_source)`,
+    ).run({ ...row, commit_source: row.commit_source ?? 'auto' });
   }
 
   listBatchCommits(batchId: string): AutoCommitBatchRow[] {
     return this.stmt(
-      `SELECT commit_sha, batch_id, entry_id, previous_entry_id, client_id, committed_at, reverted_at
+      `SELECT commit_sha, batch_id, entry_id, previous_entry_id, client_id, committed_at, reverted_at, commit_source
        FROM auto_commit_batches
        WHERE batch_id = ?
        ORDER BY committed_at DESC, rowid DESC`,
@@ -241,7 +327,7 @@ export class ControlDatabase {
   countAutoCommitsSince(clientId: string, sinceIso: string): number {
     const row = this.stmt(
       `SELECT COUNT(*) AS cnt FROM auto_commit_batches
-       WHERE client_id = ? AND committed_at >= ? AND reverted_at IS NULL`,
+       WHERE client_id = ? AND committed_at >= ? AND reverted_at IS NULL AND commit_source = 'auto'`,
     ).get(clientId, sinceIso) as { cnt: number };
     return row.cnt;
   }
@@ -407,33 +493,35 @@ export class ControlDatabase {
     return Boolean(row);
   }
 
-  upsertClientCredential(row: ClientCredentialRow): void {
-    this.stmt(
-      `INSERT INTO client_credentials (
-        client_id, user_id, label, auth_type, secret_hash, allowed_audiences_json,
-        workspace_whitelist_json, can_curate, rate_limit_rpm, daily_write_quota, revoked_at, created_at
-      ) VALUES (
-        @client_id, @user_id, @label, @auth_type, @secret_hash, @allowed_audiences_json,
-        @workspace_whitelist_json, @can_curate, @rate_limit_rpm, @daily_write_quota, @revoked_at, @created_at
-      )
-      ON CONFLICT(client_id) DO UPDATE SET
-        label = excluded.label,
-        secret_hash = excluded.secret_hash,
-        allowed_audiences_json = excluded.allowed_audiences_json,
-        workspace_whitelist_json = excluded.workspace_whitelist_json,
-        can_curate = excluded.can_curate,
-        revoked_at = excluded.revoked_at`,
-    ).run(row);
+  upsertClientCredential(row: ClientCredentialUpsertInput): void {
+    upsertClientCredentialChecked(this, row);
+  }
+
+  updateClientCredentialPermissions(
+    clientId: string,
+    perms: {
+      can_curate?: boolean;
+      can_arbitrate?: boolean;
+      can_read_l2?: boolean;
+    },
+  ): ClientCredentialRow {
+    return updateClientCredentialPermissionsChecked(this, clientId, perms);
   }
 
   insertProposal(
     row: Omit<
       ProposalQueueRow,
-      'status' | 'resolved_at' | 'target_audience' | 'target_owner_id' | 'target_domain'
+      | 'status'
+      | 'resolved_at'
+      | 'target_audience'
+      | 'target_owner_id'
+      | 'target_domain'
+      | 'proposed_action'
     > & {
       target_audience?: Audience | null;
       target_owner_id?: string | null;
       target_domain?: string | null;
+      proposed_action?: ProposalProposedAction | null;
     },
   ): void {
     this.stmt(
@@ -441,18 +529,19 @@ export class ControlDatabase {
         proposal_id, proposer_user_id, proposer_client_id, exception_type,
         target_entry_id, target_audience, target_owner_id, target_domain,
         base_version, old_summary_line, new_summary_line,
-        source_line, payload_ref, arbiter_user_id, status, created_at
+        source_line, payload_ref, arbiter_user_id, status, created_at, proposed_action
       ) VALUES (
         @proposal_id, @proposer_user_id, @proposer_client_id, @exception_type,
         @target_entry_id, @target_audience, @target_owner_id, @target_domain,
         @base_version, @old_summary_line, @new_summary_line,
-        @source_line, @payload_ref, @arbiter_user_id, 'PENDING', @created_at
+        @source_line, @payload_ref, @arbiter_user_id, 'PENDING', @created_at, @proposed_action
       )`,
     ).run({
       ...row,
       target_audience: row.target_audience ?? null,
       target_owner_id: row.target_owner_id ?? null,
       target_domain: row.target_domain ?? null,
+      proposed_action: row.proposed_action ?? null,
     });
   }
 
@@ -564,15 +653,8 @@ export class ControlDatabase {
     return row ?? null;
   }
 
-  listAccessTickets(opts: { pending: boolean; limit?: number }): AccessTicketRow[] {
-    if (opts.pending) {
-      return this.stmt(
-        `SELECT * FROM access_tickets WHERE status = 'PENDING' ORDER BY created_at ASC`,
-      ).all() as AccessTicketRow[];
-    }
-    return this.stmt(
-      `SELECT * FROM access_tickets WHERE status != 'PENDING' ORDER BY created_at DESC LIMIT ?`,
-    ).all(opts.limit ?? 200) as AccessTicketRow[];
+  listAccessTickets(opts: { pending: boolean; limit?: number; arbiterUserId?: string }): AccessTicketRow[] {
+    return listAccessTicketsFiltered(this, opts);
   }
 
   approveAccessTicket(ticketId: string, expiresAt: string, maxReads?: number): void {
@@ -588,8 +670,16 @@ export class ControlDatabase {
     }
   }
 
+  approveAccessTicketIfPending(ticketId: string, expiresAt: string, maxReads?: number): boolean {
+    return approveAccessTicketIfPendingCas(this, ticketId, expiresAt, maxReads);
+  }
+
   denyAccessTicket(ticketId: string): void {
     this.stmt(`UPDATE access_tickets SET status = 'DENIED' WHERE ticket_id = ?`).run(ticketId);
+  }
+
+  denyAccessTicketIfPending(ticketId: string): boolean {
+    return denyAccessTicketIfPendingCas(this, ticketId);
   }
 
   markAccessTicketExpired(ticketId: string): void {

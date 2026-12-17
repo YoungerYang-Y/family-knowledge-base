@@ -54,6 +54,7 @@ export interface EntryMetaRow {
   body_plain: string | null;
   content_hash: string;
   git_commit_sha: string;
+  merged_into_id: string | null;
 }
 
 export interface EntryTodoRow {

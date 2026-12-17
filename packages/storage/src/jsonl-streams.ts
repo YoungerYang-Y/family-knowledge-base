@@ -351,4 +351,25 @@ export class AuditStreamStore {
 
     return { valid: true, count: lines.length };
   }
+
+  /** 按指定事件月份分片扫描核对是否已落盘匹配的审计记录，供审批收尾重试去重。 */
+  hasAuditEventInMonth(yearMonth: string, predicate: (rec: AuditLogRecord) => boolean): boolean {
+    if (!YYYY_MM_REGEX.test(yearMonth)) {
+      throw new Error(`ERR_INVALID_YEAR_MONTH: ${yearMonth}`);
+    }
+    const filePath = join(this.auditDir, `audit-${yearMonth}.jsonl`);
+    if (!existsSync(filePath)) return false;
+    const lines = readFileSync(filePath, 'utf8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0);
+    for (const line of lines) {
+      try {
+        const rec = JSON.parse(line) as AuditLogRecord;
+        if (predicate(rec)) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
 }

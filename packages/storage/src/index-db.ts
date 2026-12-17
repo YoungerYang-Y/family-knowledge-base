@@ -20,6 +20,8 @@ import {
   queryBidirectionalEntityNeighbors,
   queryIncomingRelations,
   queryIndexedTodoEntries,
+  queryMergedSourceEntityMap,
+  queryMergedSourceRows,
   queryRelatedEntries,
   SQL_UPSERT_ENTRY_META,
   SQL_UPSERT_ENTRY_TODO,
@@ -191,6 +193,7 @@ export class IndexDatabase {
         body_plain: safeBody,
         content_hash: contentHash,
         git_commit_sha: gitCommitSha,
+        merged_into_id: frontmatter.merged_into_id ?? null,
       });
 
       this.stmt('DELETE FROM entries_fts WHERE id = ?').run(pub.id);
@@ -609,6 +612,14 @@ export class IndexDatabase {
       }
     });
     tx(ids);
+  }
+
+  listMergedSourceMap(retainedIds: string[]): Map<string, string> {
+    return queryMergedSourceEntityMap((sql) => this.stmt(sql), retainedIds);
+  }
+
+  listMergedSourceRows(retainedId: string): EntryMetaRow[] {
+    return queryMergedSourceRows((sql) => this.stmt(sql), retainedId);
   }
 
   close(): void {

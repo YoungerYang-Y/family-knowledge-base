@@ -22,7 +22,31 @@ export type AuthRateLimitPurpose =
   | 'ACTIVATE'
   | 'RECOVER'
   | 'TICKET_APPROVE'
-  | 'VAULT_UNLOCK';
+  | 'VAULT_UNLOCK'
+  | 'MCP_MFA';
+
+export interface TicketReassignmentRecord {
+  ticket_id: string;
+  user_id: string;
+  old_arbiter_user_id: string;
+  new_arbiter_user_id: string;
+}
+
+export interface BrokenArbiterBindingSummary {
+  brokenUsers: Array<{
+    user_id: string;
+    display_name: string;
+    current_arbiter_user_id: string;
+    pending_ticket_count: number;
+  }>;
+  orphanedPendingTickets: Array<{
+    ticket_id: string;
+    user_id: string;
+    arbiter_user_id: string;
+  }>;
+  totalBrokenUsers: number;
+  totalOrphanedPendingTickets: number;
+}
 
 export interface WebAuthCodeRow {
   code_id: string;

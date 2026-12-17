@@ -1,4 +1,6 @@
 export { ulid as generateUlid } from 'ulid';
+export * from './archive-publication.js';
+export * from './auth-key.js';
 export * from './cas-store.js';
 export * from './content-hash.js';
 export * from './control-auth.js';
@@ -11,4 +13,3 @@ export * from './paths.js';
 export * from './preflight.js';
 export * from './reconcile.js';
 export * from './vault-store.js';
-export * from './archive-publication.js';

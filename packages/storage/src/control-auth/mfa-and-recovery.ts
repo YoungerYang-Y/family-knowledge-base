@@ -317,6 +317,17 @@ export function consumeRecoveryCode(
 
 /* ===================== TOTP 时间步原子防重放 ===================== */
 
+export function isTotpTimeStepUsed(
+  host: ControlAuthHost,
+  bindingId: string,
+  timeStep: number,
+): boolean {
+  const row = host
+    .stmt('SELECT 1 AS used FROM totp_used_steps WHERE binding_id = ? AND time_step = ? LIMIT 1')
+    .get(bindingId, timeStep) as { used: number } | undefined;
+  return Boolean(row);
+}
+
 export function consumeTotpTimeStep(
   host: ControlAuthHost,
   bindingId: string,

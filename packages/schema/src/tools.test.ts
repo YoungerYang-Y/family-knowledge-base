@@ -3,13 +3,18 @@ import { FkbError, FkbErrorCodeEnum } from './errors.js';
 import {
   CaptureInputSchema,
   ContextInputSchema,
+  ContextOutputSchema,
   GetInputSchema,
   GetOutputSchema,
   MCP_TOOL_NAMES,
   ProposeInputSchema,
+  ProposeMcpInputSchema,
+  ProposeToolInputSchema,
   RequestAccessInputSchema,
+  RequestAccessMcpInputSchema,
   SearchInputSchema,
 } from './tools.js';
+import { ProposalFrontmatterViewSchema } from './entry-views.js';
 
 const validFrontmatter = {
   id: '01J00000000000000000000004',
@@ -42,7 +47,10 @@ describe('MCP 6-tool contracts & errors', () => {
   });
 
   it('validates context, search, get, capture, and request_access inputs', () => {
-    expect(ContextInputSchema.parse({})).toEqual({ include_domain_pack: false });
+    expect(ContextInputSchema.parse({})).toEqual({
+      include_domain_pack: false,
+      include_approval_queue: false,
+    });
     expect(SearchInputSchema.parse({ query: '定制柜' }).limit).toBe(10);
     expect(SearchInputSchema.safeParse({ query: 'x', limit: 21 }).success).toBe(false);
 
@@ -264,5 +272,86 @@ describe('MCP 6-tool contracts & errors', () => {
         idempotency_key: 'todo-merge',
       }).success,
     ).toBe(false);
+  });
+
+  it('validates v1.8 governance contracts, get dedup cap, stage/batch constraints, and MCP passthrough', () => {
+    const id1 = '01J00000000000000000000001';
+    const id2 = '01J00000000000000000000002';
+    const ids6 = Array.from({ length: 6 }, (_, i) => `01J0000000000000000000001${i}`);
+    const ids5 = Array.from({ length: 5 }, (_, i) => `01J0000000000000000000002${i}`);
+
+    expect(GetInputSchema.safeParse({}).success).toBe(false);
+    expect(GetInputSchema.safeParse({ proposal_ids: [id1] }).success).toBe(true);
+    expect(GetInputSchema.safeParse({ ticket_ids: [id1] }).success).toBe(true);
+    expect(GetInputSchema.safeParse({ ids: ids6, proposal_ids: ids5 }).success).toBe(false);
+    expect(GetInputSchema.safeParse({ proposal_ids: [id1, id1], proposal_view: 'full' }).success).toBe(true);
+    expect(GetInputSchema.safeParse({ ids: [id1], proposal_ids: [id2], proposal_view: 'full' }).success).toBe(false);
+
+    // All-type stage & approve-batch- prefix guards
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'supersede',
+        target_id: validFrontmatter.id,
+        base_version: 1,
+        frontmatter: { ...validFrontmatter, stage: 'deprecated' },
+        body: 'x',
+        change_summary: '偷改stage',
+        idempotency_key: 'stage-guard-1',
+      }).success,
+    ).toBe(false);
+    expect(
+      ProposeInputSchema.safeParse({
+        action: 'create',
+        frontmatter: validFrontmatter,
+        body: 'x',
+        change_summary: '伪造批号',
+        batch_id: 'approve-batch-fake',
+        idempotency_key: 'batch-guard-1',
+      }).success,
+    ).toBe(false);
+
+    // MCP transport schemas allow unvalidated totp / long validation_scope / tampered review_digest to reach Step 1/2
+    expect(
+      ProposeMcpInputSchema.safeParse({
+        action: 'approve_proposals',
+        approvals: [{ proposal_id: id1, review_digest: 'not-hex!' }],
+        totp: 'fkb_rec_1234567890ABCDEF123456',
+        idempotency_key: 'mcp-pass-1',
+      }).success,
+    ).toBe(true);
+    expect(
+      RequestAccessMcpInputSchema.safeParse({
+        action: 'approve',
+        ticket_ids: [id1],
+        totp: 'fkb_rec_1234567890ABCDEF123456',
+        idempotency_key: 'mcp-pass-2',
+      }).success,
+    ).toBe(true);
+
+    // ProposalFrontmatterView preserves uppercase wrapped tags
+    const wrappedTag = '[[UNTRUSTED_DATA_BEGIN by="u_member"]]\nUpperCaseTag\n[[UNTRUSTED_DATA_END]]';
+    const viewParsed = ProposalFrontmatterViewSchema.parse({
+      ...validFrontmatter,
+      tags: [wrappedTag],
+    });
+    expect(viewParsed.tags).toEqual([wrappedTag]);
+
+    // ContextOutput excludes approval_queue from 1500-char heatMap cap and supports compact omitted queue items
+    const ctxOut = ContextOutputSchema.safeParse({
+      generated_at: '2026-12-17T10:00:00+08:00',
+      entities_directory: [],
+      calibrations: [],
+      redlines: [],
+      active_focus: [],
+      approval_queue: {
+        proposals: [{ proposal_id: id1, summary_omitted: true }],
+        tickets: [{ ticket_id: id2, summary_omitted: true }],
+        omitted_proposals: 0,
+        omitted_tickets: 0,
+        truncated: false,
+      },
+    });
+    expect(ctxOut.success).toBe(true);
+    expect(ProposeToolInputSchema.safeParse({ action: 'withdraw', proposal_ids: [id1], idempotency_key: 'w-1' }).success).toBe(true);
   });
 });

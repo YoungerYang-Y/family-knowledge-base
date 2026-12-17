@@ -1,6 +1,11 @@
 import { ulid } from 'ulid';
 import type { UserRow } from '../control-db.js';
 import {
+  assertValidArbiterTargetInTx,
+  handoverFormerAdminArbiterInTx,
+  reassignUserPendingTicketsInTx,
+} from './arbiter-handover.js';
+import {
   countActiveAdmins,
   countEffectiveAdmins,
   revokeAllUserWebAuthState,
@@ -11,9 +16,11 @@ import {
   DEFAULT_RESET_CODE_TTL_MS,
   generateAuthToken,
   hasConfirmedPersonalTotp,
+  isEffectiveAdminRow,
   sha256Hex,
   timingSafeHashEquals,
   type ControlAuthHost,
+  type TicketReassignmentRecord,
   type WebAuthCodePurpose,
   type WebAuthCodeRow,
   type WebState,
@@ -52,16 +59,25 @@ export function saveUserAccountByAdmin(
     role: 'admin' | 'member';
     allowedWorkspaces: string[];
     l2ArbiterUserId: string;
+    replacementArbiterUserId?: string;
     openWebForNewMember?: boolean;
     nowIso: string;
   },
-): { user: UserRow; created: boolean; roleChanged: boolean } {
+): {
+  user: UserRow;
+  created: boolean;
+  roleChanged: boolean;
+  reassignedTickets: TicketReassignmentRecord[];
+} {
   const tx = host.db.transaction(() => {
     const beforeEffective = countEffectiveAdmins(host);
     const existing = host.getUser(input.userId);
     const workspacesJson = JSON.stringify(input.allowedWorkspaces);
 
     if (!existing) {
+      assertValidArbiterTargetInTx(host, input.l2ArbiterUserId, {
+        allowSelfBootstrapForUserId: input.role === 'admin' ? input.userId : undefined,
+      });
       const initialWebState: WebState =
         input.role === 'member' && input.openWebForNewMember !== false
           ? 'PENDING_ACTIVATION'
@@ -86,10 +102,27 @@ export function saveUserAccountByAdmin(
         user: host.getUser(input.userId)!,
         created: true,
         roleChanged: false,
+        reassignedTickets: [],
       };
     }
 
     const roleChanged = existing.role !== input.role;
+    const isDemotingAdmin = existing.role === 'admin' && input.role === 'member';
+    if (isDemotingAdmin && isEffectiveAdminRow(existing) && beforeEffective <= 1) {
+      throw new Error(
+        'ERR_LAST_ADMIN_PROTECTED: 至少须保留一名已完成激活并绑定 MFA 的有效管理员，请先完成另一位管理员的激活',
+      );
+    }
+    const effectiveL2Arbiter =
+      isDemotingAdmin && input.l2ArbiterUserId === input.userId && input.replacementArbiterUserId?.trim()
+        ? input.replacementArbiterUserId.trim()
+        : input.l2ArbiterUserId;
+
+    assertValidArbiterTargetInTx(host, effectiveL2Arbiter, {
+      allowSelfBootstrapForUserId: input.role === 'admin' ? input.userId : undefined,
+      disallowUserId: isDemotingAdmin ? input.userId : undefined,
+    });
+
     let nextWebState: WebState = (existing.web_state ?? 'UNPROVISIONED') as WebState;
 
     if (roleChanged) {
@@ -116,7 +149,7 @@ export function saveUserAccountByAdmin(
         input.displayName,
         input.role,
         workspacesJson,
-        input.l2ArbiterUserId,
+        effectiveL2Arbiter,
         nextWebState,
         input.userId,
       );
@@ -128,23 +161,40 @@ export function saveUserAccountByAdmin(
       );
     }
 
+    const reassignedTickets: TicketReassignmentRecord[] = [];
+    // 成员改派或修复绑定时，同步迁移该申请人名下未决票据至新裁决人
+    reassignedTickets.push(...reassignUserPendingTicketsInTx(host, input.userId, effectiveL2Arbiter));
+
+    if (isDemotingAdmin) {
+      // 管理员降级为成员：同事务自动清零该用户名下全部凭证的 can_arbitrate 与 can_read_l2
+      host
+        .stmt('UPDATE client_credentials SET can_arbitrate = 0, can_read_l2 = 0 WHERE user_id = ?')
+        .run(input.userId);
+      // 若仍有其他成员绑定或待批票据归属该原管理员，强制要求有效接任管理员完成同事务交接
+      reassignedTickets.push(
+        ...handoverFormerAdminArbiterInTx(host, input.userId, input.replacementArbiterUserId),
+      );
+    }
+
     return {
       user: host.getUser(input.userId)!,
       created: false,
       roleChanged,
+      reassignedTickets,
     };
   });
 
   return tx.immediate();
 }
 
-/** 管理员事务内切换账号 ACTIVE / DISABLED 状态，受最后一位有效管理员约束保护。 */
-export function changeUserStatusByAdmin(
+/** 管理员事务内切换账号 ACTIVE / DISABLED 状态，受最后一位有效管理员与裁决交接约束保护。 */
+export function changeUserStatusWithHandoverByAdmin(
   host: ControlAuthHost,
   userId: string,
   nextStatus: 'ACTIVE' | 'DISABLED',
   nowIso: string,
-): UserRow | null {
+  opts?: { replacementArbiterUserId?: string },
+): { user: UserRow; reassignedTickets: TicketReassignmentRecord[] } | null {
   const tx = host.db.transaction(() => {
     const existing = host.getUser(userId);
     if (!existing) return null;
@@ -159,17 +209,35 @@ export function changeUserStatusByAdmin(
       );
     }
 
+    let reassignedTickets: TicketReassignmentRecord[] = [];
     if (nextStatus === 'DISABLED') {
+      if (existing.role === 'admin') {
+        reassignedTickets = handoverFormerAdminArbiterInTx(
+          host,
+          userId,
+          opts?.replacementArbiterUserId,
+        );
+      }
       revokeAllUserWebAuthState(host, userId, nowIso, {
         includePendingEnrollments: true,
         includeAuthCodes: true,
       });
     }
 
-    return host.getUser(userId)!;
+    return { user: host.getUser(userId)!, reassignedTickets };
   });
 
   return tx.immediate();
+}
+
+export function changeUserStatusByAdmin(
+  host: ControlAuthHost,
+  userId: string,
+  nextStatus: 'ACTIVE' | 'DISABLED',
+  nowIso: string,
+  opts?: { replacementArbiterUserId?: string },
+): UserRow | null {
+  return changeUserStatusWithHandoverByAdmin(host, userId, nextStatus, nowIso, opts)?.user ?? null;
 }
 
 /**

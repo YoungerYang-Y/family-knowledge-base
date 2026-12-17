@@ -22,14 +22,19 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
           "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
         )
         .all() as Array<{ type: string; name: string; tbl_name: string; sql: string }>;
-      const userCols = (
-        ro.prepare('PRAGMA table_info(users)').all() as Array<{
-          name: string;
-          type: string;
-          notnull: number;
-          dflt_value: string | null;
-        }>
-      ).map((c) => `${c.name}:${c.type}:${c.notnull}:${c.dflt_value ?? ''}`);
+      const colsOf = (table: string) =>
+        (
+          ro.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+            name: string;
+            type: string;
+            notnull: number;
+            dflt_value: string | null;
+          }>
+        ).map((c) => `${c.name}:${c.type}:${c.notnull}:${c.dflt_value ?? ''}`);
+      const userCols = colsOf('users');
+      const credCols = colsOf('client_credentials');
+      const batchCols = colsOf('auto_commit_batches');
+      const pqCols = colsOf('proposals_queue');
       const mfaTables = new Set([
         'web_auth_codes',
         'mfa_pending_enrollments',
@@ -39,6 +44,7 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
         'web_sessions',
         'trusted_devices',
         'auth_rate_limits',
+        'approval_cleanup',
       ]);
       return {
         tables: objects.filter((o) => o.type === 'table').map((o) => o.name),
@@ -47,6 +53,9 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
           .filter((o) => o.type === 'table' && mfaTables.has(o.name))
           .map((o) => `${o.name}:${o.sql}`),
         userCols,
+        credCols,
+        batchCols,
+        pqCols,
       };
     } finally {
       ro.close();
@@ -101,6 +110,12 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
         previous_entry_id TEXT, client_id TEXT NOT NULL, committed_at TEXT NOT NULL, reverted_at TEXT
       );
       INSERT INTO users VALUES ('u_old', 'Old Admin', 'admin', '["coding"]', 'u_old', 'ACTIVE', '2026-01-01T00:00:00Z');
+      INSERT INTO client_credentials VALUES ('c_old', 'u_old', 'Legacy', 'bearer', 'h_sec', '["family"]', NULL, 1, 60, 300, NULL, '2026-01-01T00:00:00Z');
+      INSERT INTO proposals_queue VALUES ('01J00000000000000000000101', 'u_old', 'c_old', 'CONFLICT', NULL, NULL, NULL, '常规修改', 'src', '{"action":"supersede"}', 'u_old', 'PENDING', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO proposals_queue VALUES ('01J00000000000000000000102', 'u_old', 'c_old', 'SENSITIVITY_FUSE', NULL, NULL, NULL, '[L2 熔断捕获] 体检', 'src', 'vault_l2/quarantine/01J00000000000000000000102.sealed', 'u_old', 'PENDING', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO proposals_queue VALUES ('01J00000000000000000000103', 'u_old', 'c_old', 'CONFLICT', NULL, NULL, NULL, '脏载荷', 'src', '{not-json', 'u_old', 'PENDING', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO proposals_queue VALUES ('01J00000000000000000000104', 'u_old', 'c_old', 'CONFLICT', NULL, NULL, NULL, '未知动作', 'src', '{"action":"evil_op"}', 'u_old', 'PENDING', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO auto_commit_batches VALUES ('sha_old_01', 'batch_1', '01J00000000000000000000001', NULL, 'c_old', '2026-01-01T00:00:00Z', NULL);
       INSERT INTO idempotency_store VALUES ('k1', 'c1', 'capture', 'h1', '{"ok":true}', '2026-01-01T00:00:00Z');
     `);
     rawLegacy.close();
@@ -108,6 +123,16 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
     const upgraded = new ControlDatabase(legacyPath);
     expect(upgraded.getUser('u_old')?.display_name).toBe('Old Admin');
     expect(upgraded.getIdempotency('k1', 'c1')?.req_hash).toBe('h1');
+    expect(upgraded.getClientCredential('c_old')).toMatchObject({
+      can_curate: 1,
+      can_arbitrate: 0,
+      can_read_l2: 0,
+    });
+    expect(upgraded.getProposal('01J00000000000000000000101')?.proposed_action).toBe('supersede');
+    expect(upgraded.getProposal('01J00000000000000000000102')?.proposed_action).toBe('capture_fuse');
+    expect(upgraded.getProposal('01J00000000000000000000103')?.proposed_action).toBeNull();
+    expect(upgraded.getProposal('01J00000000000000000000104')?.proposed_action).toBeNull();
+    expect(upgraded.listBatchCommits('batch_1')[0]?.commit_source).toBe('auto');
     upgraded.close();
     const upgradedSchema = snapshotSchema(legacyPath);
 
@@ -119,6 +144,9 @@ describe('control-schema 单一 DDL 真源等价性验证（审查项 11）', ()
 
     expect(upgradedSchema.tables).toEqual(freshSchema.tables);
     expect(upgradedSchema.userCols).toEqual(freshSchema.userCols);
+    expect(upgradedSchema.credCols).toEqual(freshSchema.credCols);
+    expect(upgradedSchema.batchCols).toEqual(freshSchema.batchCols);
+    expect(new Set(upgradedSchema.pqCols)).toEqual(new Set(freshSchema.pqCols));
     expect(upgradedSchema.mfaTableSql).toEqual(freshSchema.mfaTableSql);
     expect(upgradedSchema.indexes).toEqual(freshSchema.indexes);
     expect(reopenedSchema).toEqual(upgradedSchema);

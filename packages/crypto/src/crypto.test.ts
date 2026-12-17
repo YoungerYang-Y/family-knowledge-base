@@ -9,7 +9,15 @@ import {
   parseAuthSecretKey,
 } from './auth-cipher.js';
 import { VaultKeyring } from './keyring.js';
-import { detectL3Violation } from './l3-detector.js';
+import { detectL3InPayload, detectL3Violation } from './l3-detector.js';
+import {
+  base32Decode,
+  base32Encode,
+  generateTotpCode,
+  generateTotpSecret,
+  matchTotpCodeStep,
+  verifyTotpCode,
+} from './totp.js';
 
 describe('VaultKeyring', () => {
   it('allows sealing while locked (INV-02) and unsealing after unlock', async () => {
@@ -113,5 +121,49 @@ describe('auth-cipher (v1.6 independent TOTP encryption)', () => {
     expect(() =>
       decryptPendingTotpSecret(key, 'u_member_01', '01J00000000000000000000056', pending),
     ).toThrow(/ERR_AUTH_SECRET_CORRUPTED/);
+  });
+});
+
+describe('totp & recursive payload L3 scanning (v1.8)', () => {
+  it('generates and matches RFC 6238 TOTP codes across +/-1 step window', () => {
+    const secret = generateTotpSecret();
+    expect(base32Encode(base32Decode(secret))).toBe(secret);
+    const now = 1_765_000_000_000;
+    const step = Math.floor(now / 30_000);
+    const curCode = generateTotpCode(secret, now);
+    const prevCode = generateTotpCode(secret, now - 30_000);
+    const oldCode = generateTotpCode(secret, now - 90_000);
+
+    expect(curCode).toMatch(/^\d{6}$/);
+    expect(matchTotpCodeStep(secret, curCode, now)).toBe(step);
+    expect(matchTotpCodeStep(secret, prevCode, now)).toBe(step - 1);
+    expect(matchTotpCodeStep(secret, oldCode, now)).toBeNull();
+    expect(verifyTotpCode(secret, curCode, now)).toBe(true);
+    expect(verifyTotpCode(secret, 'abcdef', now)).toBe(false);
+  });
+
+  it('scans nested keys, values, totp, reason, intent, validation_scope, and idempotency_key for L3 secrets', () => {
+    expect(detectL3InPayload({ totp: 'fkb_rec_1234567890ABCDEF123456' })).toBe('FKB_AUTH_SECRET');
+    expect(
+      detectL3InPayload({
+        validation_scope: {
+          environment: 'AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ',
+          coverage: 'unit',
+        },
+      }),
+    ).toBe('AGE_SECRET_KEY');
+    expect(
+      detectL3InPayload({
+        frontmatter: { ext: { 'fkb_rec_1234567890ABCDEF123456': 'ok' } },
+      }),
+    ).toBe('FKB_AUTH_SECRET');
+    expect(detectL3InPayload({ idempotency_key: '11010519491231002X' })).toBe('CN_RESIDENT_ID');
+    expect(
+      detectL3InPayload({
+        target_id: '01J00000000000000000000001',
+        review_digest: '0123456789abcdef',
+        totp: '123456',
+      }),
+    ).toBeNull();
   });
 });

@@ -27,13 +27,13 @@ export const SQL_UPSERT_ENTRY_META = `INSERT INTO entries_meta (
   created_by, updated_by, type, knowledge_kind, speaker_id, is_calibration, is_redline, redline_l1_summary,
   domain, scope, recorded_at, occurred_at, first_valid_from, valid_from, valid_until, deprecated_at, confidence, stub_title,
   aliases_json, tags_json, relations_json, evidence_json, derived_by, derived_at, origin_verified,
-  source_json, attachments_json, ext_json, body_plain, content_hash, git_commit_sha
+  source_json, attachments_json, ext_json, body_plain, content_hash, git_commit_sha, merged_into_id
 ) VALUES (
   @id, @version, @supersedes_id, @stage, @sensitivity, @importance, @audience, @owner_id,
   @created_by, @updated_by, @type, @knowledge_kind, @speaker_id, @is_calibration, @is_redline, @redline_l1_summary,
   @domain, @scope, @recorded_at, @occurred_at, @first_valid_from, @valid_from, @valid_until, @deprecated_at, @confidence, @stub_title,
   @aliases_json, @tags_json, @relations_json, @evidence_json, @derived_by, @derived_at, @origin_verified,
-  @source_json, @attachments_json, @ext_json, @body_plain, @content_hash, @git_commit_sha
+  @source_json, @attachments_json, @ext_json, @body_plain, @content_hash, @git_commit_sha, @merged_into_id
 )
 ON CONFLICT(id) DO UPDATE SET
   version = excluded.version,
@@ -72,7 +72,8 @@ ON CONFLICT(id) DO UPDATE SET
   ext_json = excluded.ext_json,
   body_plain = excluded.body_plain,
   content_hash = excluded.content_hash,
-  git_commit_sha = excluded.git_commit_sha`;
+  git_commit_sha = excluded.git_commit_sha,
+  merged_into_id = excluded.merged_into_id`;
 
 export const SQL_UPSERT_ENTRY_TODO = `INSERT INTO entry_todos (
   entry_id, status, quadrant, priority, project_id, assignee_id,
@@ -272,4 +273,35 @@ export function queryBidirectionalEntityNeighbors(
     out.push({ entity_id, rel_type, neighbor: meta as EntryMetaRow });
   }
   return out;
+}
+
+/** 批量查询指向给定保留实体 IDs 的已合并源实体（非 deleted），返回 source_id -> merged_into_id 映射。 */
+export function queryMergedSourceEntityMap(
+  stmt: (sql: string) => Database.Statement,
+  retainedIds: string[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!retainedIds.length) return result;
+  const rows = stmt(
+    `SELECT id, merged_into_id FROM entries_meta
+     WHERE merged_into_id IN (SELECT value FROM json_each(?))
+       AND stage != 'deleted'
+     ORDER BY id ASC`,
+  ).all(JSON.stringify(retainedIds)) as Array<{ id: string; merged_into_id: string }>;
+  for (const row of rows) {
+    result.set(row.id, row.merged_into_id);
+  }
+  return result;
+}
+
+/** 查询所有已合并指向指定目标实体的非删除源实体列表。 */
+export function queryMergedSourceRows(
+  stmt: (sql: string) => Database.Statement,
+  retainedId: string,
+): EntryMetaRow[] {
+  return stmt(
+    `SELECT * FROM entries_meta
+     WHERE merged_into_id = ? AND stage != 'deleted'
+     ORDER BY id ASC`,
+  ).all(retainedId) as EntryMetaRow[];
 }

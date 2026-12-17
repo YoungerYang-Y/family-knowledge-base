@@ -115,3 +115,83 @@ export function detectL3Violation(rawText: string): string | null {
 
   return null;
 }
+
+const STRICT_ULID_REGEX = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const STRICT_HEX_DIGEST_REGEX = /^(?:[a-f0-9]{16}|[a-f0-9]{64})$/;
+const STRUCTURED_ID_OR_DIGEST_KEYS = new Set([
+  'id',
+  'target_id',
+  'supersedes_id',
+  'merged_into_id',
+  'merge_source_id',
+  'replaces_proposal_id',
+  'proposal_id',
+  'ticket_id',
+  'entry_id',
+  'parent_goal_id',
+  'project_id',
+  'review_digest',
+  'content_hash',
+]);
+const STRUCTURED_ID_ARRAY_KEYS = new Set([
+  'ids',
+  'proposal_ids',
+  'ticket_ids',
+  'target_ids',
+  'source_capture_ids',
+  'capture_ids',
+  'attachments',
+]);
+
+function isStrictStructuredToken(value: string): boolean {
+  return STRICT_ULID_REGEX.test(value) || STRICT_HEX_DIGEST_REGEX.test(value);
+}
+
+function scanPayloadValue(
+  value: unknown,
+  parentKey: string | null,
+  visited: Set<unknown>,
+  depth: number,
+): string | null {
+  if (depth > 32) return null;
+  if (typeof value === 'string') {
+    if (
+      parentKey !== null &&
+      (STRUCTURED_ID_OR_DIGEST_KEYS.has(parentKey) || STRUCTURED_ID_ARRAY_KEYS.has(parentKey)) &&
+      isStrictStructuredToken(value)
+    ) {
+      return null;
+    }
+    return detectL3Violation(value);
+  }
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  if (visited.has(value)) return null;
+  visited.add(value);
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = scanPayloadValue(item, parentKey, visited, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const keyHit = detectL3Violation(k);
+    if (keyHit) return keyHit;
+    const valHit = scanPayloadValue(v, k, visited, depth + 1);
+    if (valHit) return valHit;
+  }
+  return null;
+}
+
+/**
+ * 递归同步检测任意原始载荷（字符串值、数组元素与对象键名）中的 L3 高危秘文（INV-01）。
+ * 仅对严格匹配 ULID 或 16/64 位小写 hex 的结构化 ID/摘要字段豁免；
+ * `totp`、`reason`、`intent`、`validation_scope`、`ext`、`idempotency_key`、`batch_id` 等一律检测。
+ */
+export function detectL3InPayload(rawValue: unknown): string | null {
+  return scanPayloadValue(rawValue, null, new Set<unknown>(), 0);
+}

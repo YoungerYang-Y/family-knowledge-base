@@ -2,25 +2,21 @@ import { z } from 'zod';
 import {
   AudienceEnum,
   DecisionStateViewSchema,
-  EntryFrontmatterReadSchema,
-  EntryFrontmatterSchema,
   EntryTypeEnum,
-  ExceptionTypeEnum,
   ExecutionStatusEnum,
   ImportanceEnum,
-  KnowledgeKindEnum,
   ObservationStatusViewSchema,
-  ProposeActionEnum,
   RevisionRefSchema,
-  SafeActorIdSchema,
   SensitivityEnum,
-  StageEnum,
   TagSchema,
-  TodoPriorityEnum,
-  TodoQuadrantEnum,
-  TodoStatusEnum,
   ValidityStatusEnum,
 } from './entry.js';
+import { EntryFrontmatterReadSchema } from './entry-views.js';
+import {
+  ApprovalQueueSchema,
+  GetProposalItemSchema,
+  GetTicketItemSchema,
+} from './tools-governance-views.js';
 
 /** Hard architectural invariant: strictly 6 MCP tools, no 7th tool permitted. */
 export const MCP_TOOL_NAMES = [
@@ -82,8 +78,10 @@ export const ContextInputSchema = z.object({
   domain: DomainSchema.optional(),
   include_domain_pack: z.boolean().default(false),
   pack_id: z.string().regex(/^[a-z0-9-]+$/).optional(),
+  include_approval_queue: z.boolean().default(false),
+  approval_cursor: z.string().min(1).max(2048).optional(),
 });
-export type ContextInput = z.infer<typeof ContextInputSchema>;
+export type ContextInput = z.input<typeof ContextInputSchema>;
 
 export const ContextDirectoryItemSchema = z.object({
   id: z.string().ulid(),
@@ -133,11 +131,15 @@ export const ContextOutputSchema = z.object({
     )
     .optional(),
   question_pack: QuestionPackOutputSchema.optional(),
+  approval_queue: ApprovalQueueSchema.optional(),
   steward_summary: z
     .object({
-      unconsolidated_l1_count: z.number().int().min(0),
-      pending_l2_stub_ids: z.array(z.string().ulid()),
+      unconsolidated_l1_count: z.number().int().min(0).optional(),
+      pending_l2_stub_ids: z.array(z.string().ulid()).optional(),
       review_observation_ids: z.array(z.string().ulid()).optional(),
+      pending_proposal_count: z.number().int().min(0).optional(),
+      pending_l2_proposal_count: z.number().int().min(0).optional(),
+      pending_ticket_count: z.number().int().min(0).optional(),
     })
     .optional(),
   // 被预算排除的条目数；红线有遗漏时，调用方不得将热地图视为完整红线集合。
@@ -148,9 +150,15 @@ export const ContextOutputSchema = z.object({
     active_focus: z.number().int().min(0),
     pending_l2_stub_ids: z.number().int().min(0),
     review_observation_ids: z.number().int().min(0).optional(),
+    steward_summary_omitted: z.boolean().optional(),
   }).optional(),
 }).superRefine((data, ctx) => {
-  const { domain_pack: _domainPack, question_pack: _questionPack, ...heatMap } = data;
+  const {
+    domain_pack: _domainPack,
+    question_pack: _questionPack,
+    approval_queue: _approvalQueue,
+    ...heatMap
+  } = data;
   if (JSON.stringify(heatMap).length > 1500) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: '热地图序列化JSON不得超过1500个UTF-16代码单元（域包单独计量）' });
   }
@@ -158,200 +166,71 @@ export const ContextOutputSchema = z.object({
 export type ContextOutput = z.infer<typeof ContextOutputSchema>;
 
 /* ----------------------------- 2. search ------------------------------ */
-
-export const MatchedByChannelEnum = z.enum([
-  'fts_bm25',
-  'alias_exact',
-  'tag_exact',
-  'filter_scan',
-  'predecessor_guidance',
-  'observation_fallback',
-  'entity_one_hop',
-  'recent_capture',
-  'session_echo',
-]);
-export type MatchedByChannel = z.infer<typeof MatchedByChannelEnum>;
-
-export const SearchItemTraceSchema = z.object({
-  matched_by: z.array(MatchedByChannelEnum).min(1),
-  fts_rank: z.number().nullable(),
-  base_score: z.number(),
-  alias_bonus: z.number(),
-  hop_bonus: z.number().default(0),
-  stage_decay: z.number(),
-  final_score: z.number(),
-});
-export type SearchItemTrace = z.infer<typeof SearchItemTraceSchema>;
-
-export const SearchTraceSummarySchema = z.object({
-  as_of: z.string().datetime({ offset: true }),
-  returned_count: z.number().int().min(0),
-  total_visible_candidates: z.number().int().min(0),
-  limit: z.number().int().min(1),
-  truncated: z.boolean(),
-  truncation_reason: z.enum(['none', 'limit_reached']),
-});
-export type SearchTraceSummary = z.infer<typeof SearchTraceSummarySchema>;
-
-export const TodoMetaViewSchema = z.object({
-  status: TodoStatusEnum,
-  quadrant: TodoQuadrantEnum,
-  priority: TodoPriorityEnum,
-  project_id: z.string().ulid().optional(),
-  assignee_id: SafeActorIdSchema.optional(),
-  due_at: z.string().datetime({ offset: true }).optional(),
-  scheduled_at: z.string().datetime({ offset: true }).optional(),
-  completed_at: z.string().datetime({ offset: true }).optional(),
-  is_blocked: z.boolean(),
-});
-export type TodoMetaView = z.infer<typeof TodoMetaViewSchema>;
-
-export const SearchInputSchema = z
-  .object({
-    query: z.string().max(500),
-    domain: DomainSchema.optional(),
-    tag: TagSchema.optional(),
-    types: z.array(EntryTypeEnum).max(EntryTypeEnum.options.length).optional(),
-    todo_statuses: z
-      .array(TodoStatusEnum)
-      .min(1)
-      .max(TodoStatusEnum.options.length)
-      .transform((arr) => Array.from(new Set(arr)))
-      .optional(),
-    todo_quadrants: z
-      .array(TodoQuadrantEnum)
-      .min(1)
-      .max(TodoQuadrantEnum.options.length)
-      .transform((arr) => Array.from(new Set(arr)))
-      .optional(),
-    project_id: z.string().ulid().optional(),
-    without_project: z.boolean().optional(),
-    assignee_id: SafeActorIdSchema.optional(),
-    unassigned: z.boolean().optional(),
-    due_after: z.string().datetime({ offset: true }).optional(),
-    due_before: z.string().datetime({ offset: true }).optional(),
-    include_recent_captures: z.boolean().default(false),
-    unconsolidated_only: z.boolean().default(false),
-    limit: z.number().int().min(1).max(20).default(10),
-    as_of: z.string().datetime({ offset: true }).optional(),
-    include_history: z.boolean().default(false),
-    occurred_after: z.string().datetime({ offset: true }).optional(),
-    occurred_before: z.string().datetime({ offset: true }).optional(),
-    trace: z.boolean().default(false),
-  })
-  .superRefine((data, ctx) => {
-    if (
-      data.occurred_after !== undefined &&
-      data.occurred_before !== undefined &&
-      !(Date.parse(data.occurred_before) > Date.parse(data.occurred_after))
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['occurred_before'],
-        message: 'occurred_before must be strictly after occurred_after',
-      });
-    }
-    if (data.project_id !== undefined && data.without_project === true) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['without_project'],
-        message: 'project_id and without_project are mutually exclusive',
-      });
-    }
-    if (data.assignee_id !== undefined && data.unassigned === true) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['unassigned'],
-        message: 'assignee_id and unassigned are mutually exclusive',
-      });
-    }
-    if (
-      data.due_after !== undefined &&
-      data.due_before !== undefined &&
-      !(Date.parse(data.due_before) > Date.parse(data.due_after))
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['due_before'],
-        message: 'due_before must be strictly after due_after',
-      });
-    }
-    const hasTodoSpecificFilter = Boolean(
-      data.todo_statuses?.length ||
-        data.todo_quadrants?.length ||
-        data.project_id !== undefined ||
-        data.without_project === true ||
-        data.assignee_id !== undefined ||
-        data.unassigned === true ||
-        data.due_after !== undefined ||
-        data.due_before !== undefined,
-    );
-    const isTodoOnlyTypes = Boolean(
-      data.types && data.types.length === 1 && data.types[0] === 'todo',
-    );
-    if (hasTodoSpecificFilter && data.types && !data.types.includes('todo')) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['types'],
-        message: 'todo filters cannot be combined with types excluding "todo"',
-      });
-    }
-    if ((hasTodoSpecificFilter || isTodoOnlyTypes) && data.unconsolidated_only) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['unconsolidated_only'],
-        message: 'todo-scoped search cannot be combined with unconsolidated_only=true',
-      });
-    }
-  });
-export type SearchInput = z.input<typeof SearchInputSchema>;
-
-export const SearchResultItemSchema = z.object({
-  id: z.string().ulid(),
-  source_kind: z.enum(['archived', 'capture', 'session_echo']),
-  version: z.number().int().min(1).optional(),
-  stage: StageEnum.optional(),
-  validity: ValidityStatusEnum.optional(),
-  revision: RevisionRefSchema.optional(),
-  superseded_by_id: z.string().ulid().optional(),
-  sensitivity: SensitivityEnum,
-  audience: AudienceEnum,
-  domain: DomainSchema,
-  type: EntryTypeEnum.optional(),
-  knowledge_kind: KnowledgeKindEnum.optional(),
-  speaker_id: z.string().optional(),
-  occurred_at: z.string().datetime({ offset: true }).optional(),
-  stub_title: z.string(),
-  snippet: z.string(),
-  score: z.number(),
-  locked_l2: z.boolean().default(false),
-  tags: z.array(z.string()).default([]),
-  related_entity_ids: z.array(z.string().ulid()).default([]),
-  decision_state: DecisionStateViewSchema.optional(),
-  observation_status: ObservationStatusViewSchema.optional(),
-  todo_meta: TodoMetaViewSchema.optional(),
-  trace: SearchItemTraceSchema.optional(),
-});
-
-export const SearchOutputSchema = z.object({
-  results: z.array(SearchResultItemSchema),
-  total: z.number().int().min(0),
-  trace_summary: SearchTraceSummarySchema.optional(),
-});
-export type SearchOutput = z.infer<typeof SearchOutputSchema>;
+export * from './tools-search.js';
 
 /* ------------------------------- 3. get ------------------------------- */
 
 export const GetInputSchema = z
   .object({
-    ids: z.array(z.string().ulid()).min(1).max(10),
+    ids: z.array(z.string().ulid()).min(1).max(10).optional(),
+    proposal_ids: z.array(z.string().ulid()).min(1).max(10).optional(),
+    ticket_ids: z.array(z.string().ulid()).min(1).max(10).optional(),
     ticket_id: z.string().ulid().optional(),
     revisions: z.array(RevisionRefSchema).min(1).max(10).optional(),
     // 偏移仅针对每个实体当次可见的、按 ID 升序排列的切片。
     slice_offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    proposal_view: z.enum(['summary', 'full']).optional(),
   })
   .superRefine((data, ctx) => {
+    const hasIds = (data.ids?.length ?? 0) > 0;
+    const hasProposals = (data.proposal_ids?.length ?? 0) > 0;
+    const hasTickets = (data.ticket_ids?.length ?? 0) > 0;
+    if (!hasIds && !hasProposals && !hasTickets) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ids'],
+        message: 'At least one of ids, proposal_ids, or ticket_ids must be provided',
+      });
+    }
+    if (data.ticket_id !== undefined && !hasIds) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ticket_id'],
+        message: 'ticket_id requires ids',
+      });
+    }
+    if (data.slice_offset !== undefined && !hasIds) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['slice_offset'],
+        message: 'slice_offset requires ids',
+      });
+    }
+    if (data.proposal_view !== undefined && !hasProposals) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['proposal_view'],
+        message: 'proposal_view requires proposal_ids',
+      });
+    }
+    if (data.proposal_view === 'full') {
+      const uniqueProposalCount = new Set(data.proposal_ids ?? []).size;
+      if (uniqueProposalCount !== 1 || hasIds || hasTickets) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['proposal_view'],
+          message: 'proposal_view "full" only supports a single proposal_id without ids or ticket_ids',
+        });
+      }
+    }
     if (data.revisions !== undefined) {
+      if (!hasIds) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['ids'],
+          message: 'revisions requires ids',
+        });
+      }
       if (data.ticket_id !== undefined) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -359,29 +238,50 @@ export const GetInputSchema = z
           message: 'revisions cannot be combined with ticket_id',
         });
       }
-      if (data.revisions.length !== data.ids.length) {
+      if (hasProposals || hasTickets || data.proposal_view !== undefined) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['revisions'],
-          message: 'revisions must match ids length 1-to-1',
+          message: 'revisions cannot be combined with proposal_ids, ticket_ids, or proposal_view',
         });
       }
-      if (new Set(data.ids).size !== data.ids.length) {
+      if (data.ids) {
+        if (data.revisions.length !== data.ids.length) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['revisions'],
+            message: 'revisions must match ids length 1-to-1',
+          });
+        }
+        if (new Set(data.ids).size !== data.ids.length) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['ids'],
+            message: 'ids must not contain duplicates when revisions is provided',
+          });
+        }
+        data.revisions.forEach((rev, idx) => {
+          if (data.ids![idx] !== rev.entry_id) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['revisions', idx, 'entry_id'],
+              message: 'revisions[i].entry_id must equal ids[i]',
+            });
+          }
+        });
+      }
+    } else {
+      const totalUnique =
+        new Set(data.ids ?? []).size +
+        new Set(data.proposal_ids ?? []).size +
+        new Set(data.ticket_ids ?? []).size;
+      if (totalUnique > 10) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['ids'],
-          message: 'ids must not contain duplicates when revisions is provided',
+          message: 'combined deduplicated count of ids, proposal_ids, and ticket_ids cannot exceed 10',
         });
       }
-      data.revisions.forEach((rev, idx) => {
-        if (data.ids[idx] !== rev.entry_id) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['revisions', idx, 'entry_id'],
-            message: 'revisions[i].entry_id must equal ids[i]',
-          });
-        }
-      });
     }
   });
 export type GetInput = z.infer<typeof GetInputSchema>;
@@ -433,6 +333,10 @@ export const GetEntryItemSchema = z.object({
 export const GetOutputSchema = z.object({
   items: z.array(GetEntryItemSchema),
   missing_ids: z.array(z.string().ulid()).default([]),
+  proposals: z.array(GetProposalItemSchema).optional(),
+  missing_proposal_ids: z.array(z.string().ulid()).default([]),
+  tickets: z.array(GetTicketItemSchema).optional(),
+  missing_ticket_ids: z.array(z.string().ulid()).default([]),
 });
 export type GetOutput = z.infer<typeof GetOutputSchema>;
 
@@ -464,94 +368,5 @@ export const CaptureOutputSchema = z.discriminatedUnion('status', [
 ]);
 export type CaptureOutput = z.infer<typeof CaptureOutputSchema>;
 
-/* ----------------------------- 5. propose ----------------------------- */
-
-export const ProposeInputSchema = z
-  .object({
-    action: ProposeActionEnum,
-    target_id: z.string().ulid().optional(),
-    base_version: z.number().int().min(1).optional(),
-    frontmatter: EntryFrontmatterSchema,
-    body: z.string().max(32000),
-    change_summary: z.string().min(1).max(80),
-    source_capture_ids: z.array(z.string().ulid()).default([]),
-    ticket_id: z.string().ulid().optional(),
-    batch_id: z.string().min(1).max(64).optional(),
-    idempotency_key: IdempotencyKeySchema,
-  })
-  .superRefine((data, ctx) => {
-    if (data.action !== 'create') {
-      if (!data.target_id) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['target_id'],
-          message: `target_id is required for action "${data.action}"`,
-        });
-      }
-      if (data.base_version === undefined) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['base_version'],
-          message: `base_version is required for action "${data.action}"`,
-        });
-      }
-    }
-    if (data.frontmatter.type === 'todo') {
-      if (data.frontmatter.ext === undefined) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['frontmatter', 'ext'],
-          message: 'ext is required for todo proposals',
-        });
-      }
-      if (data.action === 'merge_entity') {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['action'],
-          message: 'todo entries do not support merge_entity',
-        });
-      }
-      if (data.frontmatter.stage === 'deleted' || data.frontmatter.stage === 'superseded') {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['frontmatter', 'stage'],
-          message: 'client cannot specify deleted or superseded stage for todo entries',
-        });
-      }
-    }
-  });
-export type ProposeInput = z.infer<typeof ProposeInputSchema>;
-
-export const ProposeOutputSchema = z.discriminatedUnion('status', [
-  z.object({
-    status: z.literal('COMMITTED'),
-    entry_id: z.string().ulid(),
-    version: z.number().int().min(1),
-    git_commit_sha: z.string().min(7),
-    batch_id: z.string().optional(),
-  }),
-  z.object({
-    status: z.literal('QUEUED'),
-    proposal_id: z.string().ulid(),
-    exception_type: ExceptionTypeEnum,
-    message: z.string().min(1),
-  }),
-]);
-export type ProposeOutput = z.infer<typeof ProposeOutputSchema>;
-
-/* ------------------------- 6. request_access -------------------------- */
-
-export const RequestAccessInputSchema = z.object({
-  mode: z.enum(['curate', 'consume']),
-  target_ids: z.array(z.string().ulid()).min(1).max(20),
-  intent: z.string().min(1).max(280),
-  idempotency_key: IdempotencyKeySchema,
-});
-export type RequestAccessInput = z.infer<typeof RequestAccessInputSchema>;
-
-export const RequestAccessOutputSchema = z.object({
-  status: z.literal('PENDING'),
-  ticket_id: z.string().ulid(),
-  instruction: z.literal('STOP_TOOL_LOOP_UNTIL_USER_CONFIRMS'),
-});
-export type RequestAccessOutput = z.infer<typeof RequestAccessOutputSchema>;
+/* ------------------- 5. propose & 6. request_access ------------------- */
+export * from './tools-governance.js';

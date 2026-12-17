@@ -12,6 +12,10 @@ export const FkbErrorCodeEnum = z.enum([
   'ERR_QUOTA_EXCEEDED',
   'ERR_IDEMPOTENCY_CONFLICT',
   'ERR_UNAUTHORIZED',
+  'ERR_MFA_REQUIRED',
+  'ERR_MFA_INVALID',
+  'ERR_MFA_RATE_LIMITED',
+  'ERR_STORAGE_FAILURE',
 ]);
 export type FkbErrorCode = z.infer<typeof FkbErrorCodeEnum>;
 

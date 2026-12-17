@@ -210,10 +210,11 @@ export const TagSchema = z
   .transform((t) => t.replace(/^(?:#\s*)+/, '').trim().toLowerCase())
   .refine((t) => t.length > 0 && t.length <= 32, 'tag must be 1-32 non-empty characters');
 
-const EntryFrontmatterBaseSchema = z.object({
+export const EntryFrontmatterBaseSchema = z.object({
   id: z.string().ulid(),
   version: z.number().int().min(1),
   supersedes_id: z.string().ulid().optional(),
+  merged_into_id: z.string().ulid().optional(),
   stage: StageEnum,
   sensitivity: SensitivityEnum,
   importance: ImportanceEnum,
@@ -278,6 +279,15 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
       path: ['owner_id'],
       message: 'owner_id must be omitted unless audience is private',
     });
+  }
+  if (data.merged_into_id !== undefined) {
+    if (data.type !== 'entity' || data.stage !== 'deprecated' || data.merged_into_id === data.id) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['merged_into_id'],
+        message: 'merged_into_id is only allowed on deprecated entity entries pointing to a different id',
+      });
+    }
   }
   if (data.is_redline && !data.redline_l1_summary) {
     ctx.addIssue({
@@ -413,46 +423,3 @@ export const EntryFrontmatterSchema = EntryFrontmatterBaseSchema.superRefine((da
 });
 
 export type EntryFrontmatter = z.infer<typeof EntryFrontmatterSchema>;
-
-/** 供 get 输出校验使用：允许跨成员读取时对 todo ext.blocked_reason 包裹不可信边界后的长度。 */
-export const EntryFrontmatterReadSchema = EntryFrontmatterBaseSchema.superRefine((data, ctx) => {
-  if (data.audience === 'private' && !data.owner_id) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['owner_id'], message: 'owner_id is required when audience is private' });
-  }
-  if (data.audience !== 'private' && data.owner_id !== undefined) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['owner_id'], message: 'owner_id must be omitted unless audience is private' });
-  }
-  if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
-    const parsed = TodoExtReadSchema.safeParse(data.ext);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
-      }
-    }
-  } else if (data.sensitivity === 'L3_POINTER') {
-    const parsed = L3PointerExtSchema.safeParse(data.ext);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
-      }
-    }
-  } else if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
-    const parsed = GoalExtSchema.safeParse(data.ext);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        ctx.addIssue({ ...issue, path: ['ext', ...issue.path] });
-      }
-    }
-  }
-}).transform((data) => {
-  if (data.type === 'todo' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
-    return { ...data, ext: TodoExtReadSchema.parse(data.ext) };
-  }
-  if (data.sensitivity === 'L3_POINTER') {
-    return { ...data, ext: L3PointerExtSchema.parse(data.ext) };
-  }
-  if (data.type === 'goal' && (data.sensitivity !== 'L2' || data.ext !== undefined)) {
-    return { ...data, ext: GoalExtSchema.parse(data.ext) };
-  }
-  return data;
-});
